@@ -802,6 +802,26 @@ button.rec:active { opacity: .62; }
 .bili-pg { border: 1px solid var(--line); background: transparent; color: var(--ink-2);
            border-radius: 999px; padding: 6px 13px; font-size: .75rem; margin: 0 8px 8px 0; }
 .bili-pg.on { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+.bili-ep { display: flex; margin-top: 12px; }
+.bili-eb { flex: 1; height: 40px; margin-right: 10px; border: 1px solid var(--line);
+           background: transparent; color: var(--ink); border-radius: 10px; font-size: .8125rem; }
+.bili-eb:last-child { margin-right: 0; }
+.bili-fs-exit { display: none; }
+/* 全屏：整页铺黑，只留视频；竖屏时把 video 转 90°，横过来就是横屏全屏 */
+#biliPage.bili-full { z-index: 1200; background: #000; }
+#biliPage.bili-full .fs-head,
+#biliPage.bili-full .bili-meta,
+#biliPage.bili-full .bili-pages,
+#biliPage.bili-full .bili-ep { display: none; }
+#biliPage.bili-full .fs-body { padding: 0; }
+#biliPage.bili-full .bili-player { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh;
+                                   margin: 0; background: #000; z-index: 1201; }
+#biliPage.bili-full .bili-player video { position: absolute; top: 50%; left: 50%;
+                                         border-radius: 0; background: #000; object-fit: contain; }
+#biliPage.bili-full .bili-fs-exit { display: block; position: absolute; right: 14px; top: 14px;
+                                    z-index: 1202; border: 0; border-radius: 999px;
+                                    padding: 8px 14px; font-size: .75rem;
+                                    background: rgba(0,0,0,.55); color: #fff; }
 
 /* ---------------- 动效：主题圆形扩散 / 涟漪 / 弹性 ---------------- */
 ::view-transition-old(root), ::view-transition-new(root) { animation: none; mix-blend-mode: normal; }

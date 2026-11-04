@@ -51,6 +51,7 @@ function biliOpen() {
 /* 返回键分三层退：播放 → 列表 → 收藏夹 → 关页 */
 function biliBack() {
   if (biliView === "player") {
+    if (biliIsFull()) { biliExitFull(); return; }
     biliStopVideo();
     if (biliCur) biliShowItems();
     return;
@@ -75,6 +76,7 @@ function biliClose() {
 /* 离开播放页必须把 <video> 的 src 拔掉：不然回环串还占着一条连接，
    原生侧那张票也要等到 TTL 才回收。 */
 function biliStopVideo() {
+  biliExitFull();
   var v = document.getElementById("biliVideo");
   if (!v) return;
   try { v.pause(); } catch (e) {}
@@ -228,6 +230,7 @@ function biliPlay(i) {
   var it = biliCur && biliCur.list[i];
   if (!it) return;
   biliCur.bvid = it.bvid;
+  biliCur.idx = i;
   biliView = "player";
   var box = document.getElementById("biliList");
   if (box) box.innerHTML = '<div class="bili-empty">正在取播放地址…</div>';
@@ -259,13 +262,20 @@ function biliPlayerView(r, it) {
   var box = document.getElementById("biliList");
   if (!box) return;
   var poster = (it && it.cover) ? it.cover : "";
+  if (biliCur) { biliCur.page = r.page; biliCur.pages = r.pages; }
   var h = '<div class="bili-player"><video id="biliVideo" controls playsinline preload="metadata"' +
           (poster ? ' poster="' + esc(poster) + '"' : "") +
-          ' src="' + esc(r.src) + '"></video></div>' +
+          ' src="' + esc(r.src) + '"></video>' +
+          '<button type="button" class="bili-fs-exit" onclick="biliToggleFull()">退出全屏</button></div>' +
           '<div class="bili-meta"><b>' + esc(r.title || (it && it.title) || "") + '</b>' +
           '<small>' + esc(r.part || "") + ' · P' + r.page + '/' + r.pages +
           (r.qualityName ? ' · ' + esc(r.qualityName) : "") +
-          (r.duration ? ' · ' + biliDur(r.duration) : "") + '</small></div>';
+          (r.duration ? ' · ' + biliDur(r.duration) : "") + '</small></div>' +
+          '<div class="bili-ep">' +
+            '<button type="button" class="bili-eb" onclick="biliEp(-1)">‹ 上一集</button>' +
+            '<button type="button" class="bili-eb" onclick="biliEp(1)">下一集 ›</button>' +
+            '<button type="button" class="bili-eb bili-fs-btn" onclick="biliToggleFull()">全屏</button>' +
+          '</div>';
   if (r.pages > 1) {
     h += '<div class="bili-pages">';
     for (var p = 1; p <= r.pages; p++) {
@@ -278,7 +288,79 @@ function biliPlayerView(r, it) {
   /* 有的机型对动态插入的 <video> 不自动起播，退一步只让用户点 */
   var v = document.getElementById("biliVideo");
   if (v) { try { v.load(); } catch (e) {} }
+  biliSizeVideo();
 }
+
+/* 上一集/下一集：多 P 视频在分 P 里走（到头就提示，不跨视频）；
+   单 P 视频（收藏夹里绝大多数）顺着收藏夹找上/下一个能播的。 */
+function biliEp(d) {
+  if (!biliCur) return;
+  var pg = biliCur.page || 1;
+  var tp = biliCur.pages || 1;
+  if (tp > 1) {
+    var np = pg + d;
+    if (np >= 1 && np <= tp) { biliPlayPage(np); return; }
+    if (window.toast) toast(d > 0 ? "已经是最后一集了" : "已经是第一集了");
+    return;
+  }
+  var i = (biliCur.idx == null ? -1 : biliCur.idx) + d;
+  var list = biliCur.list || [];
+  for (; i >= 0 && i < list.length; i += d) {
+    if (list[i] && list[i].playable) { biliPlay(i); return; }
+  }
+  if (window.toast) toast(d > 0 ? "已经是最后一个了" : "已经是第一个了");
+}
+
+/* 全屏：不动原生旋转，整页铺黑 + 竖屏时把 <video> 转 90°，
+   手机横过来就是正常横屏全屏，也躲开了 Activity 重建丢状态。 */
+function biliIsFull() {
+  var p = document.getElementById("biliPage");
+  return !!(p && p.classList.contains("bili-full"));
+}
+
+function biliEnterFull() {
+  var p = document.getElementById("biliPage");
+  if (!p) return;
+  p.classList.add("bili-full");
+  biliSizeVideo();
+  var b = document.querySelector("#biliList .bili-fs-btn");
+  if (b) b.textContent = "退出全屏";
+}
+
+function biliExitFull() {
+  var p = document.getElementById("biliPage");
+  if (p) p.classList.remove("bili-full");
+  var v = document.getElementById("biliVideo");
+  if (v) { v.style.width = ""; v.style.height = ""; v.style.transform = ""; }
+  var b = document.querySelector("#biliList .bili-fs-btn");
+  if (b) b.textContent = "全屏";
+}
+
+function biliToggleFull() {
+  if (biliIsFull()) biliExitFull(); else biliEnterFull();
+}
+
+function biliSizeVideo() {
+  var v = document.getElementById("biliVideo");
+  if (!v) return;
+  if (!biliIsFull()) { v.style.width = ""; v.style.height = ""; v.style.transform = ""; return; }
+  if (window.innerHeight > window.innerWidth) {
+    v.style.width = "100vh";
+    v.style.height = "100vw";
+    v.style.transform = "translate(-50%,-50%) rotate(90deg)";
+  } else {
+    v.style.width = "100vw";
+    v.style.height = "100vh";
+    v.style.transform = "translate(-50%,-50%) rotate(0deg)";
+  }
+}
+
+window.addEventListener("resize", function () {
+  if (biliIsFull()) biliSizeVideo();
+});
+window.addEventListener("orientationchange", function () {
+  setTimeout(function () { if (biliIsFull()) biliSizeVideo(); }, 120);
+});
 
 function biliDur(sec) {
   sec = parseInt(sec, 10);
