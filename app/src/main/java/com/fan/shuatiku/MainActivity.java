@@ -18,6 +18,7 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -52,6 +53,8 @@ public class MainActivity extends Activity {
     private static final int REQ_NOTIFY = 4713;
     /** 大肥鱼的图片附件：相册多选，只回缩略图（图片内容不上行）。 */
     private static final int PICK_IMAGES = 4714;
+    /** 绑定哔哩哔哩：网页登录页回来只告诉我们成功或取消。 */
+    private static final int REQ_BILI = 4715;
     /** 上一次从相册选的图：上传拿 file id 时要回来读原图（页面只有缩略图）。 */
     private final java.util.ArrayList<Uri> pickedImageUris = new java.util.ArrayList<Uri>();
     /** 导入格式举例：assets 里那一份是唯一来源，页面看的和下载的都是它。 */
@@ -143,6 +146,14 @@ public class MainActivity extends Activity {
         /* MCP 口令同样是凭据：历史明文一次性升级成密文。 */
         SecurePrefs.migrate(getSharedPreferences(PREFS_MCP, MODE_PRIVATE),
                 new String[]{PREF_MCP_TOKEN});
+        /* 哔哩哔哩整串 cookie 同样是凭据：历史明文一次性升级成密文。 */
+        SecurePrefs.migrate(getSharedPreferences(BiliLoginActivity.PREFS, MODE_PRIVATE),
+                new String[]{BiliLoginActivity.PREF_COOKIE,
+                        BiliLoginActivity.PREF_UNAME, BiliLoginActivity.PREF_FACE});
+        /* 回环流代理随时要 cookie；这个口子只读本机存的那一份，页面碰不到。 */
+        BiliStream.setCookieSource(new BiliStream.CookieSource() {
+            @Override public String cookie() { return biliCookie(); }
+        });
         /* Agent trace 同时进 logcat（GImeAgent）与私有环形缓冲；导出入口在「我的」。 */
         com.fan.shuatiku.agent.RunTrace.setSink(new com.fan.shuatiku.agent.RunTrace.Sink() {
             @Override public void log(String line) {
@@ -342,6 +353,16 @@ public class MainActivity extends Activity {
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
         super.onActivityResult(req, res, data);
+        /* 绑定哔哩哔哩只回一个结果：成功或取消。真正的登录判据在 BiliLoginActivity 里
+           问过上游了（mid>0 才算数），这里不重复判断，也不信本地 cookie 变没变。 */
+        if (req == REQ_BILI) {
+            if (res == RESULT_OK) {
+                js("window.onBiliLogin&&window.onBiliLogin(true," + quote("绑定成功") + ")");
+            } else {
+                js("window.onBiliLogin&&window.onBiliLogin(false," + quote("已取消") + ")");
+            }
+            return;
+        }
         if (req == PICK_IMAGES) {
             if (res == RESULT_OK && data != null) collectPickedImages(data);
             return;
@@ -809,7 +830,41 @@ public class MainActivity extends Activity {
         /* 页面马上就没了，缓冲里的增量再攒着也没人收；先推完再拆桥。 */
         if (chatEmit != null) chatEmit.flush();
         if (dsBridge != null) { dsBridge.shutdown(); dsBridge = null; }
+        /* 收藏流是回环服务：页面一走就没有观众了，先回收发出去的编号再停服务。 */
+        BiliStream.revokeAll();
+        BiliStream.stop();
         super.onDestroy();
+    }
+
+    /* ==================== 哔哩哔哩：本地会话与错误包装 ==================== */
+    /* 三条底线（与 BiliWeb / BiliStream 的注释一致）：
+       ① 页面永远拿不到 cookie，也拿不到 B 站直链；② 收藏夹只读；
+       ③ 播放地址只有 127.0.0.1:8766 的回环串。失败统一回 {"ok":false,"error":"人话"}，
+       页面不用猜异常类型。 */
+
+    /** 读本机存的 B 站整串 cookie；没绑定时是空串。 */
+    private String biliCookie() {
+        SharedPreferences p = getSharedPreferences(BiliLoginActivity.PREFS, MODE_PRIVATE);
+        try {
+            return SecurePrefs.dec(p.getString(BiliLoginActivity.PREF_COOKIE, ""));
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private long biliMid() {
+        return getSharedPreferences(BiliLoginActivity.PREFS, MODE_PRIVATE)
+                .getLong(BiliLoginActivity.PREF_MID, 0L);
+    }
+
+    /** 桥上的失败统一成一句话，页面直接展示。 */
+    private static String biliErr(String msg) {
+        try {
+            return new JSONObject().put("ok", false)
+                    .put("error", msg == null || msg.isEmpty() ? "未知错误" : msg).toString();
+        } catch (Exception e) {
+            return "{\"ok\":false,\"error\":\"未知错误\"}";
+        }
     }
 
     private class Bridge {
@@ -1075,6 +1130,139 @@ public class MainActivity extends Activity {
                顺序不能反——先 cancel 的话，收尾的 flush 可能把缓冲又推上去。 */
             chatEmit.drop(id);
             if (dsBridge != null) dsBridge.cancel(id);
+        }
+
+        /* ==================== 哔哩哔哩收藏（v1.1.7 P5） ==================== */
+
+        /** 绑定状态：页面据此决定显示「绑定」还是「已绑定 · 昵称」。 */
+        @JavascriptInterface
+        public String biliStatus() {
+            try {
+                SharedPreferences p = getSharedPreferences(BiliLoginActivity.PREFS, MODE_PRIVATE);
+                String cookie = biliCookie();
+                long mid = biliMid();
+                JSONObject o = new JSONObject().put("ok", true)
+                        .put("bound", !cookie.isEmpty() && mid > 0)
+                        .put("mid", mid)
+                        .put("uname", SecurePrefs.dec(p.getString(BiliLoginActivity.PREF_UNAME, "")))
+                        .put("face", SecurePrefs.dec(p.getString(BiliLoginActivity.PREF_FACE, "")))
+                        .put("loginAt", p.getLong(BiliLoginActivity.PREF_LOGIN_AT, 0L));
+                return o.toString();
+            } catch (Exception e) {
+                return biliErr(readable(e));
+            }
+        }
+
+        /** 打开 B 站网页登录页；结果在 onActivityResult 里回填页面。 */
+        @JavascriptInterface
+        public void biliLogin() {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    startActivityForResult(new Intent(MainActivity.this, BiliLoginActivity.class), REQ_BILI);
+                }
+            });
+        }
+
+        /** 退出绑定：清会话 + 立即回收所有播放编号，页面随后会拿到空状态。 */
+        @JavascriptInterface
+        public void biliLogout() {
+            getSharedPreferences(BiliLoginActivity.PREFS, MODE_PRIVATE).edit().clear().apply();
+            BiliStream.revokeAll();
+            BiliStream.stop();
+            js("window.onBiliLogout&&window.onBiliLogout()");
+        }
+
+        /** 列收藏夹（只读）。 */
+        @JavascriptInterface
+        public String biliFolders() {
+            String cookie = biliCookie();
+            if (cookie.isEmpty()) return biliErr("还没绑定哔哩哔哩");
+            try {
+                JSONArray arr = BiliWeb.folders(cookie, biliMid());
+                return new JSONObject().put("ok", true).put("folders", arr).toString();
+            } catch (BiliWeb.ApiError e) {
+                return biliErr(e.getMessage());
+            } catch (Exception e) {
+                return biliErr(readable(e));
+            }
+        }
+
+        /** 列某个收藏夹里的视频（只读分页）。 */
+        @JavascriptInterface
+        public String biliItems(String fid, String pn) {
+            String bad = BridgeGuard.biliFid(fid);
+            if (bad != null) return biliErr(bad);
+            int page;
+            try {
+                page = Integer.parseInt(pn == null ? "" : pn.trim());
+            } catch (Exception e) {
+                return biliErr("页码不是数字");
+            }
+            bad = BridgeGuard.biliPn(page);
+            if (bad != null) return biliErr(bad);
+            String cookie = biliCookie();
+            if (cookie.isEmpty()) return biliErr("还没绑定哔哩哔哩");
+            try {
+                JSONObject r = BiliWeb.items(cookie, Long.parseLong(fid.trim()), page);
+                return new JSONObject().put("ok", true)
+                        .put("list", r.getJSONArray("list"))
+                        .put("hasMore", r.getBoolean("hasMore")).toString();
+            } catch (BiliWeb.ApiError e) {
+                return biliErr(e.getMessage());
+            } catch (Exception e) {
+                return biliErr(readable(e));
+            }
+        }
+
+        /**
+         * 准备播放：取分 P 的 cid → 取 playurl 直链 → 立刻换成回环编号。
+         *
+         * <p>返回里只有 {@code src}（{@code http://127.0.0.1:8766/bili/<hex>.mp4}），
+         * 没有上游直链，也没有 cookie。页面把 src 塞进 {@code <video>} 即可，
+         * 拖进度条的 Range 由 BiliStream 透传。
+         */
+        @JavascriptInterface
+        public String biliPrepare(String bvid, String pageStr) {
+            String bad = BridgeGuard.biliBvid(bvid);
+            if (bad != null) return biliErr(bad);
+            int page;
+            try {
+                page = Integer.parseInt(pageStr == null || pageStr.trim().isEmpty() ? "1" : pageStr.trim());
+            } catch (Exception e) {
+                return biliErr("分 P 不是数字");
+            }
+            bad = BridgeGuard.biliPage(page);
+            if (bad != null) return biliErr(bad);
+            String cookie = biliCookie();
+            if (cookie.isEmpty()) return biliErr("还没绑定哔哩哔哩");
+            try {
+                JSONObject v = BiliWeb.view(cookie, bvid);
+                JSONArray pages = v.optJSONArray("pages");
+                if (pages == null || pages.length() == 0) return biliErr("这条视频没有可播的分 P");
+                if (page > pages.length()) return biliErr("没有第 " + page + " P");
+                JSONObject pg = pages.getJSONObject(page - 1);
+                long cid = pg.getLong("cid");
+                /* 先按 720P 要（qn=64），拿不到上游会自动降到账号/接口允许的最高档；
+                   html5 直链通常封顶 480P 以下，这个值是「尽量好」，不是保证。 */
+                JSONObject play = BiliWeb.play(cookie, bvid, cid, 64);
+                String url = play.optString("url", "");
+                if (url.isEmpty()) return biliErr("这条视频没有可播地址（可能是付费 / 番剧 / 地区限制）");
+                String src = BiliStream.issue(url);
+                return new JSONObject().put("ok", true)
+                        .put("title", v.optString("title", ""))
+                        .put("part", pg.optString("part", ""))
+                        .put("page", page)
+                        .put("pages", pages.length())
+                        .put("quality", play.optInt("quality", 0))
+                        .put("qualityName", play.optString("qualityName", ""))
+                        .put("size", play.optLong("size", 0L))
+                        .put("duration", pg.optLong("duration", 0L))
+                        .put("src", src).toString();
+            } catch (BiliWeb.ApiError e) {
+                return biliErr(e.getMessage());
+            } catch (Exception e) {
+                return biliErr(readable(e));
+            }
         }
 
         /** 页面换肤时同步系统栏图标深浅和窗口底色。 */

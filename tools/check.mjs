@@ -25,7 +25,7 @@ const CSS_FILE = path.join(ASSETS, "style.css");
    ui/openui-signatures.js 是构建时从 bundle 导出的小文件（约 3.5KB），
    系统提示靠它拿组件签名，因此必须同步加载。 */
 const CORE_JS = "ui/openui-core.js";
-const JS_FILES = ["ui/openui-signatures.js", "ui/openui-ui.js", "app-core.js", "app-admin.js", "app-plan.js", "app-chat.js"];
+const JS_FILES = ["ui/openui-signatures.js", "ui/openui-ui.js", "app-core.js", "app-admin.js", "app-plan.js", "app-chat.js", "app-bili.js"];
 
 let pass = 0;
 const fails = [];
@@ -5663,6 +5663,25 @@ ok("全屏搜索页与 doSearch 一并移除，只剩统计/格式举例",
    html.indexOf("搜索题目") < 0 &&
    html.indexOf('.search {') < 0 &&
    html.indexOf('.srch {') < 0);
+
+/* ---------- 38. P5 哔哩哔哩收藏：页面接线 ---------- */
+section("[38] P5 哔哩哔哩收藏：桥 / 页面 / 样式接线");
+const biliSource = fs.readFileSync(path.join(ASSETS, "app-bili.js"), "utf8");
+ok("index.html 挂了整页层 #biliPage", skeletonHtml.indexOf('id="biliPage"') >= 0);
+ok("index.html 同步加载 app-bili.js", skeletonHtml.indexOf('src="app-bili.js"') >= 0);
+ok("「我的」里有哔哩哔哩收藏入口", html.indexOf('row("bili", "哔哩哔哩收藏"') >= 0);
+ok("入口点击走 biliOpen()", html.indexOf('k === "bili" ? "biliOpen()"') >= 0);
+ok("页面实现 biliOpen / biliSub / onBiliLogin",
+   biliSource.indexOf("function biliOpen(") >= 0 &&
+   biliSource.indexOf("function biliSub(") >= 0 &&
+   biliSource.indexOf("window.onBiliLogin =") >= 0 &&
+   biliSource.indexOf("window.onBiliLogout =") >= 0);
+ok("播放准备只走 Android.biliPrepare", biliSource.indexOf("Android.biliPrepare") >= 0);
+ok("页面不碰 cookie / 上游直链",
+   biliSource.indexOf("SESSDATA") < 0 && biliSource.indexOf("bilivideo") < 0 &&
+   biliSource.indexOf("api.bilibili.com") < 0);
+ok("样式里有 .bili- 系列", cssSource.indexOf(".bili-player video") >= 0 &&
+   cssSource.indexOf(".bili-pages") >= 0 && cssSource.indexOf(".bili-empty") >= 0);
 
 /* ---------- 结果 ---------- */
 console.log("\n" + "=".repeat(46));

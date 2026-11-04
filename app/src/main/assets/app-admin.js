@@ -494,6 +494,11 @@ function closeTop() {
 }
 window.onBack = function () {
   var top = openLayers[openLayers.length - 1];
+  /* 哔哩哔哩收藏：播放 → 列表 → 收藏夹 → 关页，一层层退，别一按返回就整页消失 */
+  if (top && top.id === "biliPage") {
+    if (typeof biliBack === "function") { biliBack(); return true; }
+    return closeTop();
+  }
   /* 方案页在最上面：详情先回列表，再按一次才关整页。
      面板/弹窗压在方案页上面时仍先收面板——不能从详情背后偷偷换页。 */
   if (top && top.id === "planPage") {

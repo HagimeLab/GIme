@@ -779,6 +779,30 @@ button.rec:active { opacity: .62; }
 .sw.on { background: var(--ink); }
 .sw.on:after { transform: translateX(19px); background: #fff; }
 
+/* ---------------- 哔哩哔哩收藏（v1.1.7 P5） ---------------- */
+/* 只用既有主题令牌，不引入新颜色；间距全用 margin，不用 flex gap。 */
+.bili-card { padding: 18px 0; border-bottom: 1px solid var(--line); }
+.bili-card b { font-size: .9375rem; font-weight: 600; display: block; line-height: 1.6; }
+.bili-note { font-size: .75rem; color: var(--ink-2); line-height: 1.6; margin: 8px 0 14px; }
+.bili-user { display: flex; align-items: center; }
+.bili-who { flex: 1; margin-left: 12px; }
+.bili-who small { font-size: .75rem; color: var(--ink-2); display: block; margin-top: 3px; }
+.bili-ava { width: 42px; height: 42px; border-radius: 50%; object-fit: cover; background: var(--surface); }
+.bili-btn { border: 0; background: var(--ink); color: var(--paper); border-radius: 999px;
+            padding: 9px 18px; font-size: .8125rem; font-weight: 600; }
+.bili-empty { padding: 26px 0; text-align: center; font-size: .8125rem; color: var(--ink-3); }
+.bili-item .bili-rt { flex: 0 0 20px; text-align: right; color: var(--ink-3); }
+.bili-off { opacity: .55; }
+.bili-more { padding: 16px 0; text-align: center; font-size: .8125rem; color: var(--ink-2); }
+.bili-player { margin: 6px 0 14px; }
+.bili-player video { width: 100%; border-radius: 12px; background: #000; display: block; }
+.bili-meta b { font-size: .9375rem; font-weight: 600; display: block; line-height: 1.55; }
+.bili-meta small { font-size: .75rem; color: var(--ink-2); display: block; margin-top: 4px; }
+.bili-pages { display: flex; flex-wrap: wrap; margin-top: 12px; }
+.bili-pg { border: 1px solid var(--line); background: transparent; color: var(--ink-2);
+           border-radius: 999px; padding: 6px 13px; font-size: .75rem; margin: 0 8px 8px 0; }
+.bili-pg.on { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+
 /* ---------------- 动效：主题圆形扩散 / 涟漪 / 弹性 ---------------- */
 ::view-transition-old(root), ::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
 ::view-transition-new(root) { animation: vt-in .5s ease-in-out; }
