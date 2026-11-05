@@ -263,19 +263,23 @@ function biliPlayerView(r, it) {
   if (!box) return;
   var poster = (it && it.cover) ? it.cover : "";
   if (biliCur) { biliCur.page = r.page; biliCur.pages = r.pages; }
-  var h = '<div class="bili-player"><video id="biliVideo" controls playsinline preload="metadata"' +
+  var h = '<div class="bili-player"><video id="biliVideo" playsinline preload="metadata"' +
           (poster ? ' poster="' + esc(poster) + '"' : "") +
           ' src="' + esc(r.src) + '"></video>' +
+          '<div class="bili-ctl" id="biliCtl">' +
+            '<button type="button" class="bili-cb" onclick="biliEp(-1)" title="上一集">⏮</button>' +
+            '<button type="button" class="bili-cb" id="biliPlayBtn" onclick="biliPlayPause()">▶</button>' +
+            '<span class="bili-time" id="biliTime">0:00 / 0:00</span>' +
+            '<input type="range" class="bili-seek" id="biliSeek" min="0" max="1000" value="0" oninput="biliSeekTo(this.value)">' +
+            '<button type="button" class="bili-cb" onclick="biliEp(1)" title="下一集">⏭</button>' +
+            '<button type="button" class="bili-cb" id="biliMuteBtn" onclick="biliMute()">🔊</button>' +
+            '<button type="button" class="bili-cb" id="biliFsBtn" onclick="biliToggleFull()" title="全屏">⛶</button>' +
+          '</div>' +
           '<button type="button" class="bili-fs-exit" onclick="biliToggleFull()">退出全屏</button></div>' +
           '<div class="bili-meta"><b>' + esc(r.title || (it && it.title) || "") + '</b>' +
           '<small>' + esc(r.part || "") + ' · P' + r.page + '/' + r.pages +
           (r.qualityName ? ' · ' + esc(r.qualityName) : "") +
-          (r.duration ? ' · ' + biliDur(r.duration) : "") + '</small></div>' +
-          '<div class="bili-ep">' +
-            '<button type="button" class="bili-eb" onclick="biliEp(-1)">‹ 上一集</button>' +
-            '<button type="button" class="bili-eb" onclick="biliEp(1)">下一集 ›</button>' +
-            '<button type="button" class="bili-eb bili-fs-btn" onclick="biliToggleFull()">全屏</button>' +
-          '</div>';
+          (r.duration ? ' · ' + biliDur(r.duration) : "") + '</small></div>';
   if (r.pages > 1) {
     h += '<div class="bili-pages">';
     for (var p = 1; p <= r.pages; p++) {
@@ -285,10 +289,88 @@ function biliPlayerView(r, it) {
     h += "</div>";
   }
   box.innerHTML = h;
-  /* 有的机型对动态插入的 <video> 不自动起播，退一步只让用户点 */
   var v = document.getElementById("biliVideo");
-  if (v) { try { v.load(); } catch (e) {} }
+  if (v) {
+    try { v.load(); } catch (e) {}
+    v.addEventListener("timeupdate", biliSyncTime);
+    v.addEventListener("loadedmetadata", biliSyncTime);
+    v.addEventListener("durationchange", biliSyncTime);
+    v.addEventListener("play", biliShowCtl);
+    v.addEventListener("pause", biliShowCtl);
+    v.addEventListener("click", biliToggleCtl);
+  }
+  biliSyncTime();
+  biliShowCtl();
   biliSizeVideo();
+}
+
+/* —— 自制控制条：压在视频底部（原来原生 controls 那一排的位置） —— */
+var biliHideT = null;
+
+function biliShowCtl() {
+  var c = document.getElementById("biliCtl");
+  if (!c) return;
+  c.classList.remove("hide");
+  if (biliHideT) { clearTimeout(biliHideT); biliHideT = null; }
+  var v = document.getElementById("biliVideo");
+  if (v && !v.paused) {
+    biliHideT = setTimeout(function () {
+      var v2 = document.getElementById("biliVideo");
+      var c2 = document.getElementById("biliCtl");
+      if (c2 && v2 && !v2.paused) c2.classList.add("hide");
+    }, 3200);
+  }
+}
+
+function biliToggleCtl() {
+  var c = document.getElementById("biliCtl");
+  if (!c) return;
+  if (c.classList.contains("hide")) { biliShowCtl(); return; }
+  if (biliHideT) { clearTimeout(biliHideT); biliHideT = null; }
+  c.classList.add("hide");
+}
+
+function biliSyncTime() {
+  var v = document.getElementById("biliVideo");
+  if (!v) return;
+  var d = v.duration || 0;
+  var t = v.currentTime || 0;
+  var tm = document.getElementById("biliTime");
+  if (tm) tm.textContent = biliDur(Math.floor(t)) + " / " + biliDur(Math.floor(d));
+  var sk = document.getElementById("biliSeek");
+  if (sk && d > 0 && !sk.dataset.drag) sk.value = String(Math.round(t / d * 1000));
+  biliSetPlayIcon(!v.paused);
+  var mb = document.getElementById("biliMuteBtn");
+  if (mb) mb.textContent = (v.muted || v.volume === 0) ? "🔇" : "🔊";
+}
+
+function biliSeekTo(val) {
+  var v = document.getElementById("biliVideo");
+  var sk = document.getElementById("biliSeek");
+  if (!v || !v.duration) return;
+  if (sk) sk.dataset.drag = "1";
+  v.currentTime = v.duration * (parseInt(val, 10) || 0) / 1000;
+  if (sk) setTimeout(function () { delete sk.dataset.drag; }, 400);
+}
+
+function biliPlayPause() {
+  var v = document.getElementById("biliVideo");
+  if (!v) return;
+  if (v.paused) { try { v.play(); } catch (e) {} } else { try { v.pause(); } catch (e) {} }
+  biliShowCtl();
+}
+
+function biliSetPlayIcon(playing) {
+  var b = document.getElementById("biliPlayBtn");
+  if (b) b.textContent = playing ? "❚❚" : "▶";
+}
+
+function biliMute() {
+  var v = document.getElementById("biliVideo");
+  if (!v) return;
+  v.muted = !v.muted;
+  biliSyncTime();
+  biliShowCtl();
 }
 
 /* 上一集/下一集：多 P 视频在分 P 里走（到头就提示，不跨视频）；
