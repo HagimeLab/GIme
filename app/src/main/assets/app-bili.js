@@ -293,7 +293,7 @@ function biliPlayerView(r, it) {
   if (v) {
     try { v.load(); } catch (e) {}
     v.addEventListener("timeupdate", biliSyncTime);
-    v.addEventListener("loadedmetadata", biliSyncTime);
+    v.addEventListener("loadedmetadata", function () { biliSyncTime(); biliSizeVideo(); });
     v.addEventListener("durationchange", biliSyncTime);
     v.addEventListener("play", biliShowCtl);
     v.addEventListener("pause", biliShowCtl);
@@ -413,7 +413,9 @@ function biliExitFull() {
   var p = document.getElementById("biliPage");
   if (p) p.classList.remove("bili-full");
   var v = document.getElementById("biliVideo");
-  if (v) { v.style.width = ""; v.style.height = ""; v.style.transform = ""; }
+  if (v) { v.style.width = ""; v.style.height = ""; v.style.left = ""; v.style.top = ""; v.style.transform = ""; }
+  var c = document.getElementById("biliCtl");
+  if (c) { c.style.top = ""; c.style.left = ""; c.style.right = ""; c.style.width = ""; }
   var b = document.querySelector("#biliList .bili-fs-btn");
   if (b) b.textContent = "全屏";
 }
@@ -422,18 +424,40 @@ function biliToggleFull() {
   if (biliIsFull()) biliExitFull(); else biliEnterFull();
 }
 
+/* 全屏布局：按视频真实比例算出画面大小，控制条紧贴在画面正下方，
+   整块（画面 + 条）一起居中；不转屏、不动原生旋转。 */
 function biliSizeVideo() {
   var v = document.getElementById("biliVideo");
   if (!v) return;
-  if (!biliIsFull()) { v.style.width = ""; v.style.height = ""; v.style.transform = ""; return; }
-  if (window.innerHeight > window.innerWidth) {
-    v.style.width = "100vh";
-    v.style.height = "100vw";
-    v.style.transform = "translate(-50%,-50%) rotate(90deg)";
-  } else {
-    v.style.width = "100vw";
-    v.style.height = "100vh";
-    v.style.transform = "translate(-50%,-50%) rotate(0deg)";
+  var c = document.getElementById("biliCtl");
+  if (!biliIsFull()) {
+    v.style.width = ""; v.style.height = ""; v.style.left = ""; v.style.top = ""; v.style.transform = "";
+    if (c) { c.style.top = ""; c.style.left = ""; c.style.right = ""; c.style.width = ""; }
+    return;
+  }
+  var W = window.innerWidth;
+  var H = window.innerHeight;
+  var bh = c ? (c.offsetHeight || 0) : 0;
+  if (!bh) bh = 46;
+  var aw = W;
+  var ah = Math.max(60, H - bh - 8);
+  var vw = v.videoWidth || 16;
+  var vh = v.videoHeight || 9;
+  var scale = Math.min(aw / vw, ah / vh);
+  var w = Math.round(vw * scale);
+  var h = Math.round(vh * scale);
+  var top = Math.max(0, Math.round((ah - h) / 2)) + 4;
+  var left = Math.round((W - w) / 2);
+  v.style.width = w + "px";
+  v.style.height = h + "px";
+  v.style.left = left + "px";
+  v.style.top = top + "px";
+  v.style.transform = "none";
+  if (c) {
+    c.style.top = (top + h) + "px";
+    c.style.left = left + "px";
+    c.style.right = "auto";
+    c.style.width = w + "px";
   }
 }
 

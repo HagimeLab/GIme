@@ -802,24 +802,25 @@ button.rec:active { opacity: .62; }
 .bili-pg { border: 1px solid var(--line); background: transparent; color: var(--ink-2);
            border-radius: 999px; padding: 6px 13px; font-size: .75rem; margin: 0 8px 8px 0; }
 .bili-pg.on { background: var(--ink); color: var(--paper); border-color: var(--ink); }
-/* 视频自带那一排控制条：上一集 / 播放暂停 / 进度 / 下一集 / 静音 / 全屏 */
+/* 播放器内嵌控制条：上一集 / 播放暂停 / 时间 / 进度 / 下一集 / 静音 / 全屏 */
 .bili-ctl { position: absolute; left: 0; right: 0; bottom: 0; display: flex; align-items: center;
-            padding: 6px 8px 8px; border-radius: 0 0 12px 12px; color: #fff;
+            height: 46px; padding: 0 8px; border-radius: 0 0 12px 12px; color: #fff;
             background: linear-gradient(rgba(0,0,0,0), rgba(0,0,0,.78));
             transition: opacity .2s linear; }
 .bili-ctl.hide { opacity: 0; pointer-events: none; }
-.bili-cb { border: 0; background: transparent; color: #fff; font-size: .8125rem; line-height: 1;
-           padding: 7px 5px; border-radius: 8px; }
-.bili-cb:active { background: rgba(255,255,255,.18); }
-.bili-time { font-size: .625rem; color: #fff; margin: 0 3px; min-width: 60px; text-align: center;
-             font-variant-numeric: tabular-nums; }
-.bili-seek { flex: 1 1 30px; min-width: 30px; height: 24px; margin: 0 2px; -webkit-appearance: none;
+.bili-cb { flex: 0 0 auto; width: 32px; height: 32px; margin-right: 6px; display: flex;
+           align-items: center; justify-content: center; border: 0; border-radius: 50%;
+           background: rgba(255,255,255,.12); color: #fff; font-size: .8125rem; line-height: 1; }
+.bili-cb:active { background: rgba(255,255,255,.28); }
+.bili-time { flex: 0 0 auto; font-size: .625rem; color: rgba(255,255,255,.85); margin-right: 8px;
+             min-width: 62px; text-align: center; font-variant-numeric: tabular-nums; }
+.bili-seek { flex: 1 1 30px; min-width: 30px; height: 24px; margin: 0 6px 0 0; -webkit-appearance: none;
              background: transparent; }
 .bili-seek::-webkit-slider-runnable-track { height: 3px; border-radius: 2px; background: rgba(255,255,255,.4); }
 .bili-seek::-webkit-slider-thumb { -webkit-appearance: none; width: 12px; height: 12px; margin-top: -4.5px;
                                    border-radius: 50%; background: #fff; }
 .bili-fs-exit { display: none; }
-/* 全屏：整页铺黑，只留视频；竖屏时把 video 转 90°，横过来就是横屏全屏 */
+/* 全屏：画面按真实比例居中，控制条紧贴画面下方，沿用 APP 卡片风格 */
 #biliPage.bili-full { z-index: 1200; background: #000; }
 #biliPage.bili-full .fs-head,
 #biliPage.bili-full .bili-meta,
@@ -827,9 +828,16 @@ button.rec:active { opacity: .62; }
 #biliPage.bili-full .fs-body { padding: 0; }
 #biliPage.bili-full .bili-player { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh;
                                    margin: 0; background: #000; z-index: 1201; }
-#biliPage.bili-full .bili-player video { position: absolute; top: 50%; left: 50%;
-                                         border-radius: 0; background: #000; object-fit: contain; }
-#biliPage.bili-full .bili-ctl { border-radius: 0; padding: 10px 14px calc(14px + var(--sb, 0px)); }
+#biliPage.bili-full .bili-player video { position: absolute; border-radius: 0; background: #000;
+                                         object-fit: contain; }
+#biliPage.bili-full .bili-ctl { right: auto; bottom: auto; height: 46px; border-radius: 10px;
+                                background: var(--raise); border: 1px solid var(--line);
+                                color: var(--ink); }
+#biliPage.bili-full .bili-cb { background: rgba(128,128,128,.14); color: var(--ink); }
+#biliPage.bili-full .bili-cb:active { background: rgba(128,128,128,.3); }
+#biliPage.bili-full .bili-time { color: var(--ink-2); }
+#biliPage.bili-full .bili-seek::-webkit-slider-runnable-track { background: var(--line); }
+#biliPage.bili-full .bili-seek::-webkit-slider-thumb { background: var(--ink); }
 #biliPage.bili-full .bili-fs-exit { display: block; position: absolute; right: 14px; top: 14px;
                                     z-index: 1202; border: 0; border-radius: 999px;
                                     padding: 8px 14px; font-size: .75rem;
