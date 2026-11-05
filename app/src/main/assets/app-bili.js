@@ -36,19 +36,32 @@ function biliOpen() {
     if (window.toast) toast("当前版本还不支持哔哩哔哩收藏");
     return;
   }
-  var el = document.getElementById("biliPage");
-  el.innerHTML =
-    '<div class="fs-head"><button type="button" onclick="biliBack()">‹</button>' +
-    '<h2 id="biliTitle">哔哩哔哩收藏</h2><i></i></div>' +
-    '<div class="fs-body" id="biliBody"></div>';
-  if (openLayers.indexOf(el) < 0) openLayers.push(el);
-  el.classList.add("on");
-  syncLayerScrim();
-  biliView = "folders";
-  biliRefresh();
+  if (typeof goTab === "function") goTab("video");
+  else biliTabRender();
 }
 
-/* 返回键分三层退：播放 → 列表 → 收藏夹 → 关页 */
+/* 视频页（原来的错题本 tab）第一次进来时挂上骨架，之后只重画内容。
+   骨架里的 #biliTitle/#biliBody/#biliList 和以前整页层用同一套 id，
+   所以下面的渲染函数一行都不用改。 */
+function biliTabRender() {
+  var host = document.getElementById("biliHost");
+  if (!host) return;
+  if (!biliHas()) {
+    host.innerHTML = biliEmpty("当前版本还不支持哔哩哔哩收藏");
+    return;
+  }
+  if (!host.getAttribute("data-mounted")) {
+    host.innerHTML =
+      '<div class="bili-head"><button type="button" class="bili-back" onclick="biliBack()">‹</button>' +
+      '<h2 id="biliTitle">哔哩哔哩收藏</h2><i></i></div>' +
+      '<div class="bili-body" id="biliBody"></div>';
+    host.setAttribute("data-mounted", "1");
+    biliView = "folders";
+    biliRefresh();
+  }
+}
+
+/* 返回键分三层退：播放 → 列表 → 收藏夹 → 回首页（视频已经是底部 tab，没有「关页」） */
 function biliBack() {
   if (biliView === "player") {
     if (biliIsFull()) { biliExitFull(); return; }
@@ -60,17 +73,12 @@ function biliBack() {
     biliShowFolders();
     return;
   }
-  biliClose();
+  if (typeof goTab === "function") goTab("home");
 }
 
 function biliClose() {
   biliStopVideo();
-  var el = document.getElementById("biliPage");
-  if (!el) return;
-  el.classList.remove("on");
-  var i = openLayers.indexOf(el);
-  if (i >= 0) openLayers.splice(i, 1);
-  syncLayerScrim();
+  if (typeof goTab === "function") goTab("home");
 }
 
 /* 离开播放页必须把 <video> 的 src 拔掉：不然回环串还占着一条连接，
@@ -78,9 +86,9 @@ function biliClose() {
 function biliStopVideo() {
   biliExitFull();
   var v = document.getElementById("biliVideo");
-  if (!v) return;
+  if (!v || typeof v.removeAttribute !== "function") return;
   try { v.pause(); } catch (e) {}
-  v.removeAttribute("src");
+  try { v.removeAttribute("src"); } catch (e) {}
   try { v.load(); } catch (e) {}
 }
 
@@ -412,7 +420,7 @@ function biliEp(d) {
 /* 全屏：进全屏让原生把 Activity 锁成横屏（跟手机播放器一样），布局交给 CSS；
    退全屏恢复跟随系统方向。Activity 配了 configChanges，转屏不重建，WebView 状态不丢。 */
 function biliIsFull() {
-  var p = document.getElementById("biliPage");
+  var p = document.getElementById("tab-video");
   return !!(p && p.classList.contains("bili-full"));
 }
 
@@ -422,7 +430,7 @@ function biliNativeFull(on) {
 }
 
 function biliEnterFull() {
-  var p = document.getElementById("biliPage");
+  var p = document.getElementById("tab-video");
   if (!p) return;
   p.classList.add("bili-full");
   biliNativeFull(true);
@@ -433,13 +441,13 @@ function biliEnterFull() {
 }
 
 function biliExitFull() {
-  var p = document.getElementById("biliPage");
+  var p = document.getElementById("tab-video");
   if (p) p.classList.remove("bili-full");
   biliNativeFull(false);
   var v = document.getElementById("biliVideo");
-  if (v) { v.style.width = ""; v.style.height = ""; v.style.left = ""; v.style.top = ""; v.style.transform = ""; }
+  if (v && v.style) { v.style.width = ""; v.style.height = ""; v.style.left = ""; v.style.top = ""; v.style.transform = ""; }
   var c = document.getElementById("biliCtl");
-  if (c) { c.style.top = ""; c.style.left = ""; c.style.right = ""; c.style.width = ""; }
+  if (c && c.style) { c.style.top = ""; c.style.left = ""; c.style.right = ""; c.style.width = ""; }
   var b = document.querySelector("#biliList .bili-fs-btn");
   if (b) b.textContent = "全屏";
 }
@@ -452,14 +460,14 @@ function biliToggleFull() {
    控制条浮在画面底部，跟常见手机播放器一致；这里只负责清掉内联尺寸。 */
 function biliSizeVideo() {
   var v = document.getElementById("biliVideo");
-  if (!v) return;
+  if (!v || !v.style) return;
   v.style.width = "";
   v.style.height = "";
   v.style.left = "";
   v.style.top = "";
   v.style.transform = "";
   var c = document.getElementById("biliCtl");
-  if (c) { c.style.top = ""; c.style.left = ""; c.style.right = ""; c.style.width = ""; }
+  if (c && c.style) { c.style.top = ""; c.style.left = ""; c.style.right = ""; c.style.width = ""; }
 }
 
 window.addEventListener("resize", function () {

@@ -1020,7 +1020,7 @@ function chatOuiRoute(verb, arg, m, node, form) {
       if (typeof planNav === "function" && planNav(raw)) return;
     }
     var tab = raw.replace(/^#?tab-/, "");
-    if (["home", "bank", "wrong", "me"].indexOf(tab) < 0) { toast("没有这个页面：" + arg); return; }
+    if (["home", "bank", "video", "me"].indexOf(tab) < 0) { toast("没有这个页面：" + arg); return; }
     closeTop();          /* 卡片在会话面板里，切页之前先把面板收掉 */
     goTab(tab);
     return;
@@ -1098,10 +1098,12 @@ function chatOuiRoute(verb, arg, m, node, form) {
       return;
     }
     if (verb === "wrong") {
-      /* 进了错题本就顺手展开这个题库那一组，省一次点击 */
+      /* 错题本已经在题库页里（整页层）：先进题库再开层，顺手展开这个题库那一组 */
       if (pick.sub) wrongOpen[pick.sub.id] = true;
       closeTop();
-      goTab("wrong");
+      goTab("bank");
+      if (typeof openWrongPage === "function") openWrongPage();
+      else goTab("wrong");
       if (pick.sub) setTimeout(function () { ouiReveal('#wrongList .wgroup[data-sid="' + pick.sub.id + '"]'); }, 280);
       return;
     }

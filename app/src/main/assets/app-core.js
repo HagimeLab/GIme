@@ -1208,7 +1208,7 @@ function optBounce() {
    题库页是「导入卡片 → 筛选标签 → 题库列表卡片」。每组占一个 40ms 槽位，
    列表类那一组内部再按 40ms 逐张排开；单段时长 300ms，曲线用弹簧。
    只用 transform / opacity，Chrome 80 上两者都能被 element.animate 插值。 */
-var TAB_ORDER = ["home", "bank", "wrong", "me"];
+var TAB_ORDER = ["home", "bank", "video", "me"];
 var swapSeq = 0, swapTimer = null;
 
 function pageKids(pg, cls) {
@@ -1234,21 +1234,19 @@ function sectionOf(pg, listId) {
 }
 function enterGroups(which, pg) {
   if (which === "home") {
-    var cats = document.getElementById("cats");
-    var head = pageKids(pg, "cats-head");
     var hero = pageKidById(pg, "planHero");
     return [
       { els: pageKids(pg, "search"), step: 0 },
       { els: hero ? [hero] : [], step: 0 },
-      { els: head.concat(cats ? [].slice.call(cats.children) : []), step: 0 },
-      { els: sectionOf(pg, "tasks"), step: 0 },
       { els: sectionOf(pg, "recent"), step: 0 }
     ];
   }
   if (which === "bank") {
     var list = pageKidById(pg, "bankList");
     var cards = list ? [].slice.call(list.querySelectorAll(".swipe")) : [];
+    var bankCats = pageKidById(pg, "cats");
     return [
+      { els: bankCats ? [].slice.call(bankCats.children) : [], step: 20 },
       { els: list && list.firstElementChild ? [list.firstElementChild] : [], step: 0 },
       { els: list ? [].slice.call(list.querySelectorAll(".tbar")) : [], step: 0 },
       { els: cards.slice(0, 8), step: 40 }
@@ -1292,13 +1290,10 @@ var BOOT_BREATH = 600, BOOT_REVEAL = 700, BOOT_STEP = 60, BOOT_WAIT = 1800;
 var banksLoaded = false;
 
 function bootGroups(home) {
-  var cats = [].slice.call(document.getElementById("cats").children);
   var hero = pageKidById(home, "planHero");
   return [
     { els: pageKids(home, "hello"), step: 0 },
     { els: hero ? [hero] : [], step: 0 },
-    { els: pageKids(home, "cats-head").concat(cats), step: 20 },
-    { els: sectionOf(home, "tasks"), step: 0 },
     { els: sectionOf(home, "recent"), step: 0 },
     { els: [document.getElementById("tabs")], step: 0 }
   ];
@@ -1456,6 +1451,9 @@ function goTab(which) {
   var from = document.querySelector(".page.on");
   var to = document.getElementById("tab-" + which);
   curTab = which;
+  /* 离开视频页就把 <video> 的 src 拔掉：回到列表再进来重新取票，
+     不然回环连接和原生票会一直占着 */
+  if (which !== "video" && typeof biliStopVideo === "function") biliStopVideo();
   /* 按 data-tab 认按钮，不按序号：中间插了一颗大肥鱼，序号已经对不上 TAB_ORDER 了。
      大肥鱼那颗没有 data-tab，所以永远不会被标成选中态。 */
   var tabs = document.querySelectorAll("#tabs .tab");
@@ -1509,49 +1507,6 @@ function tabTap(which) {
    不落盘——重启后展开是最不容易让人迷路的状态 */
 var catsClosed = false;
 
-/* 首页学习资料卡：按错题本的题型分布找薄弱点，交给大肥鱼联网检索 */
-function studyFocus() {
-  var byType = {}, total = 0, best = "", n = 0, i, q, k;
-  for (i = 0; i < BANK.questions.length; i++) {
-    q = BANK.questions[i];
-    if (!inWrong(q)) continue;
-    total++;
-    k = q.type || "single";
-    byType[k] = (byType[k] || 0) + 1;
-  }
-  for (k in byType) if (byType[k] > n) { n = byType[k]; best = k; }
-  return { total: total, type: best, label: best ? typeName(best) : "", count: n };
-}
-function renderStudyCard() {
-  var el = document.getElementById("studyCard");
-  if (!el) return;
-  var f = studyFocus();
-  var on = typeof webSearchOn === "function" && webSearchOn();
-  var sub = f.total
-    ? "错题本里有 " + f.total + " 道错题" + (f.label ? "，" + f.label + "最多（" + f.count + " 道）" : "") + "；联网找 3 份适合的资料"
-    : "先做几道题，我再按你的薄弱点联网找资料";
-  el.innerHTML = '<div class="study-card">' +
-    '<div class="sc-top">' +
-      '<span class="sc-ic"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H20v16H6.5A2.5 2.5 0 0 0 4 21.5z"/><path d="M4 5.5v16"/></svg></span>' +
-      '<div class="sc-copy"><b>今日学习资料</b><em>' + esc(sub) + "</em></div>" +
-      '<span class="sc-net' + (on ? " on" : "") + '">' + (on ? "联网" : "未联网") + "</span>" +
-    "</div>" +
-    '<button class="sc-go" onclick="studyMaterials()"><span>让大肥鱼找资料</span>' +
-      '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l6 6-6 6"/></svg></button>' +
-  "</div>";
-}
-function studyMaterials() {
-  if (typeof webSearchOn === "function" && !webSearchOn()) {
-    toast("先在聊天页打开联网搜索");
-    return;
-  }
-  var f = studyFocus();
-  var focus = f.total ? "，尤其是" + f.label + "（" + f.count + " 道错题）" : "";
-  var prompt = "结合我的学习情况和错题" + focus +
-    "，联网帮我找 3 份适合的学习资料，给出可点击链接、来源和推荐理由；不要编造链接。";
-  openChatTab();
-  chatAsk(prompt);
-}
 function renderHome() {
   /* 今日待刷 + 进行中方案合成一张 Hero；方案域还没加载时留空，不挡首页 */
   var hero = document.getElementById("planHero");
@@ -1566,21 +1521,24 @@ function renderHome() {
   sub.textContent = noQ ? "" : "共 " + all.total + " 题 · 已刷 " + all.seen + " 题";
   sub.hidden = noQ;
 
-  var cats = "";
+  renderRecent();
+}
+
+/* 六张题型卡片：题库分类已经从首页搬到题库页，DOM 还是同一个 #cats，
+   只由 renderBank 画；这里单独抽出来，省得两处各写一遍 */
+function catsHtml() {
+  var h = "";
   TYPES.forEach(function (t) {
     var n, sub2;
     if (t.tf === "exam") { n = examN(); sub2 = n + " 题 / 卷"; }
     else { n = stats("all", t.tf).total; sub2 = n + " 题"; }
-    cats += '<div class="cat-wrap" data-tf="' + t.tf + '">' +
+    h += '<div class="cat-wrap" data-tf="' + t.tf + '">' +
               '<button class="cat" onclick="catGo(&quot;' + t.tf + '&quot;)">' +
                 '<svg class="ico" viewBox="0 0 24 24">' + t.ico + "</svg>" +
                 "<b>" + t.name + "</b><i>" + sub2 + "</i></button>" +
             "</div>";
   });
-  document.getElementById("cats").innerHTML = cats;
-  syncCatsFold();
-  renderTasks(noQ);
-  renderStudyCard();
+  return h;
 }
 
 /* 折叠：只改一个容器的类，六张卡片一起动，不会逐张错位。
@@ -1639,47 +1597,9 @@ function catGo(tf) {
   startSession("practice", "all", tf, "cat");
 }
 
-/* 空题库时只留一张卡：标题说清楚「还没有题目」，副标题说清楚点进去做什么。
-   格式说明由导入面板负责，这里不再重复一遍 */
-function emptyTaskHtml() {
-  return '<button class="task" onclick="openImport()">' +
-           '<span class="ck"><span class="box"></span></span>' +
-           '<span class="bd"><b>还没有题目</b><small>点这里导入题库</small></span>' +
-           '<span class="rt">导入</span></button>';
-}
-
-function renderTasks(noQ) {
-  var rows = noQ ? emptyTaskHtml() : "", anyBank = false;
-  BANK.subjects.forEach(function (s) {
-    var t = stats(s.id);
-    /* 与题库页同一条过滤：一道题都没有的题库不出现在这里。
-       少了这一格，「今日待刷」会列出题库页里根本看不到的名字（用户报的那条）。 */
-    if (!t.total) return;
-    anyBank = true;
-    var left = t.total - t.seen;
-    rows += '<div class="swipe" data-sid="' + s.id + '">' +
-              '<div class="swipe-acts">' +
-                '<button class="swipe-act" onclick="askRenameBank(&quot;' + s.id + '&quot;)">改名</button>' +
-                '<button class="swipe-act" onclick="askDeleteBank(&quot;' + s.id + '&quot;)">删除</button>' +
-              "</div>" +
-              '<button class="task" onclick="pickMode(&quot;practice&quot;,&quot;' + s.id + '&quot;)">' +
-              '<span class="ck"><span class="box' + (left <= 0 ? " ok" : "") + '"></span></span>' +
-              '<span class="bd"><b>' + esc(s.name) + "</b><small>" +
-                (left <= 0 ? "已全部刷过" : "剩余 " + left + " 题未刷") + " · 完成率 " + t.done + "%</small></span>" +
-              '<span class="rt">' + left + "<i>题</i></span>" +
-            "</button></div>";
-  });
-  if (anyBank) rows += '<div class="sl-hint" style="margin:-4px 0 18px">左滑题库行可以改名或删除</div>';
-  var w = wrongList();
-  if (!noQ || w.length) {
-    rows += '<button class="task" onclick="pickMode(&quot;wrong&quot;,&quot;all&quot;)">' +
-              '<span class="ck"><span class="box' + (w.length ? "" : " ok") + '"></span></span>' +
-              '<span class="bd"><b>错题本</b><small>' +
-              (w.length ? "答错过的题，答对不会自动移出" : "已经清空了") + "</small></span>" +
-              '<span class="rt">' + w.length + "<i>题</i></span></button>";
-  }
-  document.getElementById("tasks").innerHTML = rows;
-
+/* 首页只留「最近练习」：题库分类和今日待刷已经搬到题库页。
+   空题库时这张卡显示「还没有练习记录」，入口在题库页的导入卡 */
+function renderRecent() {
   var rec = BANK.subjects.map(function (s) {
     var t = stats(s.id);
     t.id = s.id; t.name = s.name;
@@ -1697,6 +1617,8 @@ function renderTasks(noQ) {
              '<span class="p"><b>' + t.done + "%</b><small>完成率</small></span></button>";
   }).join("") : '<div class="cap" style="margin:0">还没有练习记录</div>';
 }
+/* 兼容旧调用点：以前渲染「今日待刷 + 最近练习」，现在只剩最近练习 */
+function renderTasks() { renderRecent(); }
 
 function wrongList() {
   return BANK.questions.filter(inWrong);
@@ -1732,6 +1654,21 @@ function drawTfUnderline() {
 }
 
 function renderBank() {
+  var catsEl = document.getElementById("cats");
+  if (catsEl) { catsEl.innerHTML = catsHtml(); syncCatsFold(); }
+
+  /* 错题本从导航栏搬进题库：一张入口卡，点开整页层 */
+  var we = document.getElementById("wrongEntry");
+  if (we) {
+    var wl = wrongList();
+    we.innerHTML = '<button class="task" onclick="openWrongPage()">' +
+        '<span class="ck"><span class="box' + (wl.length ? "" : " ok") + '"></span></span>' +
+        '<span class="bd"><b>错题本</b><small>' +
+        (wl.length ? "答错过的题，答对不会自动移出；重做对后到「管理」里勾选移出" : "已经清空了") +
+        "</small></span>" +
+        '<span class="rt">' + wl.length + "<i>题</i></span></button>";
+  }
+
   var bar = '<div class="tbar scroll"><i class="tbar-u"></i>' + BANK_TAGS.map(function (t) {
     return '<button class="' + (bankTf === t[0] ? "on" : "") + '" onclick="setBankTf(&quot;' + t[0] + '&quot;)">' +
            t[1] + "</button>";
@@ -1857,6 +1794,21 @@ function renderWrong() {
   document.getElementById("wrongList").innerHTML = h;
 }
 var wrongOpen = {};   /* 每个库的错题块是否展开；默认收起 */
+
+/* 错题本现在从题库页的入口卡打开，是整页层；返回键由 openLayers 统一处理 */
+function openWrongPage() {
+  var el = document.getElementById("wrongPage");
+  if (!el) return;
+  renderWrong();
+  if (typeof openLayer === "function") openLayer(el);
+  else { el.classList.add("on"); if (openLayers.indexOf(el) < 0) openLayers.push(el); syncLayerScrim(); }
+}
+function closeWrongPage() {
+  var el = document.getElementById("wrongPage");
+  if (!el) return;
+  if (typeof closeLayer === "function") closeLayer(el);
+  else { el.classList.remove("on"); var i = openLayers.indexOf(el); if (i >= 0) openLayers.splice(i, 1); syncLayerScrim(); }
+}
 function toggleWrongGroup(sid) { wrongOpen[sid] = !wrongOpen[sid]; renderWrong(); }
 function startWrongBank(sid) { startSession("wrong", sid, ""); }
 function enterBatch() { batchOn = true; batchSel = {}; renderWrong(); }
@@ -2013,7 +1965,7 @@ function row(k, title, sub, sw, on, mark) {
 function renderAll() {
   if (curTab === "home") renderHome();
   else if (curTab === "bank") { renderBank(); requestAnimationFrame(stackCards); }
-  else if (curTab === "wrong") renderWrong();
+  else if (curTab === "video") { if (typeof biliTabRender === "function") biliTabRender(); }
   else renderMe();
 }
 

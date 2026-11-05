@@ -494,11 +494,6 @@ function closeTop() {
 }
 window.onBack = function () {
   var top = openLayers[openLayers.length - 1];
-  /* 哔哩哔哩收藏：播放 → 列表 → 收藏夹 → 关页，一层层退，别一按返回就整页消失 */
-  if (top && top.id === "biliPage") {
-    if (typeof biliBack === "function") { biliBack(); return true; }
-    return closeTop();
-  }
   /* 方案页在最上面：详情先回列表，再按一次才关整页。
      面板/弹窗压在方案页上面时仍先收面板——不能从详情背后偷偷换页。 */
   if (top && top.id === "planPage") {
@@ -508,6 +503,11 @@ window.onBack = function () {
   /* 卡片悬浮窗压在对话上：先把它收回气泡，不能一按返回把整个对话关掉 */
   if (typeof chatOuiBack === "function" && chatOuiBack()) return true;
   if (closeTop()) return true;
+  /* 视频页（原错题本 tab）：播放 → 列表 → 收藏夹 → 回首页，一层层退 */
+  if (curTab === "video" && typeof biliBack === "function") {
+    biliBack();
+    return true;
+  }
   var fs = document.getElementById("fs");
   if (fs.classList.contains("on")) { closeFS(); return true; }
   if (document.getElementById("quiz").classList.contains("on")) { exitQuiz(); return true; }
