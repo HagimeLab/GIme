@@ -4,7 +4,7 @@
 
 这张表是 **P0 的导出面**：把现在暴露出去的东西一次列清楚，标明每个方法的入参形状与信任级别，供 P2 设计 AgentLoop 的工具注册时对照，也供后续安全收口时判断「哪些口子必须先收紧」。
 
-- 生成依据：`app/src/main/java/com/fan/shuatiku/MainActivity.java` 里全部 `@JavascriptInterface` 注解方法（当前 **52 个**）。
+- 生成依据：`app/src/main/java/com/fan/shuatiku/MainActivity.java` 里全部 `@JavascriptInterface` 注解方法（当前 **53 个**）。
 - P0 已加闸的方法在「P0 校验」一列写明；标 `—` 的表示本次未改动（见文末「P0 没做什么」）。
 - 校验规则集中在 `BridgeGuard.java`（纯逻辑、零 Android 依赖），回归用例在 `tools/BridgeTest.java`，由 `tools/check.cmd` 的 `js bridge guard` 段执行。
 
@@ -116,6 +116,7 @@
 | 50 | `biliFolders()` | — | `String`(JSON) | L0 | — | 收藏夹清单（只读）`{ok,folders:[{mediaId,title,count}]}` |
 | 51 | `biliItems(fid, pn)` | `fid`、`pn` | `String`(JSON) | L0 | **`biliFid` / `biliPn`** | 某个收藏夹的分页（每页 20 条）`{ok,list,hasMore}` |
 | 52 | `biliPrepare(bvid, page)` | `bvid`、`page` | `String`(JSON) | L2 | **`biliBvid` / `biliPage`** | 取 cid → playurl → 立刻换回环编号；回包里的 `src` 只可能是 `127.0.0.1:8766`，不带上游直链也不带 cookie |
+| 53 | `biliFullscreen(on)` | `on` | `void` | L2 | — | 进/退全屏：`true` 把 Activity 锁成横屏（`SENSOR_LANDSCAPE`），`false` 恢复跟随系统；只动方向，不碰页面状态 |
 
 ## P0 加的闸门（`BridgeGuard`）
 

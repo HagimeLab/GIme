@@ -393,17 +393,23 @@ function biliEp(d) {
   if (window.toast) toast(d > 0 ? "已经是最后一个了" : "已经是第一个了");
 }
 
-/* 全屏：不动原生旋转，整页铺黑 + 竖屏时把 <video> 转 90°，
-   手机横过来就是正常横屏全屏，也躲开了 Activity 重建丢状态。 */
+/* 全屏：进全屏让原生把 Activity 锁成横屏（跟手机播放器一样），布局交给 CSS；
+   退全屏恢复跟随系统方向。Activity 配了 configChanges，转屏不重建，WebView 状态不丢。 */
 function biliIsFull() {
   var p = document.getElementById("biliPage");
   return !!(p && p.classList.contains("bili-full"));
+}
+
+/* 调原生方向锁；桥方法缺失时静默降级（页面自己仍然铺黑）。 */
+function biliNativeFull(on) {
+  try { if (window.Android && Android.biliFullscreen) Android.biliFullscreen(!!on); } catch (e) {}
 }
 
 function biliEnterFull() {
   var p = document.getElementById("biliPage");
   if (!p) return;
   p.classList.add("bili-full");
+  biliNativeFull(true);
   biliSizeVideo();
   var b = document.querySelector("#biliList .bili-fs-btn");
   if (b) b.textContent = "退出全屏";
@@ -412,6 +418,7 @@ function biliEnterFull() {
 function biliExitFull() {
   var p = document.getElementById("biliPage");
   if (p) p.classList.remove("bili-full");
+  biliNativeFull(false);
   var v = document.getElementById("biliVideo");
   if (v) { v.style.width = ""; v.style.height = ""; v.style.left = ""; v.style.top = ""; v.style.transform = ""; }
   var c = document.getElementById("biliCtl");
