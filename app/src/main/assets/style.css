@@ -827,12 +827,16 @@ button.rec:active { opacity: .62; }
 #biliPage.bili-full .bili-pages { display: none; }
 #biliPage.bili-full .fs-body { padding: 0; }
 #biliPage.bili-full .bili-player { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh;
-                                   margin: 0; background: #000; z-index: 1201; }
-#biliPage.bili-full .bili-player video { position: absolute; top: 0; left: 0; width: 100%; height: 100%;
-                                         border-radius: 0; background: #000; object-fit: contain; }
-#biliPage.bili-full .bili-ctl { border-radius: 0; height: auto;
-                                padding: 7px 14px calc(7px + var(--sb, 0px));
-                                background: linear-gradient(rgba(0,0,0,0), rgba(0,0,0,.85)); }
+                                   margin: 0; background: #000; z-index: 1201;
+                                   display: flex; flex-direction: column; }
+/* 画面占满控制条以上的整块区域，控制条单独占底部一条黑边，不压画面 */
+#biliPage.bili-full .bili-player video { position: relative; flex: 1 1 auto; min-height: 0;
+                                         width: 100%; height: auto; border-radius: 0;
+                                         background: #000; object-fit: contain; }
+#biliPage.bili-full .bili-ctl { position: relative; flex: 0 0 auto; left: auto; right: auto; bottom: auto;
+                                border-radius: 0; height: auto;
+                                padding: 6px 14px calc(6px + var(--sb, 0px));
+                                background: #000; border-top: 1px solid rgba(255,255,255,.08); }
 #biliPage.bili-full .bili-fs-exit { display: block; position: absolute; right: 14px; top: 14px;
                                     z-index: 1202; border: 0; border-radius: 999px;
                                     padding: 8px 14px; font-size: .75rem;

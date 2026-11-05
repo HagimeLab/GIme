@@ -1273,9 +1273,18 @@ public class MainActivity extends Activity {
             runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
+                    /* 退全屏先明确转回竖屏，再把方向交还系统：
+                       手机平放在桌上时传感器给的是「不变」，只给 UNSPECIFIED 会卡在横屏。 */
                     setRequestedOrientation(on
                             ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                            : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+                            : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+                    if (!on) {
+                        getWindow().getDecorView().postDelayed(new Runnable() {
+                            @Override public void run() {
+                                setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+                            }
+                        }, 800);
+                    }
                     View decor = getWindow().getDecorView();
                     if (on) {
                         decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE

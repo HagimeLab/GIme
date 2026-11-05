@@ -267,10 +267,10 @@ function biliPlayerView(r, it) {
           (poster ? ' poster="' + esc(poster) + '"' : "") +
           ' src="' + esc(r.src) + '"></video>' +
           '<div class="bili-ctl" id="biliCtl">' +
-            '<button type="button" class="bili-cb" onclick="biliEp(-1)" title="上一集">⏮</button>' +
             '<button type="button" class="bili-cb" id="biliPlayBtn" onclick="biliPlayPause()">▶</button>' +
             '<span class="bili-time" id="biliTime">0:00 / 0:00</span>' +
             '<input type="range" class="bili-seek" id="biliSeek" min="0" max="1000" value="0" oninput="biliSeekTo(this.value)">' +
+            '<button type="button" class="bili-cb" onclick="biliEp(-1)" title="上一集">⏮</button>' +
             '<button type="button" class="bili-cb" onclick="biliEp(1)" title="下一集">⏭</button>' +
             '<button type="button" class="bili-cb" id="biliMuteBtn" onclick="biliMute()">🔊</button>' +
             '<button type="button" class="bili-cb" id="biliFsBtn" onclick="biliToggleFull()" title="全屏">⛶</button>' +
@@ -313,7 +313,8 @@ function biliShowCtl() {
   c.classList.remove("hide");
   if (biliHideT) { clearTimeout(biliHideT); biliHideT = null; }
   var v = document.getElementById("biliVideo");
-  if (v && !v.paused) {
+  /* 全屏时控制条单独占底部一条，不自动隐藏，免得黑边空着 */
+  if (v && !v.paused && !biliIsFull()) {
     biliHideT = setTimeout(function () {
       var v2 = document.getElementById("biliVideo");
       var c2 = document.getElementById("biliCtl");
@@ -325,6 +326,7 @@ function biliShowCtl() {
 function biliToggleCtl() {
   var c = document.getElementById("biliCtl");
   if (!c) return;
+  if (biliIsFull()) { biliShowCtl(); return; }
   if (c.classList.contains("hide")) { biliShowCtl(); return; }
   if (biliHideT) { clearTimeout(biliHideT); biliHideT = null; }
   c.classList.add("hide");
@@ -411,6 +413,7 @@ function biliEnterFull() {
   p.classList.add("bili-full");
   biliNativeFull(true);
   biliSizeVideo();
+  biliShowCtl();
   var b = document.querySelector("#biliList .bili-fs-btn");
   if (b) b.textContent = "退出全屏";
 }
