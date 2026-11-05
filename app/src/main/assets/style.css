@@ -843,6 +843,65 @@ button.rec:active { opacity: .62; }
                                     padding: 8px 14px; font-size: .75rem;
                                     background: rgba(0,0,0,.55); color: #fff; }
 
+/* 收藏夹升级：卡片化（用户卡 / 收藏夹 / 视频条目），全部复用既有令牌 */
+.bili-user { display: flex; align-items: center; background: var(--raise); border: 0;
+             border-radius: var(--r-in); padding: 14px 16px; margin: 4px 0 18px;
+             box-shadow: var(--sh-soft); }
+.bili-ava { flex: 0 0 48px; width: 48px; height: 48px; border-radius: 50%;
+            object-fit: cover; background: var(--surface); box-shadow: var(--sh-sm); }
+.bili-ava-txt { display: flex; align-items: center; justify-content: center;
+                font-weight: 700; color: var(--ink-2); font-size: 1.125rem; }
+.bili-who { flex: 1; margin-left: 14px; min-width: 0; }
+.bili-who b { font-size: 1rem; font-weight: 600; display: block;
+              overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bili-who small { display: flex; align-items: center; font-size: .75rem;
+                  color: var(--ink-2); margin-top: 4px; }
+.bili-dot { display: inline-block; width: 6px; height: 6px; border-radius: 50%;
+            background: var(--ok); margin-right: 6px; }
+.bili-ghost { background: transparent; color: var(--ink-2); border: 1px solid var(--line);
+              padding: 7px 14px; font-weight: 500; }
+.bili-list { display: block; }
+.bili-folder { display: flex; align-items: center; background: var(--raise);
+               border-radius: var(--r-in); padding: 14px 16px; margin-bottom: 10px;
+               box-shadow: var(--sh-soft); transition: transform .16s var(--ease); }
+.bili-folder:active { transform: scale(.995); }
+.bili-fbadge { flex: 0 0 44px; width: 44px; height: 44px; border-radius: 14px;
+               display: flex; align-items: center; justify-content: center;
+               background: var(--surface); box-shadow: var(--sink);
+               font-size: 1.0625rem; font-weight: 700; color: var(--ink); }
+.bili-fmain { flex: 1; margin-left: 14px; min-width: 0; }
+.bili-fmain b { font-size: .9375rem; font-weight: 600; display: block;
+                overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bili-fmain small { font-size: .75rem; color: var(--ink-2); }
+.bili-rt { color: var(--ink-3); font-size: 1rem; margin-left: 8px; }
+.bili-sec { font-size: .75rem; color: var(--ink-3); padding: 2px 2px 10px; }
+.bili-v { display: flex; align-items: flex-start; background: var(--raise);
+          border-radius: var(--r-in); padding: 10px; margin-bottom: 10px;
+          box-shadow: var(--sh-soft); transition: transform .16s var(--ease); }
+.bili-v:active { transform: scale(.995); }
+.bili-vthumb { position: relative; flex: 0 0 42%; width: 42%; padding-top: 23.6%;
+               border-radius: 12px; overflow: hidden; background: var(--surface); }
+.bili-vthumb img { position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+                   object-fit: cover; display: block; }
+.bili-vdur { position: absolute; right: 5px; bottom: 5px; font-style: normal;
+             font-size: .625rem; color: #fff; background: rgba(0,0,0,.72);
+             border-radius: 6px; padding: 1px 5px; font-variant-numeric: tabular-nums; }
+.bili-vtag { position: absolute; left: 0; right: 0; bottom: 0; font-style: normal;
+             font-size: .625rem; color: #fff; background: rgba(0,0,0,.6);
+             padding: 3px 6px; text-align: center; }
+.bili-v-off .bili-vthumb img { filter: grayscale(1); opacity: .6; }
+.bili-vmain { flex: 1; margin-left: 12px; min-width: 0; padding-top: 2px; }
+.bili-vt { font-size: .875rem; font-weight: 600; line-height: 1.45;
+           display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+           overflow: hidden; }
+.bili-vmain small { display: block; font-size: .6875rem; color: var(--ink-3); margin-top: 6px;
+                    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bili-chips { display: flex; flex-wrap: wrap; margin-top: 8px; }
+.bili-chip { font-size: .6875rem; color: var(--ink-2); background: var(--surface);
+             border-radius: 999px; padding: 3px 10px; margin: 0 8px 6px 0; }
+.bili-more { display: block; width: max-content; margin: 16px auto 4px;
+             border: 1px solid var(--line); border-radius: 999px;
+             padding: 9px 20px; font-size: .8125rem; color: var(--ink-2); }
 /* ---------------- 动效：主题圆形扩散 / 涟漪 / 弹性 ---------------- */
 ::view-transition-old(root), ::view-transition-new(root) { animation: none; mix-blend-mode: normal; }
 ::view-transition-new(root) { animation: vt-in .5s ease-in-out; }

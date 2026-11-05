@@ -103,12 +103,12 @@ function biliRefresh() {
     return;
   }
   body.innerHTML =
-    '<div class="bili-card bili-user">' +
-      (s.face ? '<img class="bili-ava" src="' + esc(s.face) + '" alt="">' : "") +
+    '<div class="bili-user">' +
+      (s.face ? '<img class="bili-ava" src="' + esc(s.face) + '" alt="">' : '<span class="bili-ava bili-ava-txt">B</span>') +
       '<div class="bili-who"><b>' + esc(s.uname || ("mid " + s.mid)) + '</b>' +
-      '<small>已绑定 · 只读</small></div>' +
-      '<button type="button" class="bili-btn" onclick="biliLogout()">退出绑定</button>' +
-    '</div><div id="biliList"></div>';
+      '<small><i class="bili-dot"></i>已绑定 · 只读</small></div>' +
+      '<button type="button" class="bili-btn bili-ghost" onclick="biliLogout()">退出绑定</button>' +
+    '</div><div id="biliList" class="bili-list"></div>';
   biliShowFolders();
 }
 
@@ -152,8 +152,9 @@ function biliShowFolders() {
   var h = "";
   for (var i = 0; i < biliFolders.length; i++) {
     var f = biliFolders[i];
-    h += '<div class="row bili-item" onclick="biliOpenFolder(' + i + ')"><span>' +
-         esc(f.title) + '<em>' + f.count + ' 个视频</em></span>' +
+    h += '<div class="bili-folder" onclick="biliOpenFolder(' + i + ')">' +
+         '<span class="bili-fbadge">' + esc((f.title || "收").charAt(0)) + '</span>' +
+         '<span class="bili-fmain"><b>' + esc(f.title) + '</b><small>' + f.count + ' 个视频</small></span>' +
          '<span class="bili-rt">›</span></div>';
   }
   box.innerHTML = h;
@@ -195,17 +196,27 @@ function biliRenderItems() {
   var box = document.getElementById("biliList");
   if (!box || !biliCur) return;
   var h = "";
-  if (!biliCur.list.length) h = biliEmpty("这个收藏夹还是空的");
+  if (!biliCur.list.length) {
+    h = biliEmpty("这个收藏夹还是空的");
+  } else {
+    h = '<div class="bili-sec">共 ' + biliCur.list.length + ' 个视频</div>';
+  }
   for (var i = 0; i < biliCur.list.length; i++) {
     var it = biliCur.list[i];
     var act = it.playable
       ? ' onclick="biliPlay(' + i + ')"'
       : ' onclick="biliNote(' + i + ')"';
-    h += '<div class="row bili-item' + (it.playable ? "" : " bili-off") + '"' + act + '><span>' +
-         esc(it.title || it.bvid) +
-         '<em>' + (it.upper ? esc(it.upper) + " · " : "") + biliDur(it.duration) +
-         (it.playable ? "" : " · " + esc(it.note || "不可播")) + '</em></span>' +
-         '<span class="bili-rt">›</span></div>';
+    var cov = it.cover
+      ? '<img src="' + esc(it.cover) + '" alt="" loading="lazy" onerror="this.style.display=\'none\'">'
+      : "";
+    h += '<div class="bili-v' + (it.playable ? "" : " bili-v-off") + '"' + act + '>' +
+         '<div class="bili-vthumb">' + cov +
+           '<i class="bili-vdur">' + biliDur(it.duration) + '</i>' +
+           (it.playable ? "" : '<i class="bili-vtag">' + esc(it.note || "不可播") + '</i>') +
+         '</div>' +
+         '<div class="bili-vmain"><b class="bili-vt">' + esc(it.title || it.bvid) + '</b>' +
+         '<small>' + (it.upper ? esc(it.upper) : "未知 UP") + '</small></div>' +
+         '</div>';
   }
   if (biliCur.hasMore) {
     h += '<div class="bili-more" onclick="biliLoadMore()">加载更多</div>';
@@ -277,9 +288,12 @@ function biliPlayerView(r, it) {
           '</div>' +
           '<button type="button" class="bili-fs-exit" onclick="biliToggleFull()">退出全屏</button></div>' +
           '<div class="bili-meta"><b>' + esc(r.title || (it && it.title) || "") + '</b>' +
-          '<small>' + esc(r.part || "") + ' · P' + r.page + '/' + r.pages +
-          (r.qualityName ? ' · ' + esc(r.qualityName) : "") +
-          (r.duration ? ' · ' + biliDur(r.duration) : "") + '</small></div>';
+          '<div class="bili-chips">' +
+            '<span class="bili-chip">P' + r.page + '/' + r.pages + '</span>' +
+            (r.qualityName ? '<span class="bili-chip">' + esc(r.qualityName) + '</span>' : "") +
+            (r.duration ? '<span class="bili-chip">' + biliDur(r.duration) + '</span>' : "") +
+            (r.part ? '<span class="bili-chip">' + esc(r.part) + '</span>' : "") +
+          '</div></div>';
   if (r.pages > 1) {
     h += '<div class="bili-pages">';
     for (var p = 1; p <= r.pages; p++) {
