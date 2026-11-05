@@ -820,7 +820,7 @@ button.rec:active { opacity: .62; }
 .bili-seek::-webkit-slider-thumb { -webkit-appearance: none; width: 12px; height: 12px; margin-top: -4.5px;
                                    border-radius: 50%; background: #fff; }
 .bili-fs-exit { display: none; }
-/* 全屏：画面按真实比例居中，控制条紧贴画面下方，沿用 APP 卡片风格 */
+/* 全屏：视频铺满整屏（object-fit: contain 留黑边），控制条浮在画面底部，跟常见手机播放器一致 */
 #biliPage.bili-full { z-index: 1200; background: #000; }
 #biliPage.bili-full .fs-head,
 #biliPage.bili-full .bili-meta,
@@ -828,16 +828,11 @@ button.rec:active { opacity: .62; }
 #biliPage.bili-full .fs-body { padding: 0; }
 #biliPage.bili-full .bili-player { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh;
                                    margin: 0; background: #000; z-index: 1201; }
-#biliPage.bili-full .bili-player video { position: absolute; border-radius: 0; background: #000;
-                                         object-fit: contain; }
-#biliPage.bili-full .bili-ctl { right: auto; bottom: auto; height: 46px; border-radius: 10px;
-                                background: var(--raise); border: 1px solid var(--line);
-                                color: var(--ink); }
-#biliPage.bili-full .bili-cb { background: rgba(128,128,128,.14); color: var(--ink); }
-#biliPage.bili-full .bili-cb:active { background: rgba(128,128,128,.3); }
-#biliPage.bili-full .bili-time { color: var(--ink-2); }
-#biliPage.bili-full .bili-seek::-webkit-slider-runnable-track { background: var(--line); }
-#biliPage.bili-full .bili-seek::-webkit-slider-thumb { background: var(--ink); }
+#biliPage.bili-full .bili-player video { position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+                                         border-radius: 0; background: #000; object-fit: contain; }
+#biliPage.bili-full .bili-ctl { border-radius: 0; height: auto;
+                                padding: 7px 14px calc(7px + var(--sb, 0px));
+                                background: linear-gradient(rgba(0,0,0,0), rgba(0,0,0,.85)); }
 #biliPage.bili-full .bili-fs-exit { display: block; position: absolute; right: 14px; top: 14px;
                                     z-index: 1202; border: 0; border-radius: 999px;
                                     padding: 8px 14px; font-size: .75rem;
