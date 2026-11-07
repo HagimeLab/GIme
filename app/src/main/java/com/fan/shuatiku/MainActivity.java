@@ -173,6 +173,8 @@ public class MainActivity extends Activity {
         }
         WebSettings s = web.getSettings();
         s.setJavaScriptEnabled(true);
+        /* 允许程序化自动播放：上一集播完要自动接下一集，不能因为没有用户手势被策略拦下 */
+        s.setMediaPlaybackRequiresUserGesture(false);
         s.setDomStorageEnabled(true);
         s.setTextZoom(100);
         /* 首帧之前 WebView 自己会刷一层底色。写死浅色等于深色主题用户每次冷启动
@@ -806,6 +808,15 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onPause() {
+        super.onPause();
+        // 退到后台（HOME / 锁屏 / 切到别的 App）：让正在播放的视频默认暂停，回来继续
+        if (pageReady) {
+            try { js("window.gimeHostPause&&window.gimeHostPause();"); } catch (Exception ignored) {}
+        }
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         if (remindCheckPending && pageReady) {
@@ -1293,6 +1304,73 @@ public class MainActivity extends Activity {
                     }
                 }
             });
+        }
+
+        /** 播放器音量：读取设备媒体音量（STREAM_MUSIC），让 App 内音量与系统音量一致。
+            同步返回 JSON：{"ok":true,"max":15,"cur":7}。 */
+        @JavascriptInterface
+        public String biliVolume() {
+            try {
+                android.media.AudioManager am = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
+                if (am == null) return "{\"ok\":false,\"error\":\"no_audio\"}";
+                int max = am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC);
+                int cur = am.getStreamVolume(android.media.AudioManager.STREAM_MUSIC);
+                return "{\"ok\":true,\"max\":" + max + ",\"cur\":" + cur + "}";
+            } catch (Exception e) {
+                return "{\"ok\":false,\"error\":\"err\"}";
+            }
+        }
+
+        /** 设置设备媒体音量（STREAM_MUSIC）。flag=0 不弹系统音量条，UI 由页面自绘。 */
+        @JavascriptInterface
+        public void biliSetVolume(final int cur) {
+            try {
+                android.media.AudioManager am = (android.media.AudioManager) getSystemService(AUDIO_SERVICE);
+                if (am == null) return;
+                int max = am.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC);
+                int val = cur < 0 ? 0 : (cur > max ? max : cur);
+                am.setStreamVolume(android.media.AudioManager.STREAM_MUSIC, val, 0);
+            } catch (Exception e) { /* 静默降级 */ }
+        }
+
+        /** 播放器亮度：读取当前窗口亮度（未单独覆盖时回落到系统亮度百分比）。
+            同步返回 JSON：{"ok":true,"cur":0-100}。 */
+        @JavascriptInterface
+        public String biliBrightness() {
+            try {
+                float b = getWindow().getAttributes().screenBrightness;
+                int cur;
+                if (b < 0) {
+                    int sys = android.provider.Settings.System.getInt(getContentResolver(),
+                            android.provider.Settings.System.SCREEN_BRIGHTNESS, 128);
+                    cur = Math.round(sys * 100f / 255f);
+                } else {
+                    cur = Math.round(b * 100f);
+                }
+                if (cur < 0) cur = 0;
+                if (cur > 100) cur = 100;
+                return "{\"ok\":true,\"cur\":" + cur + "}";
+            } catch (Exception e) {
+                return "{\"ok\":false,\"error\":\"err\"}";
+            }
+        }
+
+        /** 设置窗口亮度（0-100）：直接改变本窗口的显示亮度，与设备屏幕亮度同步可见；
+            不写系统设置、免权限。退出 App 后该覆盖自动失效，回到系统亮度。 */
+        @JavascriptInterface
+        public void biliSetBrightness(final int pct) {
+            try {
+                final int p = pct < 1 ? 1 : (pct > 100 ? 100 : pct);
+                runOnUiThread(new Runnable() {
+                    public void run() {
+                        try {
+                            WindowManager.LayoutParams lp = getWindow().getAttributes();
+                            lp.screenBrightness = p / 100f;
+                            getWindow().setAttributes(lp);
+                        } catch (Exception e) { }
+                    }
+                });
+            } catch (Exception e) { /* 静默降级 */ }
         }
 
         /** 页面换肤时同步系统栏图标深浅和窗口底色。 */

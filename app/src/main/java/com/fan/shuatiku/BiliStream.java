@@ -36,7 +36,7 @@ public final class BiliStream {
     /** 编号存活时间。直链本身就比这个短命，做长了也没意义。 */
     static final long TTL_MS = 20 * 60 * 1000L;
     /** 同时在拉的上游条数上限：一次拖动会瞬发好几个 Range 请求，放开没好处。 */
-    static final int MAX_ACTIVE = 3;
+    static final int MAX_ACTIVE = 8;
     /** 表里最多留多少个旧编号，超了就挤掉最老的（过期回收之外的兜底）。 */
     static final int MAX_TICKETS = 32;
 
