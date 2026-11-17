@@ -61,7 +61,7 @@ html::-webkit-scrollbar, .chat-list::-webkit-scrollbar { display: none; }
   --sink: inset -4px -4px 9px rgba(255,255,255,.03), inset 5px 5px 11px rgba(0,0,0,.5);
 }
 
-html { font-size: 16px; }
+html { font-size: 16px; overscroll-behavior-y: none; }
 body {
   font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
   background: var(--paper);
@@ -654,7 +654,12 @@ button.rec:active { opacity: .62; }
 .sheet { position: fixed; bottom: 0; left: 0; right: 0; z-index: 1000;
          background: var(--paper); border-radius: var(--r-card) var(--r-card) 0 0;
          max-height: 85vh; overflow-y: auto; padding: 0 22px calc(var(--sb) + 22px);
-         transform: translateY(100%); transition: transform .25s var(--ease); }
+         transform: translateY(100%); transition: transform .25s var(--ease);
+         /* 面板内部滚动不许传给后面的页面（否则拉到底会整页跟着上下动）；
+            -webkit-overflow-scrolling:auto 是刻意的：这台 WebView 上 touch 模式
+            在面板里滚动会明显掉帧（合成层逐帧栅格化），改成主线程滚动更稳。 */
+         overscroll-behavior: contain;
+         -webkit-overflow-scrolling: auto; }
 .sheet.on { transform: translateY(0); }
 .handle { width: 36px; height: 4px; border-radius: 2px; background: var(--line); margin: 12px auto 6px; }
 .sheet h2 { font-size: 1.125rem; font-weight: 700; padding: 12px 0 16px; }
@@ -795,14 +800,107 @@ button.rec:active { opacity: .62; }
 .bili-off { opacity: .55; }
 .bili-more { padding: 16px 0; text-align: center; font-size: .8125rem; color: var(--ink-2); }
 .bili-player { margin: 6px 0 14px; position: relative; }
-.bili-player video { width: 100%; border-radius: 12px; background: #000; display: block; }
-.bili-meta b { font-size: .9375rem; font-weight: 600; display: block; line-height: 1.55; }
+/* 内嵌态：视频高度必须留在「视口 - 悬浮导航」之内，否则 16:9 按宽度算出来的高度会超出视口，
+   底部的控制条正好被 .tabs 盖住（实测 800x360 视口下视频高 425，超出 69px）。
+   --tabsH 在 JS 里按 .tabs 实际高度写入；拿不到时退回 105px 的经验值。
+   注意：全屏态必须把 max-height 还原成 none（见下方 #tab-video.bili-full 规则），
+   否则这条会把 100% 高的全屏画面压成 239px，底部留一条大黑边。 */
+.bili-player video { width: 100%; border-radius: 12px; background: #000; display: block;
+                     max-height: calc(100vh - var(--tabsH, 105px) - 24px);
+                     object-fit: contain; }
+.bili-meta b { font-size: .9375rem; font-weight: 600; display: -webkit-box;
+  -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+  line-height: 1.5; }
 .bili-meta small { font-size: .75rem; color: var(--ink-2); display: block; margin-top: 4px; }
-.bili-pages { display: flex; flex-wrap: wrap; margin-top: 12px; }
-.bili-pg { border: 1px solid var(--line); background: transparent; color: var(--ink-2);
-           border-radius: 999px; padding: 6px 13px; font-size: .75rem; margin: 0 8px 8px 0; }
-.bili-pg.on { background: var(--ink); color: var(--paper); border-color: var(--ink); }
-/* 播放器内嵌控制条：上一集 / 播放暂停 / 时间 / 进度 / 下一集 / 静音 / 全屏 */
+/* 当前分P的题目单独一行，不跟元信息挤在胶囊里 */
+.bili-part { margin-top: 8px; font-size: .75rem; color: var(--ink-2); line-height: 1.5;
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+/* 长条选集：一行一集，显示题目；右侧字幕生成进度；底部一条观看进度 */
+.bili-pages { display: flex; flex-direction: column; gap: 8px; margin: 12px -22px 0; }
+.bili-ep { position: relative; display: flex; align-items: center; cursor: pointer;
+  width: 100%; padding: 11px 12px 15px; border: 1px solid var(--line);
+  border-radius: 12px; background: transparent; color: var(--ink-2);
+  font-size: .8125rem; text-align: left; }
+.bili-ep .ep-n { flex: 0 0 auto; font-weight: 700; color: var(--ink);
+  font-variant-numeric: tabular-nums; }
+.bili-ep .ep-t { flex: 1 1 auto; min-width: 0; margin-left: 8px; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; }
+.bili-ep .ep-pct { flex: 0 0 auto; margin-left: 8px; font-size: .6875rem;
+  color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.bili-ep .ep-act { flex: 0 0 auto; margin-left: 8px; padding: 3px 9px; border-radius: 999px;
+  border: 1px solid var(--line); font-size: .6875rem; color: var(--ink-2); white-space: nowrap; }
+.bili-ep.on .ep-act { border-color: var(--ink); color: var(--ink); }
+.bili-ep .ep-bar { position: absolute; left: 12px; right: 12px; bottom: 6px; height: 2px;
+  border-radius: 2px; background: var(--line); overflow: hidden; }
+.bili-ep .ep-bar b { display: block; height: 100%; width: 0; background: var(--ink);
+  border-radius: 2px; }
+.bili-ep.on { border-color: var(--ink); }
+.bili-ep.on .ep-n { color: var(--ink); }
+.bili-ep.pg-run .ep-pct { color: var(--ink); }
+.bili-ep.pg-que { opacity: .7; }
+/* 收藏页顶部：正在加载字幕的视频（最多两个），方形卡片 + 上方百分比 + 下方进度条 */
+.bili-jobs { display: none; margin: 2px 0 10px; }
+.bili-jobs.on { display: block; }
+.bili-jobs .jobs-t { font-size: .75rem; color: var(--ink-2); margin: 0 0 6px 2px; }
+.bili-jobs .jobs-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+/* 紧凑卡片：高度按内容走（标题最多两行 + 百分比 + 进度条），不再撑成大方块 */
+.bili-jobs .job { position: relative; padding: 10px 12px 14px;
+  border: 1px solid var(--line); border-radius: 12px; background: var(--raise); overflow: hidden; }
+.bili-jobs .job-in { display: flex; flex-direction: column; font-size: .8125rem; }
+.bili-jobs .job-t { min-height: 0; overflow: hidden; line-height: 1.35;
+  word-break: break-word; display: -webkit-box; -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2; }
+.bili-jobs .job-x { position: absolute; right: 6px; top: 6px; width: 22px; height: 22px;
+  border-radius: 50%; background: rgba(0,0,0,.06); color: var(--ink-2); font-style: normal;
+  text-align: center; line-height: 22px; font-size: 14px; z-index: 2; }
+.bili-jobs .job-b { margin-top: 10px; }
+.bili-jobs .job-p { font-size: .75rem; color: var(--ink); font-variant-numeric: tabular-nums;
+  margin-bottom: 5px; }
+.bili-jobs .job-bar { display: block; height: 3px; border-radius: 3px; background: var(--line);
+  overflow: hidden; }
+.bili-jobs .job-bar b { display: block; height: 100%; width: 0; background: var(--ink);
+  border-radius: 3px; }
+/* 播放器内的字幕状态提示：中央上方、跟着画面旋转，1 秒后淡出 */
+.bili-fshint { position: absolute; left: 50%; top: 18%; transform: translateX(-50%);
+  max-width: 70%; padding: 8px 16px; border-radius: 999px; background: rgba(0,0,0,.72);
+  color: #fff; font-size: .8125rem; line-height: 1.4; text-align: center;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  opacity: 0; pointer-events: none; transition: opacity .18s ease-out; z-index: 1206; }
+.bili-fshint.on { opacity: 1; }
+/* 全屏右侧的选集抽屉（跟播放器一起旋转，观看方向的右侧） */
+.bili-epdrawer { position: absolute; top: 0; right: 0; bottom: 0; width: 300px; display: none;
+  flex-direction: column; background: rgba(14,14,16,.95); z-index: 1215; }
+.bili-epdrawer.on { display: flex; }
+.bili-epdrawer .epd-head { flex: 0 0 auto; height: 46px; display: flex; align-items: center;
+  padding: 0 12px; color: #fff; border-bottom: 1px solid rgba(255,255,255,.1); }
+.bili-epdrawer .epd-head b { flex: 1; font-size: .875rem; }
+.bili-epdrawer .epd-head button { border: 0; background: transparent; color: #fff;
+  font-size: 1.15rem; line-height: 1; padding: 4px 6px; }
+.bili-epdrawer .epd-list { flex: 1 1 auto; overflow-y: auto; padding: 8px; }
+.bili-epdrawer .epd-item { position: relative; display: flex; align-items: center;
+  width: 100%; padding: 9px 58px 9px 10px; margin-bottom: 6px;
+  border: 1px solid rgba(255,255,255,.12); border-radius: 10px;
+  background: transparent; color: #fff; text-align: left; cursor: pointer; }
+.bili-epdrawer .epd-item b { flex: 0 0 auto; margin-right: 8px; font-size: .75rem; opacity: .8; }
+.bili-epdrawer .epd-item span { flex: 1 1 auto; min-width: 0; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; font-size: .8125rem; }
+.bili-epdrawer .epd-item.on { border-color: #fff; background: rgba(255,255,255,.14); }
+.bili-epdrawer .epd-pct { position: absolute; right: 10px; top: 50%;
+  transform: translateY(-50%); font-size: .6875rem; font-style: normal; opacity: .8;
+  font-variant-numeric: tabular-nums; }
+/* 选集整块的展开/收起 */
+.bili-eptog { display: flex; align-items: center; width: calc(100% + 44px);
+  margin: 16px -22px 0; padding: 12px 24px 10px; border: 0; background: transparent;
+  border-top: 1px solid var(--line); color: var(--ink-2); font-size: .8125rem;
+  text-align: left; }
+.bili-eptog span { font-weight: 700; color: var(--ink); }
+.bili-eptog b { font-weight: 400; margin-left: 6px; }
+.bili-eptog .chev { margin-left: auto; width: 8px; height: 8px;
+  border-right: 2px solid currentColor; border-bottom: 2px solid currentColor;
+  transform: rotate(45deg); transition: transform .18s ease; }
+.bili-eptog .chev.up { transform: rotate(-135deg); }
+.bili-pages.off { display: none; }
+/* 字幕设置：本地 / 官方二选一 */
 .bili-ctl { position: absolute; left: 0; right: 0; bottom: 0; display: flex; align-items: center;
             height: 46px; padding: 0 8px; border-radius: 0 0 12px 12px; color: #fff;
             background: linear-gradient(rgba(0,0,0,0), rgba(0,0,0,.78));
@@ -819,7 +917,6 @@ button.rec:active { opacity: .62; }
 .bili-seek::-webkit-slider-runnable-track { height: 3px; border-radius: 2px; background: rgba(255,255,255,.4); }
 .bili-seek::-webkit-slider-thumb { -webkit-appearance: none; width: 12px; height: 12px; margin-top: -4.5px;
                                    border-radius: 50%; background: #fff; }
-.bili-fs-exit { display: none; }
 /* 视频页（原错题本 tab）：页内头部 + 内容容器，样式跟整页层的 fs-head 一致 */
 .bili-head { display: flex; align-items: center; margin: -4px 0 10px; }
 .bili-head .bili-back { flex: 0 0 46px; height: 46px; border: 0; background: transparent;
@@ -839,17 +936,14 @@ button.rec:active { opacity: .62; }
 /* 全屏时画面铺满整个手机屏幕：cover 裁掉多出来的边，不留黑边（contain 会留左右黑边） */
 #tab-video.bili-full .bili-player video { position: absolute; top: 0; left: 0;
                                          width: 100%; height: 100%; border-radius: 0;
-                                         background: #000; object-fit: cover; }
+                                         background: #000; object-fit: cover;
+                                         max-height: none; }
 /* 控制条浮在画面底部（渐变半透明），不再单独占一条，保证画面真·满屏 */
 #tab-video.bili-full .bili-ctl { position: absolute; left: 0; right: 0; bottom: 0;
                                 border-radius: 0; height: auto;
                                 padding: 6px 14px calc(6px + var(--sb, 0px));
                                 background: linear-gradient(180deg, rgba(0,0,0,0), rgba(0,0,0,.85) 42%);
                                 border-top: 0; }
-#tab-video.bili-full .bili-fs-exit { display: block; position: absolute; right: 14px; top: 14px;
-                                    z-index: 1202; border: 0; border-radius: 999px;
-                                    padding: 8px 14px; font-size: .75rem;
-                                    background: rgba(0,0,0,.55); color: #fff; }
 
 /* 收藏夹升级：卡片化（用户卡 / 收藏夹 / 视频条目），全部复用既有令牌 */
 .bili-user { display: flex; align-items: center; background: var(--raise); border: 0;
@@ -906,7 +1000,8 @@ button.rec:active { opacity: .62; }
                     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bili-chips { display: flex; flex-wrap: wrap; margin-top: 8px; }
 .bili-chip { font-size: .6875rem; color: var(--ink-2); background: var(--surface);
-             border-radius: 999px; padding: 3px 10px; margin: 0 8px 6px 0; }
+             border-radius: 999px; padding: 3px 10px; margin: 0 6px 4px 0;
+             line-height: 1.5; font-variant-numeric: tabular-nums; }
 .bili-more { display: block; width: max-content; margin: 16px auto 4px;
              border: 1px solid var(--line); border-radius: 999px;
              padding: 9px 20px; font-size: .8125rem; color: var(--ink-2); }
@@ -2067,15 +2162,23 @@ textarea.pl-field { resize: none; line-height: 1.6; }
   display: flex; flex-direction: column; justify-content: center; }
 #tab-video.bili-full .bili-head,
 #tab-video.bili-full .bili-meta,
-#tab-video.bili-full .bili-pages,
-#tab-video.bili-full .bili-fs-exit { display: none; }
+#tab-video.bili-full .bili-pages { display: none; }
 #tab-video.bili-full .bili-body { padding: 0; width: 100%; height: 100%; }
 #tab-video.bili-full .bili-player { position: absolute; inset: 0; width: 100%; height: 100%;
   margin: 0; background: #000; z-index: 1201; border-radius: 0; overflow: visible;
   user-select: none; -webkit-user-select: none; }
+/* 页面本身锁竖屏，横屏画面靠把整层播放器旋转 ±90°（宽高对调）得到；
+   控件、字幕都是它的子节点，跟着一起转，命中区域不受影响。 */
+#tab-video.bili-full.fs-rot-90 .bili-player,
+#tab-video.bili-full.fs-rot--90 .bili-player {
+  position: fixed; inset: auto; left: 50%; top: 50%;
+  width: 100vh; height: 100vw;
+}
+#tab-video.bili-full.fs-rot-90 .bili-player { transform: translate(-50%, -50%) rotate(90deg); }
+#tab-video.bili-full.fs-rot--90 .bili-player { transform: translate(-50%, -50%) rotate(-90deg); }
 #tab-video.bili-full .bili-player video { position: absolute; left: 0; right: 0; top: 0;
   width: 100%; height: calc(100% - 66px); border-radius: 0; background: #000;
-  object-fit: contain; display: block; }
+  object-fit: contain; display: block; max-height: none; }
 #tab-video.bili-full .bili-ctl { position: absolute; left: 0; right: 0; bottom: 0; width: auto;
   height: 66px; padding: 6px 18px 8px; border-radius: 0; border-top: 0; box-shadow: none;
   display: flex; flex-direction: column; justify-content: flex-end; gap: 2px;
@@ -2087,9 +2190,12 @@ textarea.pl-field { resize: none; line-height: 1.6; }
   pointer-events: none; transition: opacity .25s var(--ease), transform .25s var(--ease); }
 #tab-video.bili-full .bili-topbar b { flex: 1; min-width: 0; font-size: .875rem; font-weight: 600;
   letter-spacing: .2px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 顶部条整体不接点击（让视频手势穿透），但集数药丸要能点：单独放开 */
+#tab-video.bili-full .bili-topbar .ep { pointer-events: auto; }
 #tab-video.bili-full .bili-topbar .ep { flex: 0 0 auto; font-size: .75rem;
-  color: rgba(255,255,255,.78); border: 1px solid rgba(255,255,255,.28);
-  border-radius: 999px; padding: 4px 12px; font-variant-numeric: tabular-nums; }
+  color: rgba(255,255,255,.92); border: 1px solid rgba(255,255,255,.45);
+  border-radius: 999px; padding: 7px 14px; font-variant-numeric: tabular-nums;
+  background: rgba(0,0,0,.35); cursor: pointer; }
 #tab-video.bili-full.chrome-hidden .bili-topbar { opacity: 0; transform: translateY(-10px); }
 #tab-video.bili-full.chrome-hidden .bili-ctl { opacity: 0; transform: translateY(10px);
   pointer-events: none; }
@@ -2181,7 +2287,7 @@ button.stat-cell:active { background: var(--surface); }
    真机横屏屏幕更宽、手指更粗，28px 圆钮与 6px 间距过密；只在 .bili-full 态放大，
    内嵌播放页保持 28px/6px 不变。m03116 ① 画面改 object-fit:cover 铺满整屏（不再 contain 留左右大黑边，也不再为控制条扣掉一条高度）；控制条本是半透明浮层，压在画面底部即可透出视频。② 圆钮 36→40px、行/组间距 12→20px、右侧信息留白 16→24px。 */
 #tab-video.bili-full .bili-ctl { height: 80px; padding: 6px 28px 10px; }
-#tab-video.bili-full .bili-player video { width: 100%; height: 100%; object-fit: cover; }
+#tab-video.bili-full .bili-player video { width: 100%; height: 100%; object-fit: cover; max-height: none; }
 #tab-video.bili-full .bili-pause-layer { bottom: 0; }
 #tab-video.bili-full .bili-ctl.progress-v2 .bili-cb-row { flex: 0 0 40px; height: 40px; gap: 20px; }
 #tab-video.bili-full .bili-ctl.progress-v2 .bili-cb-group { gap: 20px; }
@@ -2349,6 +2455,39 @@ button.stat-cell:active { background: var(--surface); }
 .imp-progress { margin: 18px 0 0; padding: 14px 16px; border-radius: 14px; background: var(--surface); box-shadow: var(--sink); }
 .imp-progress .track { margin: 0 0 8px; }
 
+/* --- 设置页：字幕设置（分段选择器 + 模型规格表） --- */
+.subs-seg { display: flex; padding: 4px; margin: 4px 0 10px; border-radius: 14px;
+  background: var(--surface); box-shadow: var(--sink); }
+.subs-seg-i { flex: 1 1 0; padding: 11px 8px; border: 0; border-radius: 11px; background: transparent;
+  color: var(--ink-2); font-size: .8125rem; font-weight: 600; }
+.subs-seg-i.on { background: var(--raise); color: var(--ink); box-shadow: var(--sh-sm); }
+.subs-note { margin: 0 0 14px; padding: 11px 13px; border-radius: 12px; background: var(--surface);
+  box-shadow: var(--sink); font-size: .75rem; color: var(--ink-2); line-height: 1.6; }
+/* 模型卡：标题行 + 一行说明 + 规格表 + 进度 + 操作 */
+.mdl { padding: 15px 15px 13px; margin: 0 0 12px; border-radius: 16px;
+  background: var(--surface); box-shadow: var(--sink); }
+.mdl-top { display: flex; align-items: center; }
+.mdl-name { flex: 1 1 auto; min-width: 0; font-size: .9375rem; font-weight: 700; color: var(--ink); }
+.mdl-tag { flex: 0 0 auto; margin-left: 8px; padding: 3px 9px; border-radius: 999px;
+  font-size: .625rem; font-weight: 700; color: var(--ink-3); background: var(--raise); }
+.mdl-tag.ok { color: var(--paper); background: var(--ink); }
+.mdl-sub { margin-top: 5px; font-size: .75rem; color: var(--ink-2); line-height: 1.55; }
+.mdl-spec { margin-top: 11px; border-radius: 11px; background: var(--raise); padding: 3px 11px; }
+.mdl-kv { display: flex; align-items: baseline; padding: 7px 0; }
+.mdl-kv + .mdl-kv { border-top: 1px solid var(--line); }
+.mdl-kv span { flex: 0 0 72px; font-size: .6875rem; color: var(--ink-3); }
+.mdl-kv b { flex: 1 1 auto; min-width: 0; font-size: .75rem; font-weight: 600; color: var(--ink);
+  text-align: right; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mdl-bar { height: 3px; margin: 12px 0 0; border-radius: 3px; background: var(--line); overflow: hidden; }
+.mdl-bar i { display: block; height: 100%; width: 0; background: var(--ink); border-radius: 3px;
+  transition: width .25s ease; }
+.mdl-acts { display: flex; align-items: center; margin-top: 12px; }
+.mdl-using { flex: 1 1 auto; font-size: .75rem; font-weight: 700; color: var(--ink-3); }
+.mdl-btn { flex: 0 0 auto; margin-left: 8px; padding: 9px 16px; border: 0; border-radius: 999px;
+  background: var(--ink); color: var(--paper); font-size: .78rem; font-weight: 600; }
+.mdl-btn.ghost { background: var(--raise); color: var(--ink-2); }
+.mdl-acts .mdl-btn:first-child { margin-left: auto; }
+
 /* --- 题库：导入按钮 pill + 整叠卡片 deck（默认收起，点按展开） --- */
 #tab-bank .imp-btn{ display:inline-flex; align-items:center; gap:5px; height:30px; padding:0 12px;
   margin-left:10px; border:0; border-radius:999px; background:var(--ink); color:var(--paper);
@@ -2494,3 +2633,29 @@ button.stat-cell:active { background: var(--surface); }
 .oui-callout.warn .oui-callout-i{background:#d99b2b}
 .oui-callout.warn .oui-callout-i:before{content:"!"}
 .oui-callout.danger{border-color:rgba(217,84,77,.5)}
+/* --- 视频实时字幕 --- */
+/* fixed：横屏非全屏时播放器容器比视口高，absolute 的 bottom 会把字幕推出屏幕 */
+.bili-cap { position:fixed; left:50%; bottom:66px; transform:translateX(-50%);
+  width:max-content;
+  max-width:94%; padding:6px 12px; border-radius:12px; background:rgba(0,0,0,.66);
+  color:#fff; line-height:1.5; text-align:center; z-index:6;
+  text-shadow:0 1px 2px rgba(0,0,0,.6); pointer-events:none; }
+/* 单行：只显示当前这一句，断句后整行清空，下一句重开 */
+.bcap-cur { font-size:.98rem; font-weight:600; line-height:1.5; letter-spacing:.01em;
+  white-space:nowrap; overflow:hidden; text-overflow:clip; word-break:keep-all; }
+/* 整句轨（一句一条）：最多两行；更长的句子由脚本按「两行一页」翻页，不遮视频。
+   用 max-height 封顶而不是 -webkit-line-clamp：clamp 的 flex 换行和测量用块布局不一致，
+   放得下时也会补省略号。 */
+.bili-cap.cue .bcap-cur { white-space:normal; word-break:break-word; overflow:hidden;
+  max-height:calc(3em + 2px); }
+/* 新吐出的字淡入、末尾光标闪烁：让「逐字往外流」看得出来 */
+.bcap-new { animation:bcapIn .22s ease-out both; }
+@keyframes bcapIn { from { opacity:.2 } to { opacity:1 } }
+.bcap-caret { display:inline-block; width:2px; height:.95em; margin-left:2px;
+  border-radius:1px; background:currentColor; vertical-align:-.12em;
+  animation:bcapBlink .9s steps(1) infinite; }
+@keyframes bcapBlink { 0%,49% { opacity:.8 } 50%,100% { opacity:0 } }
+.bili-cap:not(.partial) .bcap-caret { display:none; }
+.bili-cc-btn span { font-size:.72rem; font-weight:800; letter-spacing:.5px; }
+.bili-cc-btn.on { background:var(--ink); color:var(--paper); }
+/* 播放器内的字幕生成进度条：不占通知栏也能看进度、随时取消 */

@@ -4,11 +4,15 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.net.URLConnection;
 import java.util.ArrayDeque;
+import java.util.HashMap;
+import java.util.Map;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -39,6 +43,8 @@ import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
+import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebViewClient;
 
 /**
@@ -87,6 +93,12 @@ public class MainActivity extends Activity {
     private static final String PREFS = "ui";
     private static final String PREF_LIGHT = "light";
     private static final String PREFS_MCP = "mcp";
+    /* WebView 从 file:///android_asset 改为 https://appassets.androidplatform.net 提供服务：
+       只有安全源下 AudioWorklet 才能 addModule（file:// 下必报 The user aborted a request）。
+       资产由 AssetClient 拦截这个虚拟域后从 assets/ 直读，不联网、不依赖 androidx.webkit。 */
+    private static final String ASSET_HOST = "appassets.androidplatform.net";
+    private static final String ASSET_BASE = "https://appassets.androidplatform.net/assets/";
+    private static final String PREF_LS_MIGRATED = "ls_migrated";
     private static final String PREF_MCP_TOKEN = "token";
 
     private volatile McpServer mcp;
@@ -127,6 +139,8 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        /* 整页固定竖屏：全屏视频的横屏由页面把播放器层旋转实现，Activity 不再跟着转 */
+        setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         CronetNet.install(this);
         DeepSeekWeb.setDevice(android.os.Build.MODEL, android.os.Build.VERSION.RELEASE);
         bankDir = new File(getFilesDir(), "banks");
@@ -196,7 +210,7 @@ public class MainActivity extends Activity {
            startActivity(file:///android_asset/index.html)，被 StrictMode 判成
            FileUriExposed 直接崩掉进程（10-19 用 CDP 触发一次 location.reload() 就复现）。
            页面里没有任何 <a href>，挂一个默认 client 只关这条崩溃路径，不改变现有行为。 */
-        web.setWebViewClient(new WebViewClient());
+        web.setWebViewClient(new AssetClient());
         updater = new Updater(new Updater.Sink() {
             @Override public void toJs(String script) { js(script); }
             @Override public Activity activity() { return MainActivity.this; }
@@ -210,7 +224,11 @@ public class MainActivity extends Activity {
         dsBridge = new DeepSeekBridge(this, new DeepSeekBridge.Sink() {
             @Override public void toJs(String script) { js(script); }
         });
-        web.loadUrl("file:///android_asset/index.html");
+        /* 首次升级（file:// 旧数据还没搬过）先用 file:// 起一次，让页面把 localStorage
+           经 Android.legacyStorage() 交出来并跳转到 https 源；搬完 markMigrated() 后
+           后续冷启就直接用 https 源，AudioWorklet 才可用。 */
+        boolean lsMigrated = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_LS_MIGRATED, false);
+        web.loadUrl(lsMigrated ? ASSET_BASE + "index.html" : "file:///android_asset/index.html");
         setContentView(web);
         edgeToEdge();
 
@@ -879,7 +897,133 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * 把 https://appassets.androidplatform.net/assets/… 映射到 APK 内的 assets/。
+     * 这样页面仍是本地资产、不联网，但 origin 是安全源（https），AudioWorklet 可用。
+     * 不引入 androidx.webkit，避免多一个离线拿不到的依赖。
+     */
+    private class AssetClient extends WebViewClient {
+        @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest req) {
+            Uri u = req.getUrl();
+            if (u != null && ASSET_HOST.equals(u.getHost())) {
+                String path = u.getPath();
+                if (path != null && path.startsWith("/assets/")) {
+                    String name = path.substring("/assets/".length());
+                    try {
+                        InputStream is = getAssets().open(name);
+                        String mime = URLConnection.guessContentTypeFromName(name);
+                        if (mime == null) {
+                            if (name.endsWith(".js") || name.endsWith(".mjs")) mime = "text/javascript";
+                            else if (name.endsWith(".css")) mime = "text/css";
+                            else if (name.endsWith(".html")) mime = "text/html";
+                            else if (name.endsWith(".json")) mime = "application/json";
+                            else if (name.endsWith(".wasm")) mime = "application/wasm";
+                            else mime = "application/octet-stream";
+                        }
+                        WebResourceResponse r = new WebResourceResponse(mime, "utf-8", is);
+                        Map<String, String> h = new HashMap<>();
+                        h.put("Access-Control-Allow-Origin", "*");
+                        h.put("Cache-Control", "no-store");
+                        r.setResponseHeaders(h);
+                        return r;
+                    } catch (IOException e) {
+                        return null;
+                    }
+                }
+            }
+            return null;
+        }
+    }
+
     private class Bridge {
+
+        /** 字幕引擎回 JS 的出口：统一回主线程执行，识别线程不直接碰 WebView。 */
+        private final AsrEngine.Host asrHost = new AsrEngine.Host() {
+            @Override public void js(final String code) {
+                runOnUiThread(new Runnable() {
+                    @Override public void run() {
+                        try { web.evaluateJavascript(code, null); } catch (Exception ignored) { }
+                    }
+                });
+            }
+        };
+
+        @JavascriptInterface
+        public void asrStart() { AsrEngine.start(getApplicationContext(), asrHost); }
+
+        @JavascriptInterface
+        public void asrPcm(final String b64) { AsrEngine.feed(b64, asrHost); }
+
+        @JavascriptInterface
+        public void asrStop() { AsrEngine.stop(asrHost); }
+
+        /** 仅 debug：不依赖视频播放，直接跑一遍 Rust 引擎自检（用内置 20s 测试音频的 PCM）。
+         *  结果写 logcat 的 XASR_SELFTEST 与 asrHost 的 JS 回调。 */
+        @JavascriptInterface
+        public void asrBenchTrack(final String pcmName) {
+            if (!BuildConfig.DEBUG) return;
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    AsrEngine.benchTrack(getApplicationContext(), asrHost,
+                            pcmName == null || pcmName.isEmpty() ? "test600.pcm" : pcmName);
+                }
+            }, "asr-bench-track").start();
+        }
+
+        @JavascriptInterface
+        public void asrSelfTestTrack() {
+            if (!BuildConfig.DEBUG) return;
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    AsrEngine.selfTestTrack(getApplicationContext(), asrHost);
+                }
+            }, "asr-track-test").start();
+        }
+
+        @JavascriptInterface
+        public void asrSelfTest(final String engine) {
+            if (!BuildConfig.DEBUG) return;
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    AsrEngine.selfTest(getApplicationContext(), asrHost, engine == null ? "rust" : engine);
+                }
+            }, "asr-selftest").start();
+        }
+
+        /* 首次升级把旧 file:// 域的 localStorage 经原生 SharedPreferences 中转搬到新 https 域 */
+        @JavascriptInterface
+        public void legacyStorage(String json) {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString("legacy_ls", json == null ? "" : json).apply();
+        }
+
+        @JavascriptInterface
+        public String takeLegacyStorage() {
+            return getSharedPreferences(PREFS, MODE_PRIVATE).getString("legacy_ls", "");
+        }
+
+        @JavascriptInterface
+        public void markMigrated() {
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(PREF_LS_MIGRATED, true).remove("legacy_ls").apply();
+        }
+
+        /* 设置页「字幕模型」：清单 / 下载 / 切换 / 删除，都走 AsrModels。 */
+        @JavascriptInterface
+        public String asrModels() { return AsrModels.listJson(getApplicationContext()); }
+
+        @JavascriptInterface
+        public void asrModelDownload(final String id) {
+            AsrModels.download(getApplicationContext(), asrHost, id);
+        }
+
+        @JavascriptInterface
+        public void asrModelSelect(final String id) {
+            AsrModels.select(getApplicationContext(), asrHost, id);
+        }
+
+        @JavascriptInterface
+        public void asrModelDelete(final String id) {
+            AsrModels.delete(getApplicationContext(), asrHost, id);
+        }
 
         /** 页面把脚本跑完、事件函数都挂上之后调这里，之后才开始放行排队的导入。 */
         @JavascriptInterface
@@ -1147,6 +1291,210 @@ public class MainActivity extends Activity {
         /* ==================== 哔哩哔哩收藏（v1.1.7 P5） ==================== */
 
         /** 绑定状态：页面据此决定显示「绑定」还是「已绑定 · 昵称」。 */
+        /** 调试用：把一段 MP4 解成 16k PCM，量时长/峰值/耗时。结果回 window.onAudioProbe。 */
+        @JavascriptInterface
+        public void audioProbe(final String url) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    String json;
+                    try {
+                        java.io.File dir = new java.io.File(getCacheDir(), "probe");
+                        if (!dir.isDirectory() && !dir.mkdirs()) throw new IllegalStateException("建目录失败");
+                        java.io.File f = new java.io.File(dir, "probe.mp4");
+                        long dl = AudioPcm.download(url, f);
+                        AudioPcm.Result r = AudioPcm.decode(f);
+                        long bytes = f.length();
+                        f.delete();
+                        json = new JSONObject().put("ok", true)
+                                .put("downloadMs", dl).put("decodeMs", r.decodeMs)
+                                .put("srcRate", r.srcRate).put("ch", r.channels)
+                                .put("samples", r.samples).put("sec", Math.round(r.samples * 10.0 / 16000) / 10.0)
+                                .put("peak", Math.round(r.peak * 1000) / 1000.0)
+                                .put("rms", Math.round(r.rms * 1000) / 1000.0)
+                                .put("bytes", bytes).toString();
+                    } catch (Throwable t) {
+                        try {
+                            json = new JSONObject().put("ok", false).put("err", String.valueOf(t)).toString();
+                        } catch (Throwable e) { json = "{\"ok\":false}"; }
+                    }
+                    js("window.onAudioProbe&&onAudioProbe(" + json + ")");
+                }
+            }, "gime-audio-probe").start();
+        }
+
+        /** 入队生成某集字幕（同时会由服务自动补下一集）。 */
+        @JavascriptInterface
+        public void subsStart(String bvid, String pageStr, String title) {
+            try { SubsJobService.enqueue(MainActivity.this, bvid, Integer.parseInt(pageStr.trim()), title); } catch (Throwable ignored) { }
+        }
+
+        @JavascriptInterface
+        public void subsCancel(String bvid, String pageStr) {
+            try { SubsJobService.cancel(MainActivity.this, bvid, Integer.parseInt(pageStr.trim())); } catch (Throwable ignored) { }
+        }
+
+        /** 官方字幕：异步取上游 AI 字幕，完成后回调 window.onOfficialSubs({ok,segs})。 */
+        @JavascriptInterface
+        public void biliOfficialSubs(final String bvid, final String pageStr) {
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    JSONObject out = new JSONObject();
+                    try {
+                        int page = Integer.parseInt(pageStr == null || pageStr.trim().isEmpty() ? "1" : pageStr.trim());
+                        File dir = new File(getFilesDir(), "subs");
+                        if (!dir.isDirectory()) dir.mkdirs();
+                        File f = new File(dir, bvid + "-" + page + "-official.json");
+                        String body = null;
+                        if (f.isFile() && f.length() > 2) {
+                            try {
+                                java.io.FileInputStream in = new java.io.FileInputStream(f);
+                                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+                                byte[] buf = new byte[8192];
+                                int n;
+                                while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+                                in.close();
+                                body = new String(bos.toByteArray(), "UTF-8");
+                            } catch (Throwable ignored) { body = null; }
+                        }
+                        if (body == null) {
+                            String ck = biliCookie();
+                            if (ck.isEmpty()) throw new IllegalStateException("还没绑定哔哩哔哩");
+                            JSONObject v = BiliWeb.view(ck, bvid);
+                            JSONArray pages = v.optJSONArray("pages");
+                            if (pages == null || page > pages.length()) throw new IllegalStateException("没有这一集");
+                            long cid = pages.getJSONObject(page - 1).getLong("cid");
+                            body = BiliWeb.officialSubs(ck, bvid, cid);
+                            File tmp = new File(f.getPath() + ".tmp");
+                            java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp);
+                            fos.write(body.getBytes("UTF-8"));
+                            fos.close();
+                            if (f.exists()) f.delete();
+                            if (!tmp.renameTo(f)) tmp.delete();
+                        }
+                        out.put("ok", true).put("segs", new JSONArray(body));
+                    } catch (Throwable t) {
+                        try {
+                            out.put("ok", false).put("error",
+                                    readable(t instanceof Exception ? (Exception) t : new Exception(t)));
+                        } catch (Throwable ignored) { }
+                    }
+                    final String s = out.toString();
+                    runOnUiThread(new Runnable() {
+                        @Override public void run() {
+                            try {
+                                web.evaluateJavascript("window.onOfficialSubs&&onOfficialSubs(" + s + ")", null);
+                            } catch (Throwable ignored) { }
+                        }
+                    });
+                }
+            }).start();
+        }
+
+        /** 全库正在加载字幕的视频（最多两个）：[{b,p,t,s,c}]，给收藏页顶部状态条用。 */
+        @JavascriptInterface
+        public String subsPending() {
+            JSONArray out = new JSONArray();
+            try {
+                JSONArray q = SubsStore.queue(MainActivity.this);
+                for (int i = 0; i < q.length(); i++) {
+                    JSONObject o = q.optJSONObject(i);
+                    if (o == null) continue;
+                    String st = o.optString("status");
+                    if (!"running".equals(st) && !"queued".equals(st)) continue;
+                    int done = o.optInt("done"), total = o.optInt("total");
+                    int pct = total > 0 ? (int) Math.min(99L, 100L * done / total) : 0;
+                    JSONObject e = new JSONObject();
+                    e.put("b", o.optString("bvid"));
+                    e.put("p", o.optInt("page"));
+                    e.put("t", o.optString("title"));
+                    e.put("s", st);
+                    e.put("c", pct);
+                    out.put(e);
+                }
+            } catch (Throwable ignored) { }
+            return out.toString();
+        }
+
+        /** 这个视频所有分P的生成状态：[{p:1,s:"running",c:43}]，给分P按钮挂进度徽标用。 */
+        @JavascriptInterface
+        public String subsQueue(String bvid) {
+            JSONArray out = new JSONArray();
+            try {
+                java.util.HashSet<Integer> seen = new java.util.HashSet<>();
+                JSONArray q = SubsStore.queue(MainActivity.this);
+                for (int i = 0; i < q.length(); i++) {
+                    JSONObject o = q.optJSONObject(i);
+                    if (o == null || bvid == null || !bvid.equals(o.optString("bvid"))) continue;
+                    int done = o.optInt("done"), total = o.optInt("total");
+                    int pct = total > 0 ? (int) Math.min(99L, 100L * done / total) : 0;
+                    JSONObject e = new JSONObject();
+                    int pg = o.optInt("page");
+                    e.put("p", pg);
+                    e.put("s", o.optString("status"));
+                    e.put("c", pct);
+                    out.put(e);
+                    seen.add(pg);
+                }
+                /* 队列里没有、但轨文件已经存在的集，直接算「100% 已完成」 */
+                for (Integer p : SubsStore.trackPages(MainActivity.this, bvid)) {
+                    if (seen.contains(p)) continue;
+                    JSONObject e = new JSONObject();
+                    e.put("p", p).put("s", "ready").put("c", 100);
+                    out.put(e);
+                }
+            } catch (Throwable ignored) { }
+            return out.toString();
+        }
+
+        /** none | queued | running | ready | failed，外加进度百分比和队列长度。 */
+        @JavascriptInterface
+        public String subsState(String bvid, String pageStr) {
+            JSONObject o = new JSONObject();
+            try {
+                int page = Integer.parseInt(pageStr.trim());
+                boolean ready = SubsStore.hasTrack(MainActivity.this, bvid, page);
+                JSONObject e = SubsStore.entry(MainActivity.this, bvid, page);
+                String st = ready ? "ready" : (e == null ? "none" : e.optString("status", "none"));
+                o.put("ok", true).put("state", st).put("pending", SubsStore.pendingCount(MainActivity.this));
+                if (e != null) {
+                    int done = e.optInt("done"), total = e.optInt("total");
+                    o.put("done", done).put("total", total);
+                    o.put("pct", total > 0 ? (int) (100L * done / total) : 0);
+                    o.put("title", e.optString("title"));
+                }
+            } catch (Throwable t) {
+                try { o.put("ok", false).put("err", String.valueOf(t)); } catch (Throwable ignored) { }
+            }
+            return o.toString();
+        }
+
+        /** 调试/迁移：把已有轨道按整句重新编排一遍（碎片合并 + 按宽度分行）。 */
+        @JavascriptInterface
+        public String subsRepost(String bvid, String pageStr) {
+            try {
+                int page = Integer.parseInt(pageStr.trim());
+                String raw = SubsStore.readTrack(MainActivity.this, bvid, page);
+                if (raw == null) return "{\"ok\":false,\"err\":\"no track\"}";
+                JSONObject o = new JSONObject(raw);
+                JSONArray segs = TrackPost.refine(o.optJSONArray("segs"));
+                SubsStore.saveTrack(MainActivity.this, bvid, page, segs);
+                return new JSONObject().put("ok", true).put("segs", segs.length()).toString();
+            } catch (Throwable t) {
+                try { return new JSONObject().put("ok", false).put("err", String.valueOf(t)).toString(); }
+                catch (Throwable e) { return "{\"ok\":false}"; }
+            }
+        }
+
+        /** 整条字幕轨（JSON 字符串）；没有就返回空串。 */
+        @JavascriptInterface
+        public String subsTrack(String bvid, String pageStr) {
+            try {
+                return SubsStore.readTrack(MainActivity.this, bvid, Integer.parseInt(pageStr.trim()));
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+
         @JavascriptInterface
         public String biliStatus() {
             try {
@@ -1260,11 +1608,23 @@ public class MainActivity extends Activity {
                 String url = play.optString("url", "");
                 if (url.isEmpty()) return biliErr("这条视频没有可播地址（可能是付费 / 番剧 / 地区限制）");
                 String src = BiliStream.issue(url);
+                /* 分P标题清单：选集列表要显示每集题目（长条选集用），一次带回去省一次网络请求 */
+                JSONArray parts = new JSONArray();
+                for (int i = 0; i < pages.length(); i++) {
+                    JSONObject pp = pages.optJSONObject(i);
+                    if (pp == null) continue;
+                    JSONObject x = new JSONObject();
+                    x.put("p", pp.optInt("page", i + 1));
+                    x.put("t", pp.optString("part", ""));
+                    x.put("d", pp.optInt("duration", 0));
+                    parts.put(x);
+                }
                 return new JSONObject().put("ok", true)
                         .put("title", v.optString("title", ""))
                         .put("part", pg.optString("part", ""))
                         .put("page", page)
                         .put("pages", pages.length())
+                        .put("parts", parts)
                         .put("quality", play.optInt("quality", 0))
                         .put("qualityName", play.optString("qualityName", ""))
                         .put("size", play.optLong("size", 0L))
@@ -1277,19 +1637,16 @@ public class MainActivity extends Activity {
             }
         }
 
-        /** 哔哩哔哩播放进/退全屏：进全屏锁横屏 + 收起系统栏（跟手机播放器一致），
-            退出恢复跟随系统并还原系统栏外观。只动窗口状态，不碰页面状态。 */
+        /** 哔哩哔哩播放进/退全屏：页面始终锁竖屏，横屏画面由页面把播放器层旋转 90° 实现，
+            所以这里进全屏也只锁竖屏、只收起系统栏。 */
         @JavascriptInterface
         public void biliFullscreen(final boolean on) {
             runOnUiThread(new Runnable() {
                 @Override
                 public void run() {
-                    /* 退全屏一律锁回竖屏，且不再交还系统（UNSPECIFIED）：
-                       手机平放时传感器报「不变」，交还系统后整页会卡在横屏；
-                       再叠上连点退出会排多个 800ms 回调，更容易偶发整个 App 横屏。 */
-                    setRequestedOrientation(on
-                            ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                            : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
+                    /* 永远竖屏：进全屏若锁 SENSOR_LANDSCAPE，整页（tab/列表）都会跟着横过来，
+                       连点退出还会排多个回调导致偶发卡横屏。横屏只由页面内播放器层旋转承担。 */
+                    setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
                     View decor = getWindow().getDecorView();
                     if (on) {
                         decor.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE

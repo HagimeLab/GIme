@@ -1456,6 +1456,8 @@ function goTab(which) {
   var from = document.querySelector(".page.on");
   var to = document.getElementById("tab-" + which);
   curTab = which;
+  /* 实时识别已退出播放链路（字幕改由预生成轨道提供），这里不再预热识别器：
+     153MB 的模型只在后台生成任务里加载，前台播放不再占用这份内存。 */
   /* 离开视频页就把 <video> 的 src 拔掉：回到列表再进来重新取票，
      不然回环连接和原生票会一直占着 */
   if (which !== "video" && typeof biliPauseForLeave === "function") biliPauseForLeave();
@@ -1649,7 +1651,7 @@ function renderVideoRecent() {
     /* 占位播放图标用内联 path，不依赖 <use href>（老 WebView 兼容）；
        真封面盖在它上面，外链加载失败时 onerror 隐藏 <img>，露出下面这枚占位。 */
     var cov = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>' +
-      (v.cover ? '<img src="' + esc(v.cover) + '" alt="" loading="lazy" onerror="this.style.display=\'none\'">' : "");
+      (v.cover ? '<img referrerpolicy="no-referrer" src="' + esc(v.cover) + '" alt="" loading="lazy" onerror="this.style.display=\'none\'">' : "");
     var seen = parseFloat(v.time) || 0;
     var sub = "P" + page + " / " + pages +
       (seen > 0 ? " · 看到 " + (typeof biliDur === "function" ? biliDur(Math.floor(seen)) : Math.floor(seen) + "s")
@@ -2044,6 +2046,7 @@ function renderMe() {
     row("agent", "大肥鱼", agentSub(), false) +
     row("mcp", "MCP 连接", "127.0.0.1:8765 · 复制口令 / 重置", false) +
     row("bili", "哔哩哔哩收藏", biliSub(), false) +
+    row("asrmodel", "字幕设置", asrModelSub(), false) +
     row("remind", "每日提醒", "8:30 / 21:00 · 每个方案单独开关", false) +
     row("notify", "通知权限", remindInfo
       ? (remindInfo.granted ? "已允许 · 提醒可以弹出" : "未允许 · 点这里开启")
@@ -2068,6 +2071,7 @@ function row(k, title, sub, sw, on, mark) {
          : k === "agent" ? "openAgentCfg()"
          : k === "mcp" ? "openMcpCfg()"
          : k === "bili" ? "biliOpen()"
+         : k === "asrmodel" ? "openAsrModels()"
          : k === "remind" ? "openPlans()"
          : k === "notify" ? "askRemindPerm()"
          : k === "battery" ? "askBatteryOpt()"
@@ -2302,3 +2306,103 @@ function askClear() {
     glass({ title: "清空全部进度？", desc: "做题记录、错题本、收藏都会被删除，无法恢复", ok: ["确认清空", __do] });
   }
 }
+
+/* ===== 字幕设置（本地字幕 / 官方字幕） ===== */
+function asrModelSub() {
+  if (typeof subsMode === "function" && subsMode() === "official") return "官方字幕 · 视频上游 AI 字幕，无需模型";
+  try {
+    if (!window.Android || !Android.asrModels) return "本地字幕 · 需下载模型";
+    var a = JSON.parse(Android.asrModels());
+    var ready = false, sel = "";
+    for (var i = 0; i < a.length; i++) {
+      if (a[i].installed) ready = true;
+      if (a[i].selected) sel = a[i].label;
+    }
+    return ready ? ("本地字幕 · 已就绪" + (sel ? " · " + sel : ""))
+                 : "本地字幕 · 未下载模型，点这里下载";
+  } catch (e) { return "本地字幕 · 需下载模型"; }
+}
+function asrMb(n) { return (n / 1048576).toFixed(0) + " MB"; }
+function openAsrModels() {
+  var sh = document.getElementById("sheet3");
+  if (!sh) return;
+  var m = (typeof subsMode === "function") ? subsMode() : "local";
+  /* 不要标题栏和关闭键：下滑面板或点面板外的遮罩即可关闭（openLayer 已带遮罩） */
+  sh.innerHTML = '<div class="handle"></div>'
+    + '<div class="subs-seg">'
+    + '<button class="subs-seg-i' + (m === "local" ? " on" : "") + '" onclick="subsPick(&#39;local&#39;)">本地字幕</button>'
+    + '<button class="subs-seg-i' + (m === "official" ? " on" : "") + '" onclick="subsPick(&#39;official&#39;)">官方字幕</button>'
+    + '</div>'
+    + '<div class="subs-note" id="subsNote">' + (m === "local"
+        ? '由加速推理框架 + X-ASR 在本机离线生成，需要先下载模型、再提前生成字幕。'
+        : '直接取视频上游的官方 AI 字幕，不用模型；需要联网，部分视频没有官方字幕。') + '</div>'
+    + '<div id="asrModelList"></div>';
+  openLayer(sh);
+  if (m === "local") asrModelRender();
+}
+function subsPick(m) {
+  if (typeof subsModeSet === "function") subsModeSet(m);
+  try { renderMe(); } catch (e) {}
+  openAsrModels();
+}
+function closeAsrModels() {
+  var sh = document.getElementById("sheet3");
+  if (sh) closeLayer(sh);
+}
+function asrModelRender() {
+  var box = document.getElementById("asrModelList");
+  if (!box) return;
+  var a;
+  try { a = JSON.parse(Android.asrModels()); }
+  catch (e) { box.innerHTML = '<div class="subs-note">读取模型状态失败</div>'; return; }
+  if (!a.length) { box.innerHTML = '<div class="subs-note">没有可用的本地模型</div>'; return; }
+  var h = '';
+  for (var i = 0; i < a.length; i++) {
+    var m = a[i];
+    var state = m.installed ? '已就绪' : '未下载';
+    h += '<div class="mdl">'
+      + '<div class="mdl-top">'
+        + '<div class="mdl-name">' + m.label + '</div>'
+        + '<span class="mdl-tag' + (m.installed ? " ok" : "") + '" id="asrState-' + m.id + '">'
+        + state + '</span>'
+      + '</div>'
+      + '<div class="mdl-sub">' + m.desc + '</div>'
+      + '<div class="mdl-spec">'
+        + '<div class="mdl-kv"><span>底层模型</span><b>X-ASR</b></div>'
+        + '<div class="mdl-kv"><span>结构</span><b>Zipformer2 流式 transducer</b></div>'
+        + '<div class="mdl-kv"><span>语言</span><b>中文 / 英文（带标点）</b></div>'
+        + '<div class="mdl-kv"><span>体积</span><b>' + asrMb(m.size) + '</b></div>'
+      + '</div>'
+      + '<div class="mdl-bar"><i id="asrBar-' + m.id + '" style="width:' + (m.installed ? 100 : 0) + '%"></i></div>'
+      + '<div class="mdl-acts">' + asrModelActs(m) + '</div>'
+      + '</div>';
+  }
+  box.innerHTML = h;
+}
+function asrModelActs(m) {
+  var out = '';
+  if (m.installed) {
+    out += (m.selected ? '<span class="mdl-using">当前使用中</span>'
+                       : '<button class="mdl-btn" onclick="asrModelSelect(&#39;' + m.id + '&#39;)">启用</button>');
+    out += '<button class="mdl-btn ghost" onclick="asrModelDelete(&#39;' + m.id + '&#39;)">删除</button>';
+  } else {
+    out += '<button class="mdl-btn" onclick="asrModelDownload(&#39;' + m.id + '&#39;)">下载模型</button>';
+  }
+  return out;
+}
+function asrModelDownload(id) {
+  var st = document.getElementById('asrState-' + id);
+  if (st) st.textContent = '正在连接仓库…';
+  Android.asrModelDownload(id);
+}
+function asrModelSelect(id) { Android.asrModelSelect(id); }
+function asrModelDelete(id) { Android.asrModelDelete(id); }
+window.giModelStatus = function (o) {
+  var bar = document.getElementById('asrBar-' + o.id);
+  var st = document.getElementById('asrState-' + o.id);
+  if (bar && typeof o.pct === 'number') {
+    bar.style.width = Math.max(0, Math.min(100, o.pct)) + '%';
+  }
+  if (st && o.msg) st.textContent = o.msg;
+  if (o.refresh) { asrModelRender(); if (typeof renderMe === 'function') renderMe(); }
+};

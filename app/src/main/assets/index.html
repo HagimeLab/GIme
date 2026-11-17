@@ -4,6 +4,33 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
 <title>GIme</title>
+<script>
+/* 跨 origin 迁移：旧版用 file:///android_asset 加载，新版改用 https://appassets.androidplatform.net
+   （AudioWorklet 只在安全源可用）。localStorage 按 origin 隔离，所以首次升级要把旧域数据
+   经原生桥中转搬过来。只跑一次，之后 gime.ls.migrated 标记。 */
+(function () {
+  try {
+    if (location.protocol === 'file:' && !localStorage.getItem('gime.ls.migrated')) {
+      var o = {};
+      for (var i = 0; i < localStorage.length; i++) { var k = localStorage.key(i); o[k] = localStorage.getItem(k); }
+      try { Android.legacyStorage(JSON.stringify(o)); } catch (e) {}
+      location.replace('https://appassets.androidplatform.net/assets/index.html');
+      return;
+    }
+    if (location.protocol === 'https:' && !localStorage.getItem('gime.ls.migrated')) {
+      try {
+        var raw = Android.takeLegacyStorage();
+        if (raw) {
+          var d = JSON.parse(raw);
+          for (var kk in d) { if (Object.prototype.hasOwnProperty.call(d, kk)) localStorage.setItem(kk, d[kk]); }
+        }
+      } catch (e) {}
+      localStorage.setItem('gime.ls.migrated', '1');
+      try { Android.markMigrated(); } catch (e) {}
+    }
+  } catch (e) {}
+})();
+</script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>

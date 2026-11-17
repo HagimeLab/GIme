@@ -171,6 +171,9 @@ public final class BiliStream {
     private static void serve(Socket sock) {
         HttpNet.Conn up = null;
         try {
+            /* 这里只读请求头，一次写完就进转发；给足时间，别在慢网络下把
+               一次正常的请求读断（读超时会让 serve 直接退出，播放器就卡在加载态）。 */
+            HEADER_SENT.remove();
             sock.setSoTimeout(SOCKET_TIMEOUT_MS);
             InputStream in = sock.getInputStream();
             OutputStream out = sock.getOutputStream();
@@ -209,11 +212,30 @@ public final class BiliStream {
                 return;
             }
             try {
-                Map<String, String> up1 = BiliWeb.headers(cookies.cookie());
                 String range = h.get("range");
-                if (range != null && !range.isEmpty()) up1.put("Range", range);
-                up = HttpNet.open(new HttpNet.Request(url, method, up1, null, 8000, 30000));
-                pipe(out, up, method);
+                /* 上游偶发「连着但不再吐字节」：这时把残缺流交给播放器，它会一直转圈。
+                   重开一次同一 Range 通常就能续上（这也是「微拖进度条就恢复」的原因）。 */
+                Exception last = null;
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    Map<String, String> up1 = BiliWeb.headers(cookies.cookie());
+                    if (range != null && !range.isEmpty()) up1.put("Range", range);
+                    try {
+                        up = HttpNet.open(new HttpNet.Request(url, method, up1, null, 8000, 20000));
+                        pipe(out, up, method);
+                        last = null;
+                        break;
+                    } catch (Exception pe) {
+                        last = pe;
+                        if (up != null) {
+                            try { up.abort(); } catch (Exception ignored) { }
+                            try { up.close(); } catch (Exception ignored) { }
+                            up = null;
+                        }
+                        /* 已经把响应头写给播放器了就不能重开：字节流中间不能重来 */
+                        if (headerSent()) break;
+                    }
+                }
+                if (last != null) throw last;
             } finally {
                 ACTIVE.decrementAndGet();
             }
@@ -232,6 +254,14 @@ public final class BiliStream {
     /** 异常只在「不是客户端先挂」时才有信息量；这里统一交给日志钩子，保持零 Android 依赖。 */
     private static void androidFree(Exception e) {
         System.err.println("[GImeBili] " + e.getClass().getSimpleName() + ": " + e.getMessage());
+    }
+
+    /** 本次连接是否已经把响应头写给播放器（写了就不能再重开上游重来）。 */
+    private static final ThreadLocal<Boolean> HEADER_SENT = new ThreadLocal<Boolean>();
+
+    private static boolean headerSent() {
+        Boolean b = HEADER_SENT.get();
+        return b != null && b;
     }
 
     /** 上游的头只透传这四个，其余一概不带 —— 特别是 transfer-encoding 与 set-cookie。 */
@@ -257,8 +287,13 @@ public final class BiliStream {
         if (range != null) sb.append("Content-Range: ").append(range).append("\r\n");
         sb.append("Accept-Ranges: ").append(acc).append("\r\n");
         sb.append("Cache-Control: no-store\r\n");
+        /* 页面用 Web Audio 抓 <video> 的采样做实时字幕：跨源媒体源不带 CORS 头时
+           createMediaElementSource 会输出静音，这里必须显式放行。 */
+        sb.append("Access-Control-Allow-Origin: *\r\n");
+        sb.append("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n");
         sb.append("Connection: close\r\n\r\n");
         out.write(sb.toString().getBytes(StandardCharsets.US_ASCII));
+        HEADER_SENT.set(Boolean.TRUE);
         if ("HEAD".equals(method)) { out.flush(); return; }
 
         InputStream body = up.body();
