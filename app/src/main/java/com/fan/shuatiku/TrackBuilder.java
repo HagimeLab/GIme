@@ -192,9 +192,9 @@ public final class TrackBuilder {
         releaseSherpaLocked();
     }
 
-    /** 生成线程数。默认 2；debug 构建读 files/asr/.threads 覆盖（1..8），方便做边播边生成的 A/B。 */
+    /** 生成线程数。默认 4（按 CPU 数封顶）；debug 构建读 files/asr/.threads 覆盖（1..8）。 */
     private static int threadsOf(Context c) {
-        int n = 2;
+        int n = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors()));
         if (!BuildConfig.DEBUG) return n;
         java.io.File f = new java.io.File(new java.io.File(c.getFilesDir(), "asr"), ".threads");
         if (!f.isFile()) return n;
