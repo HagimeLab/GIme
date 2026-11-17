@@ -119,9 +119,8 @@ public class SubsJobService extends Service {
                 canceled = false;
                 SubsStore.put(this, bvid, page, title, "running");
                 boolean ok = runOne(bvid, page, title);
-                /* 这一集的所有分段跑完了：会话不再需要，立刻把约 275MB 还回去。
-                   （段与段之间是复用的，省掉每段 3.5s 加载。） */
-                TrackBuilder.releaseRust();
+                /* 队列里还有下一集时不要拆会话：冷加载要读约 154MB encoder，
+                   连续任务复用同一会话，避免反复读 eMMC。服务结束由 finally 统一释放。 */
                 if (ok) {
                     SubsStore.put(this, bvid, page, title, "ready");
                     notifyDone(title, page);
@@ -133,7 +132,7 @@ public class SubsJobService extends Service {
         } catch (Throwable t) {
             android.util.Log.w("GIME_SUBS", "worker: " + t);
         } finally {
-            try { TrackBuilder.releaseRust(); } catch (Throwable ignored) { }
+            try { TrackBuilder.releaseShared(); } catch (Throwable ignored) { }
             stopForeground(true);
             stopSelf();
         }

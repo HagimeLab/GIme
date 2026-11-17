@@ -269,6 +269,7 @@ public final class AsrModels {
         prefs(ctx).edit().putString(KEY_SELECTED, id).apply();
         /* 重新启用：彻底释放常驻的 native 识别器，下次 start 重建。 */
         AsrEngine.release();
+        TrackBuilder.releaseShared();
         emit(host, id, "installed", 100, "已设为当前模型", true);
     }
 
@@ -287,6 +288,7 @@ public final class AsrModels {
                     prefs(ctx).edit().remove(KEY_SELECTED).apply();
                     /* 删掉的正是当前模型：释放 native 识别器，避免残留指向已删文件。 */
                     AsrEngine.release();
+                    TrackBuilder.releaseShared();
                 }
                 emit(host, m.id, "idle", 0, "已删除", true);
             }

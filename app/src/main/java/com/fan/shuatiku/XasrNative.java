@@ -74,7 +74,7 @@ final class XasrNative {
         return h;
     }
 
-    /** 任务跑完就释放：会话常驻会一直占着约 275MB。 */
+    /** 队列/服务结束再释放：连续任务复用同一会话，避免反复读模型；常驻约 275MB。 */
     static synchronized void releaseShared() {
         releaseSharedLocked();
     }

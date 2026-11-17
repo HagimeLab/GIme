@@ -253,6 +253,8 @@ public final class AsrEngine {
             status(host, "10分钟测试完成：" + segs.length() + " 条 / " + (ms/1000.0) + " 秒");
         } catch (Throwable t) {
             android.util.Log.e(tag, "bench failed", t);
+        } finally {
+            TrackBuilder.releaseShared();
         }
     }
 
@@ -283,6 +285,8 @@ public final class AsrEngine {
             status(host, "整段字幕自检：segs=" + segs.length() + " ms=" + ms);
         } catch (Throwable t) {
             android.util.Log.e(tag, "track selftest failed", t);
+        } finally {
+            TrackBuilder.releaseShared();
         }
     }
 

@@ -34,53 +34,26 @@ public final class TrackBuilder {
     }
 
     private static final int SR = 16000;
+    private static OnlineRecognizer sSherpaRec;
+    private static OnlineStream sSherpaStream;
+    private static String sSherpaKey = "";
 
     private TrackBuilder() { }
 
-    public static JSONArray build(Context c, float[] pcm, Ctl ctl) throws Exception {
+    public static synchronized JSONArray build(Context c, float[] pcm, Ctl ctl) throws Exception {
         /* 优先走 Rust 引擎（1920ms 混合精度）：整段口径下比 480ms 全 int8 快约 2×，
            且精度更好。任何环节失败都回退到下面的 sherpa 路径。 */
         JSONArray fast = buildWithRust(c, pcm, ctl);
-        if (fast != null) return TrackPost.refine(fast);
+        if (fast != null) {
+            /* Rust 已经接管时，不让上一次 sherpa 回退的模型继续占内存。 */
+            releaseSherpaLocked();
+            return TrackPost.refine(fast);
+        }
 
         File dir = AsrModels.modelDir(c, AsrModels.MODEL_ID);
-        FeatureConfig feat = new FeatureConfig();
-        feat.setSampleRate(SR);
-        feat.setFeatureDim(80);
-        feat.setDither(0f);
-
-        OnlineTransducerModelConfig tr = new OnlineTransducerModelConfig();
-        tr.setEncoder(new File(dir, "encoder-epoch-99-avg-1.int8.onnx").getAbsolutePath());
-        tr.setDecoder(new File(dir, "decoder-epoch-99-avg-1.onnx").getAbsolutePath());
-        tr.setJoiner(new File(dir, "joiner-epoch-99-avg-1.int8.onnx").getAbsolutePath());
-
-        OnlineModelConfig model = new OnlineModelConfig();
-        model.setTransducer(tr);
-        model.setTokens(new File(dir, "tokens.txt").getAbsolutePath());
-        model.setModelType(AsrModels.MODEL_TYPE);
-        model.setModelingUnit("");
-        model.setBpeVocab("");
-        model.setNumThreads(threadsOf(c));  /* 默认 2（两条大核）；debug 期可用 files/asr/.threads 覆盖 */
-        model.setDebug(false);
-        model.setProvider("cpu");
-
-        EndpointConfig ep = new EndpointConfig();
-        ep.setRule1(new EndpointRule(false, 2.4f, 0f));
-        ep.setRule2(new EndpointRule(true, 1.4f, 0f));
-        ep.setRule3(new EndpointRule(false, 0f, 20f));
-
-        OnlineRecognizerConfig cfg = new OnlineRecognizerConfig();
-        cfg.setFeatConfig(feat);
-        cfg.setModelConfig(model);
-        cfg.setLmConfig(new OnlineLMConfig());
-        cfg.setCtcFstDecoderConfig(new OnlineCtcFstDecoderConfig());
-        cfg.setHr(new HomophoneReplacerConfig());
-        cfg.setEndpointConfig(ep);
-        cfg.setEnableEndpoint(true);
-        cfg.setDecodingMethod("greedy_search");
-
-        OnlineRecognizer rec = new OnlineRecognizer(null, cfg);
-        OnlineStream s = rec.createStream("");
+        ensureSherpa(dir, threadsOf(c));
+        OnlineRecognizer rec = sSherpaRec;
+        OnlineStream s = sSherpaStream;
         JSONArray segs = new JSONArray();
         int ch = 2048, pos = 0, segStart = 0, lastReport = 0;
         try {
@@ -112,12 +85,73 @@ public final class TrackBuilder {
                 tail = tail.replace("<unk>", "").trim();
                 if (!tail.isEmpty()) segs.put(seg(segStart, pcm.length, tail));
             }
-        } finally {
-            try { s.release(); } catch (Throwable ignored) { }
-            try { rec.release(); } catch (Throwable ignored) { }
+        } catch (Throwable t) {
+            /* 会话状态可能已经不可信；下段重新建，避免把坏状态带下去。 */
+            releaseSherpaLocked();
+            throw t;
         }
         /* 碎片 → 整句 → 按显示宽度分行，避免「…我是黑马刚 / 哥。今天…」这种拦腰断句 */
         return TrackPost.refine(segs);
+    }
+
+    /** sherpa 回退也复用同一份识别器；段与段、集与集之间不再反复读 154MB 模型。 */
+    private static void ensureSherpa(File dir, int threads) {
+        File enc = new File(dir, "encoder-epoch-99-avg-1.int8.onnx");
+        String key = dir.getAbsolutePath() + "|" + threads + "|" + enc.length() + "|" + enc.lastModified();
+        if (sSherpaRec != null && sSherpaStream != null && key.equals(sSherpaKey)) {
+            sSherpaRec.reset(sSherpaStream);
+            if (BuildConfig.DEBUG) android.util.Log.i("GIME_ASR", "sherpa session reused");
+            return;
+        }
+        releaseSherpaLocked();
+
+        FeatureConfig feat = new FeatureConfig();
+        feat.setSampleRate(SR);
+        feat.setFeatureDim(80);
+        feat.setDither(0f);
+
+        OnlineTransducerModelConfig tr = new OnlineTransducerModelConfig();
+        tr.setEncoder(enc.getAbsolutePath());
+        tr.setDecoder(new File(dir, "decoder-epoch-99-avg-1.onnx").getAbsolutePath());
+        tr.setJoiner(new File(dir, "joiner-epoch-99-avg-1.int8.onnx").getAbsolutePath());
+
+        OnlineModelConfig model = new OnlineModelConfig();
+        model.setTransducer(tr);
+        model.setTokens(new File(dir, "tokens.txt").getAbsolutePath());
+        model.setModelType(AsrModels.MODEL_TYPE);
+        model.setModelingUnit("");
+        model.setBpeVocab("");
+        model.setNumThreads(threads);
+        model.setDebug(false);
+        model.setProvider("cpu");
+
+        EndpointConfig ep = new EndpointConfig();
+        ep.setRule1(new EndpointRule(false, 2.4f, 0f));
+        ep.setRule2(new EndpointRule(true, 1.4f, 0f));
+        ep.setRule3(new EndpointRule(false, 0f, 20f));
+
+        OnlineRecognizerConfig cfg = new OnlineRecognizerConfig();
+        cfg.setFeatConfig(feat);
+        cfg.setModelConfig(model);
+        cfg.setLmConfig(new OnlineLMConfig());
+        cfg.setCtcFstDecoderConfig(new OnlineCtcFstDecoderConfig());
+        cfg.setHr(new HomophoneReplacerConfig());
+        cfg.setEndpointConfig(ep);
+        cfg.setEnableEndpoint(true);
+        cfg.setDecodingMethod("greedy_search");
+
+        sSherpaRec = new OnlineRecognizer(null, cfg);
+        sSherpaStream = sSherpaRec.createStream("");
+        sSherpaKey = key;
+        if (BuildConfig.DEBUG) android.util.Log.i("GIME_ASR", "sherpa session created");
+    }
+
+    private static void releaseSherpaLocked() {
+        try { if (sSherpaStream != null) sSherpaStream.release(); } catch (Throwable ignored) { }
+        try { if (sSherpaRec != null) sSherpaRec.release(); } catch (Throwable ignored) { }
+        sSherpaStream = null;
+        sSherpaRec = null;
+        sSherpaKey = "";
     }
 
     /** Rust 引擎整段出字幕轨；不可用/失败返回 null 让调用方回退 sherpa。
@@ -152,9 +186,10 @@ public final class TrackBuilder {
         }
     }
 
-    /** 一次任务结束（成功/失败/取消）后释放会话，把内存还回去。 */
-    public static void releaseRust() {
+    /** 队列/服务结束（成功/失败/取消）后释放会话，把内存还回去。 */
+    public static synchronized void releaseShared() {
         try { XasrNative.releaseShared(); } catch (Throwable ignored) { }
+        releaseSherpaLocked();
     }
 
     /** 生成线程数。默认 2；debug 构建读 files/asr/.threads 覆盖（1..8），方便做边播边生成的 A/B。 */
