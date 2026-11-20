@@ -24,7 +24,7 @@ const headers = {
   "Content-Type": "application/json",
 };
 
-async function api(method, url, body) {
+async function apiOnce(method, url, body) {
   const res = await fetch(API + url, { method, headers, body: body ? JSON.stringify(body) : undefined });
   const text = await res.text();
   let json = null;
@@ -33,6 +33,23 @@ async function api(method, url, body) {
     throw new Error(`${method} ${url} -> ${res.status} ${json ? JSON.stringify(json).slice(0, 300) : text.slice(0, 200)}`);
   }
   return json;
+}
+
+/* 这条网络到 api.github.com 时不时握手就超时（undici 默认 10s），
+   单发一次失败不代表令牌或接口有问题，重试 4 次再判死。 */
+async function api(method, url, body) {
+  let last;
+  for (let i = 0; i < 4; i++) {
+    try { return await apiOnce(method, url, body); }
+    catch (e) {
+      last = e;
+      const transient = /fetch failed|ConnectTimeout|UND_ERR|socket hang up|ECONNRESET|EAI_AGAIN/i.test(String(e.message));
+      if (!transient || i === 3) throw e;
+      console.log(`  ~ 重试 ${i + 1}/4（${String(e.cause?.code || e.message).slice(0, 60)}）`);
+      await new Promise((r) => setTimeout(r, 2000 + i * 1500));
+    }
+  }
+  throw last;
 }
 
 const root = path.resolve(process.cwd());
