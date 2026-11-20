@@ -2,15 +2,17 @@
  * 用 GitHub Git Data API 一次性提交若干文件到 main。
  * 走 API 而不是 git push：本机 git 走代理连不上 github.com，但 api.github.com 可达。
  *
- * 用法：node tools/push-via-api.mjs <token> <owner/repo> <branch> <commitMessage> <file1> <file2> ...
+ * 用法：node tools/push-via-api.mjs <token|-> <owner/repo> <branch> <commitMessage> <file1> <file2> ...
+ *   令牌写 "-" 时从环境变量 GITHUB_TOKEN 取（推荐：令牌不进命令行参数，也就不进 shell 历史）。
  * 删除文件：在参数前加 "!"，例如 !release/GIme-v1.0.3.apk（tree 里该路径写 null）。
  */
 import fs from "node:fs";
 import path from "node:path";
 
-const [token, repo, branch, message, ...files] = process.argv.slice(2);
+let [token, repo, branch, message, ...files] = process.argv.slice(2);
+if (token === "-") token = (process.env.GITHUB_TOKEN || "").trim();
 if (!token || !repo || !branch || !message || !files.length) {
-  console.error("用法: node push-via-api.mjs <token> <owner/repo> <branch> <message> <files...>");
+  console.error("用法: node push-via-api.mjs <token|-> <owner/repo> <branch> <message> <files...>");
   process.exit(2);
 }
 
