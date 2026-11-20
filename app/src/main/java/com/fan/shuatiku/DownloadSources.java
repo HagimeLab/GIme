@@ -74,6 +74,19 @@ public final class DownloadSources {
         List<String> out = new ArrayList<String>();
         String path = CDN_DIR + "/" + file;
 
+        /* Gitee 国内中转仓库（用户自建镜像）。
+           注意：Gitee 的 raw 只对文本文件直出，二进制（.apk / .zip）会 403，
+           所以安装包必须走 Release 附件（releases/download/<tag>/<file>），
+           文本清单才走 raw。 */
+        if (file.toLowerCase().endsWith(".apk")) {
+            String gv = versionFromApkName(file);
+            if (gv != null) {
+                out.add("https://gitee.com/hagemilab/gi/releases/download/v" + gv + "/" + file);
+            }
+        } else {
+            out.add("https://gitee.com/hagemilab/gi/raw/main/" + path);
+        }
+
         /* jsDelivr 的四个入口实测都能直出 APK（含 .apk 后缀），
            国内网络下 cdn/fastly 通常几十毫秒就返回，且能命中缓存。 */
         out.add("https://cdn.jsdelivr.net/gh/" + repo + "@" + ref + "/" + path);
@@ -88,9 +101,24 @@ public final class DownloadSources {
         return out;
     }
 
+    /**
+     * 从安装包文件名里取版本号：GIme-v1.1.7-4e235173.apk → 1.1.7。
+     * 取不到返回 null（调用方就不放 Gitee Release 源）。
+     */
+    static String versionFromApkName(String file) {
+        java.util.regex.Matcher m = java.util.regex.Pattern
+                .compile("^GIme-v([0-9]+(?:\\.[0-9]+)*)").matcher(file == null ? "" : file);
+        return m.find() ? m.group(1) : null;
+    }
+
     /** 发布页：让用户在浏览器里自己取安装包时用。 */
     public static String releasePage(String repo, String version) {
         return "https://github.com/" + repo + "/releases/tag/v" + version;
+    }
+
+    /** 国内镜像发布页（Gitee）：GitHub 连不上时从这里手动取安装包。 */
+    public static String giteeReleasePage(String version) {
+        return "https://gitee.com/hagemilab/gi/releases/tag/v" + version;
     }
 }
 

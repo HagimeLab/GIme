@@ -53,19 +53,23 @@ final class XasrNative {
     private static String sSharedKey = "";
 
     /** 取（必要时建）可复用的会话；返回 0 表示建失败。 */
-    static synchronized long shared(Context ctx, String dir, int threads) {
+    static synchronized long shared(Context ctx, String dir, int threads, int batch, boolean spin) {
         if (ensureLoaded(ctx) != null) return 0;
         String abs = ctx.getApplicationInfo().nativeLibraryDir + "/libonnxruntime.so";
         String ort = new java.io.File(abs).isFile() ? abs : "libonnxruntime.so";
-        java.io.File enc = new java.io.File(dir, "encoder-epoch-99-avg-1.int8.onnx");
-        String key = dir + "|" + threads + "|" + enc.length() + "|" + enc.lastModified();
+        /* key 必须看「Rust 实际加载的那个 encoder」：model_file 优先精确名 encoder.onnx，
+           缺失才回退 epoch-99 int8。原来只盯 epoch-99，进程内换了 encoder.onnx 也不会失效会话。 */
+        java.io.File enc = new java.io.File(dir, "encoder.onnx");
+        if (!enc.isFile()) enc = new java.io.File(dir, "encoder-epoch-99-avg-1.int8.onnx");
+        String key = dir + "|" + threads + "|" + batch + "|" + spin + "|" + enc.getName()
+                + "|" + enc.length() + "|" + enc.lastModified();
         if (sShared != 0 && key.equals(sSharedKey)) {
             if (BuildConfig.DEBUG) android.util.Log.i("GIME_ASR", "rust session reused");
             return sShared;
         }
         releaseSharedLocked();
         long t0 = System.nanoTime();
-        long h = create(dir, ort, threads);
+        long h = create(dir, ort, threads, batch, spin);
         if (h != 0) { sShared = h; sSharedKey = key; }
         if (BuildConfig.DEBUG) {
             android.util.Log.i("GIME_ASR", "rust session created load="
@@ -89,7 +93,7 @@ final class XasrNative {
 
     private static native String initOrt(String ortLibPath);
 
-    static native long create(String modelDir, String ortLibPath, int threads);
+    static native long create(String modelDir, String ortLibPath, int threads, int batch, boolean spin);
 
     static native String feed(long handle, float[] pcm);
 
@@ -98,9 +102,9 @@ final class XasrNative {
     /** 整段生成字幕轨，返回 JSON: [{"s":秒,"e":秒,"t":文本}, ...] */
     static native String buildTrack(long handle, float[] pcm, int maxChars);
 
-    /** 进度回调：每推进约 2 秒音频调一次（解码线程上调，别做重活）。 */
+    /** 进度回调：每推进约 2 秒音频调一次；返回 false 立即中止识别（取消用）。 */
     interface ProgressCb {
-        void onProgress(int done, int total);
+        boolean onProgress(int done, int total);
     }
 
     /** 同上，但按实际解码进度回调，用于前台进度条。 */

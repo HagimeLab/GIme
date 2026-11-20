@@ -29,6 +29,13 @@ public final class AudioPcm {
         void onSegment(float[] pcm, double startSec) throws Exception;
     }
 
+    /** 解码进度：一段音频在「解码阶段」每 ~1.2 秒报一次已解到的整轨秒数。
+        没有它的话，解一整段（几百秒音频）期间上层拿不到任何回调，
+        进度条会在段边界冻住十几秒，看起来像卡死。 */
+    public interface DecodeCb {
+        void onDecode(double sec);
+    }
+
     public interface DlCb {
         /** 下载进度；total<=0 表示上游没给长度。 */
         void onBytes(long done, long total) throws Exception;
@@ -51,31 +58,68 @@ public final class AudioPcm {
 
     /** 带进度回调的下载：读满 20 秒没有新字节就抛错，交给上层重试，避免「卡在 0%」。 */
     public static long download(String url, File out, DlCb cb) throws Exception {
+        return download(url, out, cb, false);
+    }
+
+    /** 断点续传：已有半截文件时带 Range 从末尾接着下；服务端不支持 Range 就退回重下。 */
+    public static long downloadResume(String url, File out, DlCb cb) throws Exception {
+        return download(url, out, cb, true);
+    }
+
+    private static long download(String url, File out, DlCb cb, boolean resume) throws Exception {
         long t0 = System.currentTimeMillis();
+        long startLen = resume && out.isFile() ? out.length() : 0;
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setConnectTimeout(10000);
         c.setReadTimeout(20000);
         c.setRequestProperty("Accept", "*/*");
+        if (startLen > 0) c.setRequestProperty("Range", "bytes=" + startLen + "-");
+        int code = c.getResponseCode();
+        long contentLen = -1;
+        try { contentLen = c.getContentLengthLong(); } catch (Throwable ignored) { }
+        long fullTotal = -1;
+        if (code == 206) {
+            fullTotal = contentRangeTotal(c.getHeaderField("Content-Range"));
+            if (fullTotal <= 0 && contentLen > 0) fullTotal = startLen + contentLen;
+        } else if (code == 200) {
+            /* 服务端忽略了 Range：从头覆盖写，不能接着拼 */
+            startLen = 0;
+            fullTotal = contentLen;
+        } else if (code == 416 && startLen > 0) {
+            /* 本地已经是完整文件（或至少不小于远端）：按成功返回 */
+            android.util.Log.i("GIME_AUDIO", "download already complete bytes=" + startLen);
+            try { c.disconnect(); } catch (Throwable ignored) { }
+            return 0;
+        } else {
+            try { c.disconnect(); } catch (Throwable ignored) { }
+            throw new java.io.IOException("HTTP " + code);
+        }
         InputStream in = c.getInputStream();
-        long totalLen = -1;
-        try { totalLen = c.getContentLengthLong(); } catch (Throwable ignored) { }
-        FileOutputStream fos = new FileOutputStream(out);
+        FileOutputStream fos = new FileOutputStream(out, startLen > 0);
         byte[] buf = new byte[65536];
-        long total = 0;
+        long total = startLen;
         int n;
         try {
             while ((n = in.read(buf)) > 0) {
                 fos.write(buf, 0, n);
                 total += n;
-                if (cb != null) cb.onBytes(total, totalLen);
+                if (cb != null) cb.onBytes(total, fullTotal > 0 ? fullTotal : total + Math.max(0, contentLen));
             }
         } finally {
             try { fos.close(); } catch (Exception ignored) { }
             try { in.close(); } catch (Exception ignored) { }
             try { c.disconnect(); } catch (Exception ignored) { }
         }
-        android.util.Log.i("GIME_AUDIO", "download bytes=" + total + " ms=" + (System.currentTimeMillis() - t0));
+        android.util.Log.i("GIME_AUDIO", "download bytes=" + total + " start=" + startLen
+                + " ms=" + (System.currentTimeMillis() - t0));
         return System.currentTimeMillis() - t0;
+    }
+
+    private static long contentRangeTotal(String cr) {
+        if (cr == null) return -1;
+        int i = cr.lastIndexOf('/');
+        if (i < 0) return -1;
+        try { return Long.parseLong(cr.substring(i + 1).trim()); } catch (Throwable t) { return -1; }
     }
 
     /** 音轨总时长（毫秒）；拿不到返回 0。 */
@@ -94,23 +138,35 @@ public final class AudioPcm {
 
     /** 分段解码：长视频整条 PCM 会撑爆内存（92 分钟 ≈ 356MB float），按时间片解、解完就交出去。 */
     public static void decodeSegments(File f, int segSec, SegCb cb) throws Exception {
+        decodeSegments(f, segSec, 0, cb);
+    }
+
+    /** 从 fromSec 开始分段解码；断点续识别用。 */
+    public static void decodeSegments(File f, int segSec, double fromSec, SegCb cb) throws Exception {
+        decodeSegments(f, segSec, fromSec, cb, null);
+    }
+
+    /** 同上，带解码阶段进度回调（治「段边界进度冻住」）。 */
+    public static void decodeSegments(File f, int segSec, double fromSec, SegCb cb, DecodeCb dcb) throws Exception {
         if (segSec <= 0) segSec = 600;
         long durMs = durationMs(f);
         if (durMs <= 0) {
+            if (fromSec > 0.05) return;   /* 拿不到时长时不猜断点，交给上层从头重来 */
             Result r = decode(f);
             if (r.data.length > 0) cb.onSegment(r.data, 0);
             return;
         }
         double dur = durMs / 1000.0;
-        for (double start = 0; start < dur - 0.05; start += segSec) {
+        double start = Math.max(0, Math.min(fromSec, dur));
+        for (; start < dur - 0.05; start += segSec) {
             double end = Math.min(dur, start + segSec);
-            float[] pcm = decodeRange(f, start, end);
+            float[] pcm = decodeRange(f, start, end, dcb);
             if (pcm.length > 0) cb.onSegment(pcm, start);
         }
     }
 
     /** 解 [startSec, endSec) 这一段；起点对齐到 seek 落点的样本时间。 */
-    private static float[] decodeRange(File f, double startSec, double endSec) throws Exception {
+    private static float[] decodeRange(File f, double startSec, double endSec, DecodeCb dcb) throws Exception {
         MediaExtractor ex = new MediaExtractor();
         ex.setDataSource(f.getAbsolutePath());
         int track = -1;
@@ -139,6 +195,7 @@ public final class AudioPcm {
         Resampler rs = new Resampler(srcRate, channels);
         boolean inputDone = false, outputDone = false;
         int idle = 0;
+        long lastDecReport = 0;
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
 
         while (!outputDone) {
@@ -176,6 +233,15 @@ public final class AudioPcm {
                     ob.position(info.offset);
                     ob.limit(info.offset + info.size);
                     rs.push(ob);
+                    /* 解码阶段心跳：按输出缓冲的时间戳报「解到第几秒」，
+                       上层据此切到「解码音频」状态，进度条不再像冻住。 */
+                    if (dcb != null && info.presentationTimeUs > 0) {
+                        long now = System.currentTimeMillis();
+                        if (now - lastDecReport >= 1200) {
+                            lastDecReport = now;
+                            dcb.onDecode(info.presentationTimeUs / 1e6);
+                        }
+                    }
                 }
                 boolean eos = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
                 codec.releaseOutputBuffer(outIdx, false);

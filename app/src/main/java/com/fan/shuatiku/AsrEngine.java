@@ -261,6 +261,7 @@ public final class AsrEngine {
     /** 仅 debug：跑一遍整段字幕轨生成（TrackBuilder 路径），验证 Rust 批处理链路。 */
     public static void selfTestTrack(Context ctx, Host host) {
         String tag = "XASR_SELFTEST";
+        TrackBuilder.dbg(ctx, "selftest enter");
         try {
             float[] pcm = loadTestPcm(ctx);
             if (pcm == null) {
@@ -313,7 +314,8 @@ public final class AsrEngine {
             android.util.Log.i(tag, "lib loaded ok");
 
             File dir = AsrModels.modelDir(ctx, AsrModels.MODEL_ID);
-            if (!new File(dir, "encoder-epoch-99-avg-1.int8.onnx").isFile()) {
+            if (!new File(dir, "encoder-epoch-99-avg-1.int8.onnx").isFile()
+                    && !new File(dir, "encoder.onnx").isFile()) {
                 android.util.Log.e(tag, "model missing: " + dir);
                 status(host, "自检失败：模型缺失");
                 return;
@@ -322,7 +324,8 @@ public final class AsrEngine {
             String ort = new File(abs).isFile() ? abs : "libonnxruntime.so";
 
             long t0 = System.nanoTime();
-            long h = XasrNative.create(dir.getAbsolutePath(), ort, 3);
+            DeviceProfile dp0 = DeviceProfile.of(ctx);
+            long h = XasrNative.create(dir.getAbsolutePath(), ort, dp0.threads, dp0.batch, dp0.spin);
             long loadMs = (System.nanoTime() - t0) / 1_000_000;
             if (h == 0L) {
                 android.util.Log.e(tag, "create returned 0");
@@ -457,7 +460,8 @@ public final class AsrEngine {
         String abs = ctx.getApplicationInfo().nativeLibraryDir + "/libonnxruntime.so";
         String ort = new java.io.File(abs).isFile() ? abs : "libonnxruntime.so";
         long t0 = System.nanoTime();
-        long h = XasrNative.create(dir.getAbsolutePath(), ort, threads);
+        DeviceProfile dp = DeviceProfile.of(ctx);
+        long h = XasrNative.create(dir.getAbsolutePath(), ort, threads, dp.batch, dp.spin);
         long ms = (System.nanoTime() - t0) / 1_000_000;
         if (h == 0L) {
             status(host, "Rust 引擎初始化失败，已回退 sherpa");
@@ -554,20 +558,33 @@ public final class AsrEngine {
         EX.execute(new Runnable() {
             @Override public void run() {
                 try {
-                    OnlineRecognizer rec = recognizer;
-                    OnlineStream s = stream;
-                    if (rec != null && s != null) {
-                        /* 收尾前补 0.5 秒静音再取最终结果：流式解码器的最后几个字
-                           要再喂几帧才会吐出来，直接取会整句末尾少一个字。
-                           合成集实测 CER 1.94% → 0.97%，两个错字正好都是句尾。 */
-                        s.acceptWaveform(new float[SAMPLE_RATE / 2], SAMPLE_RATE);
-                        while (rec.isReady(s)) rec.decode(s);
-                        String text = rec.getResult(s).getText();
-                        if (text != null && !text.trim().isEmpty()) {
-                            emit(host, text.trim(), true, 0);
+                    long h = rustHandle;
+                    if (h != 0L) {
+                        /* Rust 路径也要收尾：finish 补静音把句尾几个字吐出来（否则末句少字），
+                           再 cut 推进句起点 —— 保留 encoder 状态，下次开 CC 不用重新等一个窗口。
+                           与 sherpa 的「补静音 + reset」对齐，只是 Rust 用 cut 而非清状态。 */
+                        String text = XasrNative.finish(h);
+                        if (text != null) {
+                            text = text.replace("<unk>", "").trim();
+                            if (!text.isEmpty()) emit(host, text, true, 0);
                         }
-                        /* reset 清掉这一段的解码/端点状态，留下 stream 供下次 CC 接着用。 */
-                        rec.reset(s);
+                        XasrNative.cut(h);
+                    } else {
+                        OnlineRecognizer rec = recognizer;
+                        OnlineStream s = stream;
+                        if (rec != null && s != null) {
+                            /* 收尾前补 0.5 秒静音再取最终结果：流式解码器的最后几个字
+                               要再喂几帧才会吐出来，直接取会整句末尾少一个字。
+                               合成集实测 CER 1.94% → 0.97%，两个错字正好都是句尾。 */
+                            s.acceptWaveform(new float[SAMPLE_RATE / 2], SAMPLE_RATE);
+                            while (rec.isReady(s)) rec.decode(s);
+                            String text = rec.getResult(s).getText();
+                            if (text != null && !text.trim().isEmpty()) {
+                                emit(host, text.trim(), true, 0);
+                            }
+                            /* reset 清掉这一段的解码/端点状态，留下 stream 供下次 CC 接着用。 */
+                            rec.reset(s);
+                        }
                     }
                 } catch (Throwable ignored) { }
                 synchronized (AsrEngine.class) { lastText = ""; }

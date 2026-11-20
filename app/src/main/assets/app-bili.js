@@ -108,7 +108,14 @@ function biliClose() {
 /* 离开播放页必须把 <video> 的 src 拔掉：不然回环串还占着一条连接，
    原生侧那张票也要等到 TTL 才回收。 */
 function biliStopVideo() {
-  biliExitFull();
+  /* 第 45 轮：如果正全屏（或退场动画还没跑完），不能一边转场一边拆页面 ——
+     调用方紧接着就会切到收藏夹视图，页面在旋转中被掏空，卡片又会从黑幕里透出来。
+     离开播放页这条路不要动画，直接硬落定。 */
+  if (biliIsFull() || biliFsBusy) {
+    if (biliFsT) { clearTimeout(biliFsT); biliFsT = 0; }
+    biliFsBusy = 0;
+    biliExitFullCommit();
+  }
   var v = document.getElementById("biliVideo");
   if (!v || typeof v.removeAttribute !== "function") return;
   /* 离开播放页前把最后一刻的进度写回，别让 3 秒节流漏掉 */
@@ -149,11 +156,17 @@ function biliRefresh() {
   }
   biliState = s;
   if (!s.bound) {
+    /* 空态居中构图：图标 → 一句结论 → 一句利益点 → 主按钮。
+       原来是把卡片顶在最上面、下面留 2/3 屏空白，读起来像没加载完；
+       说明还不写"不投币、不收藏、不发弹幕"这种三连否定——用户只关心能不能看收藏。 */
     body.innerHTML =
-      '<div class="bili-card"><b>还没有绑定哔哩哔哩</b>' +
-      '<p class="bili-note">绑定后可用你自己账号的权限只读查看 B 站收藏夹。' +
-      '不投币、不收藏、不发弹幕。</p>' +
-      '<button type="button" class="bili-btn" onclick="biliLogin()">去绑定</button></div>';
+      '<div class="bili-blank">' +
+        '<i class="bb-ic"><svg class="ico" viewBox="0 0 24 24">' +
+          '<path d="M6.5 4.5h11v15l-5.5-3.8L6.5 19.5z"/></svg></i>' +
+        "<b>还没有绑定哔哩哔哩</b>" +
+        "<em>绑定后直接读你的收藏夹，只读不写入。</em>" +
+        '<button type="button" class="bili-btn" onclick="biliLogin()">去绑定</button>' +
+      "</div>";
     return;
   }
   body.innerHTML =
@@ -164,7 +177,9 @@ function biliRefresh() {
       '<div class="bili-who"><b>' + esc(s.uname || ("mid " + s.mid)) + '</b>' +
       '<small><i class="bili-dot"></i>已绑定 · 只读</small></div>' +
       '<button type="button" class="bili-btn bili-ghost" onclick="biliLogout()">退出绑定</button>' +
-    '</div><div id="biliJobs" class="bili-jobs"></div><div id="biliList" class="bili-list"></div>';
+    '</div><div id="biliJobs" class="bili-jobs"></div>' +
+    '<div id="biliList" class="bili-list"></div>';
+  biliSubsPageEnsure();
   biliShowFolders();
   try { biliJobsPoll(); } catch (e) {}
 }
@@ -188,13 +203,44 @@ window.onBiliLogout = function () {
   biliRefresh();
 };
 
+/* 让「先画出来的那一帧」真的上屏，再去调同步桥。
+   同步桥（Android.biliFolders/biliItems/biliPrepare）会占住 JS 线程，
+   在它返回之前骨架根本画不出来，用户看到的就是一段空白。 */
+function biliPaintThen(fn) {
+  var raf = window.requestAnimationFrame || function (f) { return setTimeout(f, 16); };
+  raf(function () { raf(function () { try { fn(); } catch (e) {} }); });
+}
+/* 加载占位：几条会呼吸的骨架，比「加载中…」四个字更像在干活 */
+function biliSkeleton(n, hgt) {
+  var h = '<div class="bili-sk">';
+  for (var i = 0; i < (n || 3); i++) {
+    h += '<i class="bili-sk-i"' + (hgt ? ' style="height:' + hgt + 'px"' : "") + '></i>';
+  }
+  return h + '</div>';
+}
+/* 标题换文案时淡进来一下，切收藏夹/回列表都有反馈 */
+function biliTitleFlash() {
+  var t = document.getElementById("biliTitle");
+  if (!t) return;
+  t.classList.remove("tt-flash");
+  void t.offsetWidth;
+  t.classList.add("tt-flash");
+}
+
 function biliShowFolders() {
   biliView = "folders";
   var t = document.getElementById("biliTitle");
   if (t) t.textContent = "视频收藏";
+  biliTitleFlash();
   var box = document.getElementById("biliList");
   if (!box) return;
-  box.innerHTML = '<div class="bili-empty">加载中…</div>';
+  box.removeAttribute("data-paint");     /* 新的一份列表，重新播入场 */
+  box.innerHTML = biliSkeleton(3, 74);
+  biliPaintThen(function () { biliFoldersFetch(box); });
+}
+
+function biliFoldersFetch(box) {
+  if (biliView !== "folders" || !box || !document.body.contains(box)) return;
   var r = null;
   try { r = JSON.parse(Android.biliFolders()); } catch (e) {}
   if (!r || !r.ok) {
@@ -206,10 +252,14 @@ function biliShowFolders() {
     box.innerHTML = biliEmpty("这个账号没有收藏夹");
     return;
   }
+  var first = box.getAttribute("data-paint") !== "1";
+  box.setAttribute("data-paint", "1");
+  box.classList.toggle("animv", first);
   var h = "";
   for (var i = 0; i < biliFolders.length; i++) {
     var f = biliFolders[i];
-    h += '<div class="bili-folder" onclick="biliOpenFolder(' + i + ')">' +
+    h += '<div class="bili-folder" onclick="biliOpenFolder(' + i + ')"' +
+         (first ? ' style="--i:' + Math.min(i, 8) + '"' : "") + '>' +
          '<span class="bili-fbadge">' + esc((f.title || "收").charAt(0)) + '</span>' +
          '<span class="bili-fmain"><b>' + esc(f.title) + '</b><small>' + (biliRealCount[f.mediaId] != null ? biliRealCount[f.mediaId] : f.count) + ' 个视频</small></span>' +
          '<span class="bili-rt">›</span></div>';
@@ -224,9 +274,17 @@ function biliOpenFolder(i) {
   biliView = "items";
   var t = document.getElementById("biliTitle");
   if (t) t.textContent = f.title || "收藏夹";
+  biliTitleFlash();
   var box = document.getElementById("biliList");
-  if (box) box.innerHTML = '<div class="bili-empty">加载中…</div>';
-  biliLoadMore();
+  if (box) {
+    box.removeAttribute("data-paint");
+    box.innerHTML = biliSkeleton(3, 96);
+  }
+  var cur = biliCur;
+  biliPaintThen(function () {
+    /* 这一帧里用户可能已经切走了：只给当前那份列表取数据 */
+    if (biliCur === cur && biliView === "items") biliLoadMore();
+  });
 }
 
 function biliLoadMore() {
@@ -253,6 +311,10 @@ function biliLoadMore() {
 function biliRenderItems() {
   var box = document.getElementById("biliList");
   if (!box || !biliCur) return;
+  var first = box.getAttribute("data-paint") !== "1";
+  box.setAttribute("data-paint", "1");
+  box.classList.toggle("animv", first);
+  var onBvid = biliCur.bvid || "";
   var h = "";
   if (!biliCur.list.length) {
     h = biliEmpty("这个收藏夹还是空的");
@@ -264,16 +326,19 @@ function biliRenderItems() {
     var act = it.playable
       ? ' onclick="biliPlay(' + i + ')"'
       : ' onclick="biliNote(' + i + ')"';
+    var cur = onBvid && it.bvid === onBvid;
     var cov = it.cover
       ? '<img referrerpolicy="no-referrer" src="' + esc(it.cover) + '" alt="" loading="lazy" onerror="this.style.display=\'none\'">'
       : "";
-    h += '<div class="bili-v' + (it.playable ? "" : " bili-v-off") + '"' + act + '>' +
+    h += '<div class="bili-v' + (it.playable ? "" : " bili-v-off") + (cur ? " on" : "") +
+         '"' + act + (first ? ' style="--i:' + Math.min(i, 8) + '"' : "") + '>' +
          '<div class="bili-vthumb">' + cov +
            '<i class="bili-vdur">' + biliDur(it.duration) + '</i>' +
            (it.playable ? "" : '<i class="bili-vtag">' + esc(it.note || "不可播") + '</i>') +
          '</div>' +
          '<div class="bili-vmain"><b class="bili-vt">' + esc(it.title || it.bvid) + '</b>' +
-         '<small>' + (it.upper ? esc(it.upper) : "未知 UP") + '</small></div>' +
+         '<small>' + (it.upper ? esc(it.upper) : "未知 UP") +
+           (cur ? '<i class="bili-now">播放中</i>' : "") + '</small></div>' +
          '</div>';
   }
   if (biliCur.hasMore) {
@@ -306,7 +371,18 @@ function biliPlay(i) {
   if (biliSwitching) return;
   biliSwitching = true;
   var box = document.getElementById("biliList");
-  if (box) box.innerHTML = '<div class="bili-empty">正在取播放地址…</div>';
+  if (box) box.innerHTML = biliSkeleton(1, 64) + '<div class="bili-loadtxt">正在取播放地址…</div>';
+  /* 取地址是一次同步桥调用，可能几百毫秒到一两秒；先让骨架那一帧上屏再取，
+     否则用户点下去只看到一片空白，像是没反应 */
+  var cur = biliCur;
+  biliPaintThen(function () { biliPlayDo(cur, i); });
+}
+
+function biliPlayDo(cur, i) {
+  var it = cur && cur.list[i];
+  /* 这两帧里用户可能已经退回收藏夹列表：那份 biliCur 已经被换掉，就别再播 */
+  if (!it || biliCur !== cur) { biliSwitching = false; return; }
+  var box = document.getElementById("biliList");
   var r = null;
   try { r = JSON.parse(Android.biliPrepare(it.bvid, "1")); } catch (e) {}
   if (!r || !r.ok) {
@@ -394,22 +470,42 @@ function biliSyncTabsH() {
     if (h > 0) document.documentElement.style.setProperty("--tabsH", h + "px");
   } catch (e) {}
 }
+/* 网络类型只问一次就记住：切网不频繁，没必要每次渲染播放器都跨桥问。
+   返回 "wifi" / "mobile" / "none" / "unknown"。 */
+var biliNet = null;
+function biliNetKind() {
+  if (biliNet == null) {
+    try { biliNet = (Android && Android.netKind) ? String(Android.netKind() || "unknown") : "unknown"; }
+    catch (e) { biliNet = "unknown"; }
+  }
+  return biliNet;
+}
+
 function biliPlayerView(r, it) {
   var box = document.getElementById("biliList");
   if (!box) return;
   biliSyncTabsH();
   var poster = (it && it.cover) ? it.cover : ((r && r.cover) ? r.cover : BILI_BLACK_PX);
-  if (biliCur) { biliCur.page = r.page; biliCur.pages = r.pages; biliCur.part = r.part || (it && it.title) || ""; }
+  if (biliCur) {
+    biliCur.page = r.page; biliCur.pages = r.pages;
+    biliCur.part = r.part || (it && it.title) || "";
+    /* 视频名（不是分P名）：缓存目录按视频分组要显示它，队列里存的就是这个 */
+    biliCur.vtitle = r.title || (it && it.title) || "";
+    try { biliTitleRemember(biliCur.bvid, biliCur.vtitle); } catch (e) {}
+  }
   var title = r.title || (it && it.title) || "";
   var page = parseInt(r.page, 10) || 1;
   var pages = parseInt(r.pages, 10) || 1;
   var prevHidden = page > 1 ? "" : " hidden";
   var nextHidden = page < pages ? "" : " hidden";
+  /* WiFi 上让 <video> 自己提前囤一段（切集/拖进度条都更快）；蜂窝只取元数据，
+     不然一进播放器就悄悄跑掉几十 MB。 */
+  var preload = biliNetKind() === "wifi" ? "auto" : "metadata";
   var wave = "M0 20 L0 14 C35 12 55 6 95 10 C130 14 155 5 205 11 C245 16 275 6 320 12 " +
              "C355 17 385 4 435 10 C475 15 505 5 555 11 C595 16 625 4 675 10 " +
              "C715 15 745 6 795 12 C835 17 865 5 915 11 C950 15 975 8 1000 13 L1000 20 Z";
   var h = '<div class="bili-player">' +
-          '<video id="biliVideo" playsinline preload="metadata" crossorigin="anonymous"' +
+          '<video id="biliVideo" playsinline preload="' + preload + '" crossorigin="anonymous"' +
           (poster ? ' poster="' + esc(poster) + '"' : "") +
           ' src="' + esc(r.src) + '"></video>' +
           '<div class="bili-loading" id="biliLoading"><div class="bili-spinner"></div></div>' +
@@ -437,9 +533,20 @@ function biliPlayerView(r, it) {
             '<button type="button" onclick="biliSetRate(1.5)">1.5×</button>' +
             '<button type="button" onclick="biliSetRate(2)">2.0×</button>' +
           '</div>' +
+          '<div class="bili-submenu" id="biliSubMenu" onclick="event.stopPropagation()">' +
+            '<div class="bsm-head"><b>字幕</b>' +
+              '<button type="button" class="bsm-switch" id="biliSubSwitch" role="switch" aria-checked="false" onclick="biliSubMasterTap(event)"><i></i></button>' +
+            '</div>' +
+            '<div class="bsm-seg">' +
+              '<button type="button" class="bsm-src" id="biliSrcLocal" onclick="biliSubModePick(\'local\')">本地字幕</button>' +
+              '<button type="button" class="bsm-src" id="biliSrcOfficial" onclick="biliSubModePick(\'official\')">上游字幕</button>' +
+            '</div>' +
+            '<div class="bsm-tip" id="biliSubTip"></div>' +
+          '</div>' +
           '<div class="bili-topbar"><b>' + esc(title) + '</b>' +
           '<span class="ep" onclick="event.stopPropagation();biliEpDrawerOpen()">P' + page + ' / ' + pages + ' · 选集</span></div>' +
           '<div class="bili-epdrawer" id="biliEpDrawer"><div class="epd-head"><b>选集</b>' +
+            '<span class="epd-all" id="biliEpdAll" onclick="event.stopPropagation();biliQueueAll(event)">缓存全集</span>' +
             '<button type="button" onclick="event.stopPropagation();biliEpDrawerClose()">×</button></div>' +
             '<div class="epd-list" id="biliEpDrawerList"></div></div>' +
           '<div class="bili-fshint" id="biliFsHint"></div>' +
@@ -469,10 +576,13 @@ function biliPlayerView(r, it) {
                 '<button type="button" class="bili-cb bili-cb-ep-next" onclick="biliEp(1)" title="下一集"' + nextHidden + '><svg class="ico"><use href="#i-skip-next"/></svg></button>' +
               '</div>' +
               '<span class="bili-cb-note" id="biliCtlNote">高清 · P' + page + ' / ' + pages + '</span>' +
-              '<div class="bili-cb-group">' +
-                '<button type="button" class="bili-cb bili-cc-btn" id="biliCcBtn" onclick="biliSubToggle(event)" title="实时字幕（离线中文）"><span>CC</span></button>' +
+              '<div class="bili-cb-group bili-cb-extra">' +
+                '<button type="button" class="bili-cb bili-cc-btn" id="biliCcBtn" onclick="biliSubMenuTap(event)" title="字幕设置"><span>CC</span></button>' +
                 '<button type="button" class="bili-cb bili-rate-btn" id="biliRateBtn" onclick="biliRateTap(event)" title="播放倍速"><span id="biliRateLbl">1.0×</span></button>' +
                 '<button type="button" class="bili-cb" id="biliMuteBtn" onclick="biliVolOpen()"><svg class="ico"><use href="#i-volume"/></svg></button>' +
+              '</div>' +
+              '<button type="button" class="bili-cb bili-cb-more" id="biliMoreBtn" onclick="biliCtlMore(event)" title="更多" aria-label="更多"><b class="cb-dots"><i></i><i></i><i></i></b></button>' +
+              '<div class="bili-cb-group">' +
                 '<button type="button" class="bili-cb bili-cb-fs" id="biliFsBtn" onclick="biliToggleFull()" data-fs="expand" aria-label="全屏"><svg class="ico"><use href="#i-expand"/></svg></button>' +
               '</div>' +
             '</div>' +
@@ -492,6 +602,7 @@ function biliPlayerView(r, it) {
     var epOpen = biliEpOpen();
     h += '<button type="button" class="bili-eptog" onclick="biliEpToggle()">' +
          '<span>选集</span><b>P' + page + ' / 共 ' + pages + ' 集</b>' +
+         '<span class="ep-all" id="biliEpAll" onclick="event.stopPropagation();biliQueueAll(event)">缓存全集</span>' +
          '<i class="chev' + (epOpen ? " up" : "") + '"></i></button>';
     var parts = (r && r.parts) || [];
     if (biliCur) biliCur.parts = parts;
@@ -506,6 +617,14 @@ function biliPlayerView(r, it) {
            '" data-p="' + p + '" data-dur="' + pdur + '" onclick="biliPlayPage(' + p + ')">' +
            '<span class="ep-n">P' + p + '</span>' +
            '<span class="ep-t">' + esc(ptitle) + '</span>' +
+           /* 第 42 轮：看好进度不再只靠那条贴在字下的黑线 —— 百分比写在行内，
+              进度条压到行底边当细线。注意：.ep-pct 是字幕状态列（biliSubsMarks 会整列重写），
+              观看百分比必须另起一列，否则每 2 秒的轮询会把它清掉。
+              第 44 轮：正在播那一行前面加"看到"当量词 —— "2%" 孤零零挂在行尾，
+              旁边又紧跟字幕列的 "100%"，两个数字并排像乱码，分不清哪个是哪个。 */
+           '<span class="ep-seen">' +
+             (spct > 0 ? (p === page ? "看到 " + spct + "%" : spct + "%") : "") +
+           '</span>' +
            '<span class="ep-pct"></span>' +
            '<span class="ep-act" onclick="event.stopPropagation();biliQueueToggle(' + p + ')"></span>' +
            '<i class="ep-bar"><b style="width:' + spct + '%"></b></i>' +
@@ -621,6 +740,16 @@ function biliPlayerView(r, it) {
   try { if (biliQueuePending(biliQueue())) biliSubsPoll(); } catch (e) {}
   /* 点视频 / 切分 P 是用户手势：默认直接播放，不再停在暂停态等用户再点一次 */
   biliAutoPlay();
+  /* 播放器上屏一秒半之后再预取下一集的地址：立刻发会和当前这集起流抢带宽，
+     而且用户未必会看下一集。只预取「地址」（不预下载媒体），仍由 <video> 现取。 */
+  setTimeout(function () {
+    try {
+      if (!biliCur || !biliCur.bvid) return;
+      if (!(page < pages)) return;
+      if (biliNetKind() !== "wifi") return;
+      if (Android && Android.biliPrefetch) Android.biliPrefetch(biliCur.bvid, String(page + 1));
+    } catch (e) {}
+  }, 1500);
 }
 
 /* ---- 模板落地（m02323）：集数同步 / 全屏单击双击 / 播放历史 ---- */
@@ -891,10 +1020,21 @@ function biliShowCtl() {
     biliHideT = setTimeout(function () {
       var v2 = document.getElementById("biliVideo");
       var c2 = document.getElementById("biliCtl");
-      if (c2 && v2 && !v2.paused) c2.classList.add("hide");
+      if (c2 && v2 && !v2.paused) { c2.classList.add("hide"); c2.classList.remove("more"); }
     }, 3200);
   }
 }
+
+/* 第 42 轮：小窗里倍速/CC/静音收进「⋯」——点开在控制条上方浮一小排，再点收起。
+   拖到时间轴/切集/全屏都会自己收（入口都是先 biliShowCtl）。 */
+function biliCtlMore(ev) {
+  if (ev && ev.stopPropagation) ev.stopPropagation();
+  var c = document.getElementById("biliCtl");
+  if (!c) return;
+  c.classList.toggle("more");
+  biliShowCtl();
+}
+window.biliCtlMore = biliCtlMore;
 
 function biliToggleCtl() {
   if (Date.now() - biliGestureMovedAt < 400) return;
@@ -941,7 +1081,11 @@ function biliSyncTime() {
       if (row) {
         var rd = parseFloat(row.getAttribute("data-dur")) || d || 0;
         var bar = row.querySelector(".ep-bar b");
-        if (bar && rd > 0) bar.style.width = Math.min(100, t * 100 / rd) + "%";
+        var pct2 = rd > 0 ? Math.min(100, Math.round(t * 100 / rd)) : 0;
+        if (bar && rd > 0) bar.style.width = pct2 + "%";
+        /* 百分比文字跟长条同步走，否则条在动、数字一直是渲染时的旧值 */
+        var ptx = row.querySelector(".ep-seen");
+        if (ptx) ptx.textContent = pct2 > 0 ? "看到 " + pct2 + "%" : "";
       }
       var now = Date.now();
       if (now - biliSeenAt > 3000) { biliSeenAt = now; biliSeenSave(bv0, biliCur.page, t); }
@@ -971,6 +1115,16 @@ function biliScrubShowPct(pct) {
   if (st) st.textContent = biliDur(Math.floor(dur * pct));
   var sc = document.getElementById("biliScrub");
   if (sc) { sc.style.left = (pct * 100) + "%"; sc.classList.add("show"); }
+}
+
+/* 全屏收起上下栏时的拖动进度反馈：挂在播放器层（和控制条无关），
+   所以只飘一个时间胶囊，不会把上下栏带出来。 */
+function biliSeekHint() {
+  if (!biliIsFull()) return;
+  var v = document.getElementById("biliVideo");
+  var d = (v && v.duration) ? v.duration : 0;
+  if (!d) return;
+  biliHint(biliDur(Math.floor(d * biliScrubPct)) + " / " + biliDur(Math.floor(d)), 1200);
 }
 
 /* 进度条（小屏/全屏控制条）拖动预览：只改视觉 */
@@ -1139,7 +1293,7 @@ function biliSuppressClick() { biliGestureMovedAt = Date.now(); }
 
 function biliBindGestures(v) {
   var sx = 0, sy = 0, W = 1, H = 1, active = false, mode = "", startPct = 0, startVol = 0, rightZone = false, leftZone = false, startBright = 50;
-  var lpTimer = null, fastOn = false;
+  var lpTimer = null, fastOn = false, chromeHidden0 = false;
   function clearLp() { if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; } }
   /* 全屏时播放器整层旋转 ±90°：clientX/Y 是屏幕坐标，必须换算回播放器局部坐标，
      否则左右/上下和左右分区全反（表现为「上下滑改进度、左右滑改音量」）。 */
@@ -1169,6 +1323,10 @@ function biliBindGestures(v) {
     startPct = (v.duration > 0) ? (v.currentTime / v.duration) : 0;
     startVol = biliVolState().pct;
     startBright = biliBrightPct;
+    /* 记下起手时上下栏是收着的还是露着的：滑动手势结束时按这个状态复位，
+       防止手势尾巴上的那次 click 把上下栏翻出来（音量/亮度本来就不会带出上下栏）。 */
+    var tb0 = document.getElementById("tab-video");
+    chromeHidden0 = !!(tb0 && tb0.classList.contains("chrome-hidden"));
     clearLp();
     /* 左右两侧长按 = 1.5× 倍速（松手恢复用户倍速）；短按/滑动不触发 */
     if (rightZone || leftZone) {
@@ -1201,6 +1359,7 @@ function biliBindGestures(v) {
     e.preventDefault();
     if (mode === "seek") {
       biliScrubShowPct(startPct + dx / W);
+      biliSeekHint();                    /* 收起上下栏时也能看见目标时间 */
     } else if (mode === "bright") {
       biliBrightApply(startBright - dy / H * 100, true);
     } else {
@@ -1217,7 +1376,19 @@ function biliBindGestures(v) {
     if (mode === "seek") biliSeekCommit();
     else if (mode === "bright") biliBrightRender(biliBrightPct, false);
     else if (mode === "vol") { var st = biliVolState(); biliVolRender(st.pct); }
-    if (mode) biliSuppressClick();
+    if (mode) {
+      /* 手势收尾：把上下栏复位到起手时的样子，并把「下一次 click 不算点击」的窗口
+         从 400ms 拉到 ~750ms——进度/音量滑完松手常常会多派发一次 click，
+         以前就是它把收起的上下栏又翻出来。顺便清掉可能已排队的 240ms 切换定时器。 */
+      biliSuppressClick();
+      biliGestureMovedAt += 340;
+      if (biliChromeT) { clearTimeout(biliChromeT); biliChromeT = null; }
+      var tb1 = document.getElementById("tab-video");
+      if (tb1 && biliIsFull()) {
+        if (chromeHidden0) tb1.classList.add("chrome-hidden");
+        else tb1.classList.remove("chrome-hidden");
+      }
+    }
     mode = "";
   }
   v.addEventListener("touchend", endTouch, { passive: false });
@@ -1247,6 +1418,7 @@ function biliSetRate(r) {
 
 function biliRateTap(e) {
   if (e && e.stopPropagation) e.stopPropagation();
+  biliSubMenuClose();
   var m = document.getElementById("biliRateMenu");
   if (m) m.classList.toggle("show");
 }
@@ -1364,13 +1536,93 @@ window.addEventListener("deviceorientation", function (e) {
   } catch (err) {}
 });
 
+/* ---------- 全屏 / 小窗过渡 ----------
+   原来切全屏是纯 class 切换：画面、旋转、控制条一帧内全部换位，
+   眼睛看到的就是「闪一下」。这里给播放器补一段连续过渡：
+   进场从卡片尺寸「转开」铺满，退场原路转回卡片大小，落定后再撤 full 态。 */
+var biliFsBusy = 0, biliFsT = 0, biliFsGeom = null, biliFsScroll = 0;
+
+function biliFsPlayerEl() {
+  var p = document.getElementById("tab-video");
+  return p ? p.querySelector(".bili-player") : null;
+}
+
+/* 记住「卡片态」播放器的位置与缩放：进出用同一套数，来回才对得上 */
+function biliFsMeasure() {
+  var pl = biliFsPlayerEl();
+  if (!pl) return;
+  var r = pl.getBoundingClientRect();
+  var vw = window.innerWidth || 360, vh = window.innerHeight || 800;
+  /* 全屏态是「宽=100vh、高=100vw」，再整体旋转 ±90°；按可视框反推缩放比 */
+  var s = Math.min(r.width / Math.max(1, vh), r.height / Math.max(1, vw)) * 1.06;
+  biliFsGeom = {
+    s: Math.max(.3, Math.min(.62, s)),
+    dy: Math.round((r.top + r.height / 2) - vh / 2)
+  };
+}
+
+/* dir=1 进场，dir=-1 退场 */
+function biliFsMorph(dir) {
+  var pl = biliFsPlayerEl();
+  if (!pl) return;
+  var deg = (biliFsRot > 0 ? 90 : -90);
+  var g = biliFsGeom || { s: .46, dy: 0 };
+  var small = "translate(-50%,-50%) rotate(0deg) translateY(" + g.dy + "px) scale(" + g.s + ")";
+  var big = "translate(-50%,-50%) rotate(" + deg + "deg) translateY(0px) scale(1)";
+  /* 第 45 轮：这里原来同时动 transform / opacity / border-radius。
+     全屏层是 100vh×100vw 再整体旋转，逐帧重算圆角和透明度会让 WebView 每帧
+     重绘整块曲面 —— 真机表现就是"转得很重的卡顿"。现在只动 transform，
+     圆角一步到位（这个尺度上看不出跳），并提前声明 will-change 让它走合成层。 */
+  pl.style.transition = "none";
+  pl.style.transform = dir > 0 ? small : big;
+  pl.style.borderRadius = dir > 0 ? "12px" : "0px";
+  pl.style.willChange = "transform";
+  void pl.offsetWidth;                       /* 先落起点，下一帧再给终点，否则同帧两次写会被合并 */
+  pl.style.transition = "transform .32s cubic-bezier(.22,1,.36,1)";
+  pl.style.transform = dir > 0 ? big : small;
+  pl.style.borderRadius = dir > 0 ? "0px" : "12px";
+  biliFsBusy = 1;
+  if (biliFsT) { clearTimeout(biliFsT); biliFsT = 0; }
+  biliFsT = setTimeout(function () {
+    biliFsT = 0; biliFsBusy = 0;
+    if (dir > 0) {
+      /* 进场收尾：把内联样式交还给 CSS，后续旋转/尺寸仍由 .bili-full 规则接管 */
+      pl.style.transition = ""; pl.style.transform = "";
+      pl.style.borderRadius = ""; pl.style.opacity = "";
+      pl.style.willChange = "";
+      var pg0 = document.getElementById("tab-video");
+      if (pg0) { pg0.style.transition = ""; pg0.style.backgroundColor = ""; }
+    } else {
+      biliExitFullCommit();
+    }
+  }, 340);
+}
+
 function biliEnterFull() {
   var p = document.getElementById("tab-video");
   if (!p) return;
+  if (biliFsBusy) return;
+  biliFsMeasure();
+  /* 第 45 轮：全屏态把页面改成 position:fixed，文档高度塌到一屏，滚动位置会被夹到 0。
+     退全屏如果不管，回来就是"页面从最顶上开始"——标题栏、来源条、用户卡全跳出来，
+     画面掉到半屏以下。记住进全屏前的滚动位置，落定时原样放回去。 */
+  try {
+    var se0 = document.scrollingElement || document.body;
+    biliFsScroll = se0 ? (se0.scrollTop || 0) : 0;
+  } catch (e) { biliFsScroll = 0; }
   p.classList.add("bili-full");
+  /* 转场期间页面内容整体隐身（见 style.css 的 .fs-morph 规则） */
+  p.classList.add("fs-morph");
+  p.classList.remove("fs-in");
+  /* 黑底淡入：进场那一下不加的话，页面背景是一帧之内由浅变全黑 */
+  p.style.transition = "background-color .24s linear";
+  p.style.backgroundColor = "rgba(0,0,0,0)";
+  void p.offsetWidth;
+  p.style.backgroundColor = "#000";
   biliSetFsRot(biliFsRot || 90);
   biliNativeFull(true);
   biliSizeVideo();
+  biliFsMorph(1);
   biliShowCtl();
   /* 小窗里不出字幕，进全屏后立刻补上当前这句 */
   biliTrackIdx = -1; biliCuePage = -1;
@@ -1387,18 +1639,58 @@ function biliEnterFull() {
 
 function biliExitFull() {
   var p = document.getElementById("tab-video");
-  if (p) {
-    p.classList.remove("bili-full");
-    p.classList.remove("fs-rot-90", "fs-rot--90");
-    p.classList.remove("chrome-hidden");
-    p.classList.remove("is-paused");
-  }
+  if (!p) return;
+  if (biliFsBusy) return;
+  var pl = biliFsPlayerEl();
+  if (!pl) { biliExitFullCommit(); return; }
+  /* 第 45 轮（改二）：退场不再"把全屏黑框缩回卡片"。
+     那个框是被 100vh×100vw 黑底包着的，缩回来的路上黑底要占掉半屏，
+     用户看到的是"大范围黑屏"；而它还要在旋转层上逐帧重绘，卡顿也在那儿。
+     现在的做法：结构在同一帧直接回位（不漏卡、不叠影），
+     播放器给一个 3.5% 的落定回弹，页面 160ms 淡入 —— 收回的动作由"落定"表达，
+     全程不出现任何一块铺满屏幕的黑。 */
+  biliFsBusy = 1;
+  if (biliFsT) { clearTimeout(biliFsT); biliFsT = 0; }
+  pl.style.transition = "none";
+  pl.style.transform = "";
+  pl.style.borderRadius = "";
+  pl.style.willChange = "";
+  p.style.transition = "none";
+  p.style.backgroundColor = "";
+  p.classList.remove("fs-morph");
+  biliExitFullCommit();
+  pl.classList.remove("fs-land-player");
+  void pl.offsetWidth;
+  pl.classList.add("fs-land-player");
+  setTimeout(function () { pl.classList.remove("fs-land-player"); }, 300);
+  biliFsBusy = 0;
+}
+
+/* 退场动画落定后才撤 .bili-full，页面结构回位；
+   回位后给标题/信息/选集一个很短的淡入，替代原来的一帧硬切。 */
+function biliExitFullCommit() {
+  var p = document.getElementById("tab-video");
+  if (!p) return;
+  p.classList.remove("bili-full");
+  p.classList.remove("fs-rot-90", "fs-rot--90");
+  /* 内容从隐身状态淡回来（.fs-in 180ms），代替一帧硬切 */
+  p.classList.remove("fs-morph");
+  p.classList.add("fs-in");
+  setTimeout(function () { p.classList.remove("fs-in"); }, 220);
+  p.classList.remove("chrome-hidden");
+  p.classList.remove("is-paused");
+  p.style.transition = ""; p.style.backgroundColor = "";
   if (biliChromeT) { clearTimeout(biliChromeT); biliChromeT = null; }
   biliNativeFull(false);
   /* 回到小窗：字幕立即收起（小窗不出字幕），出场动画也停掉 */
   try { biliCueStop(); } catch (e) {}
   var cap0 = document.getElementById("biliCap");
   if (cap0) cap0.style.display = "none";
+  var pl = p.querySelector(".bili-player");
+  if (pl) {
+    pl.style.transition = ""; pl.style.transform = "";
+    pl.style.borderRadius = ""; pl.style.opacity = ""; pl.style.willChange = "";
+  }
   var v = document.getElementById("biliVideo");
   if (v && v.style) { v.style.width = ""; v.style.height = ""; v.style.left = ""; v.style.top = ""; v.style.transform = ""; }
   var c = document.getElementById("biliCtl");
@@ -1411,9 +1703,24 @@ function biliExitFull() {
     if (u) u.setAttribute("href", "#i-expand");
   }
   biliSizeVideo();
+  /* 滚动位置放回去：跟 .bili-full 移除在同一帧，落到小窗时画面还在原来的位置 */
+  try {
+    var se1 = document.scrollingElement || document.body;
+    if (se1 && biliFsScroll) se1.scrollTop = biliFsScroll;
+  } catch (e) {}
+  /* 落地轻淡入只给标题和信息卡。播放器与选集是"要看的东西"，
+     跟着从 0 透明度浮起来，像页面缺了一块再补上（第 45 轮去掉）。 */
+  var land = p.querySelectorAll(".bili-head, .bili-meta");
+  for (var i = 0; i < land.length; i++) {
+    land[i].classList.add("fs-land");
+    (function (el) {
+      setTimeout(function () { el.classList.remove("fs-land"); }, 280);
+    })(land[i]);
+  }
 }
 
 function biliToggleFull() {
+  if (biliFsBusy) return;
   if (biliIsFull()) biliExitFull(); else biliEnterFull();
 }
 
@@ -1918,6 +2225,19 @@ function biliJobCancel(bvid, page) {
   try { biliJobsRender(); } catch (e) {}
   try { biliSubsMarks(); } catch (e) {}
 }
+/* 正在加载字幕的视频（按 bvid 去重；同一部视频排多少集都只占一个名额） */
+function biliPendingVideos() {
+  var a = biliPendingAll(), m = {}, out = [];
+  for (var i = 0; i < a.length; i++) {
+    if (a[i].b && !m[a[i].b]) { m[a[i].b] = 1; out.push(a[i].b); }
+  }
+  return out;
+}
+/* 排队不再设上限：想缓存多少视频、多少集都直接排进队列，服务按顺序一部一部跑。
+   原来「全库最多 2 部视频」的闸门已按用户要求取消，这里保留函数只为兼容旧调用点。 */
+function biliVideoSlotOk() {
+  return true;
+}
 /* 选集行上的「缓存 / 取消」：把这一集加入或移出字幕生成队列 */
 function biliQueueToggle(p) {
   var k = biliSubsIds();
@@ -1929,43 +2249,163 @@ function biliQueueToggle(p) {
     try { Android.subsCancel(k.bvid, String(p)); } catch (e) {}
     biliSubsHint("已从字幕队列移除");
   } else {
-    if (biliPendingAll().length >= 2) { toast("最多同时缓存 2 个视频，等一个跑完再加哦"); return; }
     var t = (biliCur && biliCur.parts && biliCur.parts[p - 1] && biliCur.parts[p - 1].t) || ("P" + p);
-    try { Android.subsStart(k.bvid, String(p), t); } catch (e) {}
+    biliQueueStart(k.bvid, p, t);
     biliSubsHint("已加入字幕队列");
     try { biliSubsPoll(); } catch (e) {}
   }
   try { biliSubsMarks(); } catch (e) {}
   try { biliJobsRender(); } catch (e) {}
 }
+/* 队列状态强弱：同一集出现重复条目时，取最靠前的那个状态为准 */
+function biliQueueRank(s) {
+  return s === "ready" ? 4 : s === "running" ? 3 : s === "queued" ? 2 : s === "failed" ? 1 : 0;
+}
+/* 同一集在队列里可能留着重复条目（历史重试、并发入队都会留下）。
+   选集行原来「后写覆盖」、折叠头计数原来「先写保留」，同一份数据被读出两种结论，
+   才会出现「每行都 100%、胶囊却写缓存中 159/159」这种自相矛盾。统一按最强状态取。 */
+function biliQueueMap(q) {
+  var m = {};
+  if (!q) return m;
+  for (var i = 0; i < q.length; i++) {
+    var it = q[i], p = it.p;
+    if (!m[p] || biliQueueRank(it.s) > biliQueueRank(m[p].s)) m[p] = it;
+  }
+  return m;
+}
+/* 「缓存全集」：把还没缓存的集一次性全部入队（已就绪/在队列里的跳过）。
+   同步桥会在 JS 线程上占住几百毫秒，所以顺序是：先切「正在加入」→ 让这一帧真的上屏
+   → 再去调桥拿真实入队数 → 按返回值重绘。入队结果永远只信 Java 返回的数字，
+   不在点击那一刻抢先画「缓存中」，否则点了没进队列也会显示缓存中。 */
+var biliEpAllLock = 0;
+
+function biliQueueAll(ev) {
+  if (ev && ev.stopPropagation) ev.stopPropagation();
+  if (biliEpAllLock) return;
+  var k = biliSubsIds();
+  if (!k.bvid) return;
+  var n = (biliCur && biliCur.pages) || 0;
+  if (!n) return;
+  var qm = biliQueueMap(biliQueue());
+  var todo = [];
+  for (var p = 1; p <= n; p++) {
+    var m = qm[p];
+    if (m && (m.s === "ready" || m.s === "running" || m.s === "queued")) continue;
+    todo.push(p);
+  }
+  if (!todo.length) {
+    var allReady = true;
+    for (var r = 1; r <= n; r++) if (!qm[r] || qm[r].s !== "ready") { allReady = false; break; }
+    biliSubsHint(allReady ? "全集字幕都已缓存好啦" : "全部已在缓存队列中");
+    return;
+  }
+  var parts = (biliCur && biliCur.parts) || [], titles = [];
+  for (var j = 0; j < todo.length; j++) {
+    var pp = todo[j];
+    titles.push((parts[pp - 1] && parts[pp - 1].t) || ("P" + pp));
+  }
+  var vt = (biliCur && (biliCur.vtitle || biliTitlesMap()[k.bvid])) || "";
+  biliEpAllLock = 1;
+  biliEpAllBusy("正在加入 " + todo.length + " 集");
+  biliPaintThen(function () {
+    var added = -1;
+    try {
+      if (Android.subsQueueAll) {
+        added = parseInt(Android.subsQueueAll(k.bvid, todo.join(","), JSON.stringify(titles), vt), 10);
+      }
+    } catch (e) { added = -1; }
+    if (isNaN(added) || added < 0) {
+      /* 老桥没这个接口：退回逐集入队，行为与旧版一致 */
+      for (var j2 = 0; j2 < todo.length; j2++) biliQueueStart(k.bvid, todo[j2], titles[j2]);
+      added = todo.length;
+    }
+    biliSubsHint(added > 0 ? ("已把 " + added + " 集加入缓存队列") : "这些集已经在队列里了");
+    try { biliSubsPoll(); } catch (e) {}
+    try { biliSubsMarks(); } catch (e) {}
+    try { biliJobsRender(); } catch (e) {}
+    biliEpAllBusyOff();
+    biliEpAllPaint();
+    biliEpAllLock = 0;
+  });
+}
+/* 胶囊进入「正在加入」态：两个入口（折叠头 / 全屏抽屉）一起换字 */
+function biliEpAllBusy(txt) {
+  var els = [document.getElementById("biliEpAll"), document.getElementById("biliEpdAll")];
+  for (var i = 0; i < els.length; i++) {
+    if (!els[i]) continue;
+    els[i].classList.add("busy");
+    els[i].textContent = txt;
+  }
+}
+/* 入队回来必须摘掉 busy：留着的话两个入口都会是指针穿透的只读态，
+   表现就是「点一次就死、要再点一次」——这不是动画，是状态没收尾。 */
+function biliEpAllBusyOff() {
+  var els = [document.getElementById("biliEpAll"), document.getElementById("biliEpdAll")];
+  for (var i = 0; i < els.length; i++) if (els[i]) els[i].classList.remove("busy");
+}
+/* 「缓存全集」按钮的状态：全部就绪→已全缓存；有缺口→缓存全集（点了补齐） */
+function biliEpAllPaint(q) {
+  var els = [document.getElementById("biliEpAll"), document.getElementById("biliEpdAll")];
+  if (!els[0] && !els[1]) return;
+  var n = (biliCur && biliCur.pages) || 0;
+  if (!n) return;
+  if (!q) q = biliQueue();
+  var m = biliQueueMap(q);
+  var ready = 0, busy = 0;
+  for (var p = 1; p <= n; p++) {
+    var e = m[p];
+    if (!e) continue;
+    if (e.s === "ready") ready++;
+    else if (e.s === "running" || e.s === "queued") busy++;
+  }
+  var tx = ready >= n ? "已全缓存" : (busy > 0 ? "缓存中 " + (ready + busy) + "/" + n : "缓存全集");
+  for (var j = 0; j < els.length; j++) {
+    if (!els[j]) continue;
+    if (els[j].classList.contains("busy")) continue;   /* 正在入队，别被轮询打断文案 */
+    els[j].textContent = tx;
+    els[j].classList.toggle("done", ready >= n);
+  }
+  /* 抽屉开着就顺手刷新各集的进度行 */
+  var d = document.getElementById("biliEpDrawer");
+  if (d && d.classList.contains("on")) biliEpDrawerListRender(q);
+}
+/* 进度文案：两位小数；正好 100 时不带小数 */
+function biliPctText(p) {
+  p = +p || 0;
+  if (p >= 99.995) return "100%";
+  return p.toFixed(2) + "%";
+}
 /* 全屏右侧的选集抽屉 */
 function biliEpDrawerOpen() {
   var d = document.getElementById("biliEpDrawer");
   if (!d) return;
-  var list = document.getElementById("biliEpDrawerList");
-  if (list) {
-    var parts = (biliCur && biliCur.parts) || [];
-    var cur = (biliCur && biliCur.page) || 0;
-    var n = (biliCur && biliCur.pages) || 0;
-    var q = biliQueue(), qm = {};
-    for (var qi = 0; qi < q.length; qi++) qm[q[qi].p] = q[qi];
-    var h = "";
-    for (var p = 1; p <= n; p++) {
-      var t = (parts[p - 1] && parts[p - 1].t) || ("第 " + p + " 集");
-      var qq = qm[p], pct = "";
-      if (qq) {
-        if (qq.s === "ready") pct = "100%";
-        else if (qq.s === "running") pct = (qq.c > 0) ? (qq.c + "%") : "处理中";
-        else if (qq.s === "queued") pct = "排队中";
-      }
-      h += '<div class="epd-item' + (p === cur ? " on" : "") +
-           '" onclick="event.stopPropagation();biliEpDrawerPick(' + p + ')">' +
-           '<b>P' + p + '</b><span>' + esc(t) + '</span>' +
-           (pct ? '<i class="epd-pct">' + pct + '</i>' : '') + '</div>';
-    }
-    list.innerHTML = h;
-  }
+  biliEpDrawerListRender();
+  biliEpAllPaint();
   d.classList.add("on");
+}
+function biliEpDrawerListRender(q) {
+  var list = document.getElementById("biliEpDrawerList");
+  if (!list) return;
+  var parts = (biliCur && biliCur.parts) || [];
+  var cur = (biliCur && biliCur.page) || 0;
+  var n = (biliCur && biliCur.pages) || 0;
+  if (!q) q = biliQueue();
+  var qm = biliQueueMap(q);
+  var h = "";
+  for (var p = 1; p <= n; p++) {
+    var t = (parts[p - 1] && parts[p - 1].t) || ("第 " + p + " 集");
+    var qq = qm[p], pct = "";
+    if (qq) {
+      if (qq.s === "ready") pct = "100%";
+      else if (qq.s === "running") pct = (qq.c > 0) ? biliPctText(qq.c) : "处理中";
+      else if (qq.s === "queued") pct = "排队中";
+    }
+    h += '<div class="epd-item' + (p === cur ? " on" : "") +
+         '" onclick="event.stopPropagation();biliEpDrawerPick(' + p + ')">' +
+         '<b>P' + p + '</b><span>' + esc(t) + '</span>' +
+         (pct ? '<i class="epd-pct">' + pct + '</i>' : '') + '</div>';
+  }
+  list.innerHTML = h;
 }
 function biliEpDrawerClose() {
   var d = document.getElementById("biliEpDrawer");
@@ -1975,29 +2415,500 @@ function biliEpDrawerPick(p) {
   biliEpDrawerClose();
   biliPlayPage(p);
 }
+/* 入队统一出口：一并带上视频标题（缓存目录靠它按视频分组）。
+   注意取的是 vtitle（视频名），不是 title（收藏夹名），也不是 part（分P名）。
+   旧版本没有 subsStartV 时退回三参接口，不至于点了没反应。 */
+function biliQueueStart(bvid, page, title) {
+  var vt = (biliCur && (biliCur.vtitle || biliTitlesMap()[bvid])) || "";
+  try {
+    if (Android.subsStartV) Android.subsStartV(bvid, String(page), title, vt);
+    else Android.subsStart(bvid, String(page), title);
+  } catch (e) {}
+}
+/* 收藏页顶部的字幕入口：所有状态合成一张卡，点开就是识别队列。
+   在识别时给「正在识别哪一集 + 进度」，只在排队时给「还有几集排队」。
+   不再并排铺 4 张小卡：那几张信息重复、还很占高度。 */
+/* 暂停状态（落盘在 Java 侧，读一次就好，不用每次问队列） */
+function biliSubsPausedNow() {
+  try { return !!(window.Android && Android.subsPaused && Android.subsPaused() === "1"); }
+  catch (e) { return false; }
+}
+/* 一个按钮管两件事：现在在跑就暂停，暂停中再点就接着跑。
+   暂停只停「往下跑」，队列、断点、已下好的音频都留着。 */
+function biliSubsTogglePause() {
+  var paused = biliSubsPausedNow();
+  try {
+    if (paused) { if (Android.subsResume) Android.subsResume(); }
+    else { if (Android.subsPause) Android.subsPause(); }
+  } catch (e) {}
+  biliSubsHint(paused ? "已继续识别" : "已暂停识别");
+  setTimeout(function () {
+    if (biliSubsLast) biliSubsLast.paused = !paused;   /* 轮询回来之前先把本地态翻过来 */
+    try { biliSubsPageRender(); } catch (e) {}
+    try { biliJobsRender(); } catch (e) {}
+  }, 120);
+}
 function biliJobsRender() {
   var box = document.getElementById("biliJobs");
   if (!box) return;
   var a = biliPendingAll();
   if (!a.length) { box.classList.remove("on"); box.innerHTML = ""; return; }
-  var h = '<div class="jobs-t">正在加载字幕中的视频</div><div class="jobs-grid">';
+  var run = null, que = 0, first = null;
   for (var i = 0; i < a.length; i++) {
-    var j = a[i];
-    var run = j.s === "running";
-    var pct = run && j.c > 0 ? j.c : 0;
-    h += '<div class="job' + (run ? " run" : "") + '" onclick="biliJobOpen(\'' + esc(j.b) + '\',' +
-         (parseInt(j.p, 10) || 1) + ')"><div class="job-in">' +
-         '<div class="job-t">' + esc(j.t || ("P" + j.p)) + '</div>' +
-         '<div class="job-b">' +
-           '<div class="job-p">' + (run ? (pct > 0 ? pct + "%" : "处理中") : "排队中") + '</div>' +
-           '<i class="job-bar"><b style="width:' + (run ? Math.max(2, pct) : 0) + '%"></b></i>' +
-         '</div></div>' +
-         '<i class="job-x" onclick="event.stopPropagation();biliJobCancel(\'' + esc(j.b) + '\',' +
-         (parseInt(j.p, 10) || 1) + ')">×</i></div>';
+    if (a[i].s === "running" && !run) run = a[i];
+    else if (a[i].s === "queued") {
+      que++;
+      if (!first) first = a[i];
+    }
   }
-  h += '</div>';
+  var paused = biliSubsPausedNow();
+  var pct = run && run.c > 0 ? run.c : 0;
+  var sub = [];
+  if (paused) {
+    /* 标题已经写了「字幕已暂停」，副标题不重复，只交代还剩多少 */
+    sub.push(que ? ("还剩 " + que + " 集等待识别") : "队列已空");
+  } else {
+    if (run) sub.push("P" + (run.p || 1) + " · " + (run.t || ("第 " + run.p + " 集")));
+    if (que) sub.push("排队 " + que + " 集");
+    if (!sub.length && first) sub.push("P" + (first.p || 1) + " · " + (first.t || ""));
+  }
+  /* 结构没变就只改数字：重建 DOM 会让脉冲、流光从头播，
+     2 秒轮询一次看着就是一直在抽。 */
+  var sig = (run ? run.b + ":" + (run.p || 1) : "-") + "|" + que + "|" + (paused ? "p" : "r");
+  if (box.dataset.sig === sig) {
+    var pe = box.querySelector(".jobs-e-p");
+    if (pe) pe.textContent = pct > 0 ? biliPctText(pct) : "";
+    var pb = box.querySelector(".jobs-e-bar b");
+    if (pb) pb.style.width = Math.max(2, pct) + "%";
+    return;
+  }
+  box.dataset.sig = sig;
+  var h = '<div class="jobs-entry' + (paused ? " paused" : "") + '" onclick="biliSubsPageOpen()">' +
+            '<div class="jobs-e-top">' +
+              '<i class="jobs-e-dot' + (!paused && run ? " run" : "") + '"></i>' +
+              '<span class="jobs-e-t">' +
+                (paused ? "字幕已暂停" : (run ? "字幕识别中" : "字幕排队中")) + '</span>' +
+              (!paused && run && pct > 0 ? '<span class="jobs-e-p">' + biliPctText(pct) + '</span>' : '') +
+              (paused ? '<i class="jobs-e-play" onclick="event.stopPropagation();biliSubsTogglePause()">继续</i>' : '<i class="jobs-e-arw">›</i>') +
+            '</div>' +
+            '<div class="jobs-e-sub">' + esc(sub.join(" · ")) + '</div>' +
+            (!paused && run ? '<i class="jobs-e-bar"><b style="width:' + Math.max(2, pct) + '%"></b></i>' : '') +
+          '</div>';
   box.innerHTML = h;
   box.classList.add("on");
+}
+
+/* ---------------- 字幕识别页 ----------------
+   顶部那 4 张小卡只够看一眼「在跑什么」，排队排到几十集之后既看不到明细、
+   也没地方取消。点卡片进这一页：上面识别中（带进度），下面排队中（带序号）。
+   数据来自桥的 subsCatalog()；条目在队列里本来就带视频标题（vt）。 */
+var biliSubsLast = null;
+
+/* bvid → 视频名。队列里的旧条目没有 vt（入队那会儿还没这个字段），目录里总不能
+   显示「视频 A6jEEF」——播放过的视频把名字记在本地，越用越准。 */
+function biliTitlesMap() {
+  try { return JSON.parse(localStorage.getItem("gime.bili.titles") || "{}") || {}; }
+  catch (e) { return {}; }
+}
+function biliTitleRemember(bvid, title) {
+  if (!bvid || !title) return;
+  try {
+    var m = biliTitlesMap();
+    if (m[bvid] === title) return;
+    m[bvid] = title;
+    var ks = Object.keys(m);
+    if (ks.length > 300) {                     /* 只留最近写入的 300 条 */
+      for (var i = 0; i < ks.length - 300; i++) delete m[ks[i]];
+    }
+    localStorage.setItem("gime.bili.titles", JSON.stringify(m));
+  } catch (e) {}
+}
+/* 缺标题时不要同步去取：桥是同步调用，一次网络请求就能把整个页面卡住几秒
+   （实测能把 CDP 都拖断）。只靠三处已有信息：队列里的 vt、本地记住的名字、
+   当前正在播放的视频名。新入队的条目都自带 vt，老队列看过的视频也有记录。 */
+function biliCatTitleOf(grp) {
+  var m = biliTitlesMap();
+  if (grp.vt) return grp.vt;
+  if (m[grp.b]) return m[grp.b];
+  if (biliCur && biliCur.bvid === grp.b && biliCur.vtitle) return biliCur.vtitle;
+  return "";
+}
+/* 老队列的条目没存视频名：如果队列里就有当前正在看的这部视频，把名字回填进队列
+   （SubsJobService 收到已存在条目时只补 vt，不会把 running 降级、也不会重排任务）。
+   这样下次打开目录就是真名，不用等用户重新入队。 */
+var biliCatVtFilled = {};
+function biliCatBackfillVt(grp) {
+  var name = (biliCur && biliCur.bvid === grp.b) ? (biliCur.vtitle || "") : "";
+  if (!name || grp.vt || biliCatVtFilled[grp.b]) return;
+  biliCatVtFilled[grp.b] = 1;
+  var first = grp.items[0];
+  try {
+    Android.subsStartV(grp.b, String((first && first.p) || 1), (first && first.t) || "", name);
+  } catch (e) {}
+}
+
+function biliSubsCatalogData() {
+  try {
+    if (!window.Android || !Android.subsCatalog) return null;
+    var d = JSON.parse(Android.subsCatalog() || "{}");
+    return (d && d.items) ? d : null;
+  } catch (e) { return null; }
+}
+/* ---------- 排队项左滑 ----------
+   每一项是一张独立卡，左滑把卡面推到一边，露出「插队识别 / 取消排队」。
+   动作区宽度写死在 BILI_QW，改动要跟 style.css 里的 152px 一起改。 */
+var BILI_QW = 158;
+var biliSubsOpenKey = "";      /* 当前展开的那一项；重绘后据此还原 */
+
+function biliSubsSwipeBind(p) {
+  if (!p || p.dataset.swipe === "1") return;
+  p.dataset.swipe = "1";
+  var st = { card: null, x0: 0, y0: 0, base: 0, dx: 0, lock: false };
+  function face(c) { return c ? c.querySelector(".sp-q-face") : null; }
+  function closeOthers(keep) {
+    var a = p.querySelectorAll(".sp-q-card.open");
+    for (var i = 0; i < a.length; i++) if (a[i] !== keep) a[i].classList.remove("open");
+  }
+
+  p.addEventListener("touchstart", function (e) {
+    var t = e.touches[0];
+    if (!t) return;
+    var card = e.target.closest ? e.target.closest(".sp-q-card") : null;
+    if (!card) { st.card = null; return; }
+    var wasOpen = card.classList.contains("open");
+    st.card = card;
+    st.x0 = t.clientX;
+    st.y0 = t.clientY;
+    st.base = wasOpen ? -BILI_QW : 0;
+    st.dx = st.base;
+    st.lock = false;
+    var f = face(card);
+    if (f) f.style.transition = "none";       /* 跟手时不带缓动 */
+  }, { passive: true });
+
+  p.addEventListener("touchmove", function (e) {
+    if (!st.card) return;
+    var t = e.touches[0];
+    if (!t) return;
+    var mx = t.clientX - st.x0, my = t.clientY - st.y0;
+    if (!st.lock) {
+      if (Math.abs(mx) < 8 && Math.abs(my) < 8) return;
+      if (Math.abs(my) >= Math.abs(mx)) {
+        /* 竖着划：这是滚动列表，别抢手势 */
+        var f0 = face(st.card);
+        if (f0) f0.style.transition = "";
+        st.card = null;
+        return;
+      }
+      st.lock = true;
+      closeOthers(st.card);
+    }
+    var x = st.base + mx;
+    if (x > 0) x = 0;
+    if (x < -BILI_QW) {                        /* 拉到头给一点阻尼，不是硬墙 */
+      x = -BILI_QW - Math.min(14, (-x - BILI_QW) * 0.25);
+    }
+    st.dx = x;
+    var f = face(st.card);
+    if (f) f.style.transform = "translateX(" + x + "px)";
+    if (e.cancelable) e.preventDefault();
+  }, { passive: false });
+
+  function settle() {
+    var card = st.card;
+    st.card = null;
+    if (!card) return;
+    var f = face(card);
+    /* 过了 45% 就停在展开位，否则回弹 */
+    var openNow = st.dx < -BILI_QW * 0.45;
+    if (f) { f.style.transition = ""; f.style.transform = ""; }
+    card.classList.toggle("open", openNow);
+    biliSubsOpenKey = openNow ? (card.getAttribute("data-k") || "") : "";
+  }
+  p.addEventListener("touchend", settle, { passive: true });
+  p.addEventListener("touchcancel", settle, { passive: true });
+
+  /* 点已展开那一项的正文 = 收起；点动作按钮就交给它自己的 onclick */
+  p.addEventListener("click", function (e) {
+    var card = e.target.closest ? e.target.closest(".sp-q-card") : null;
+    if (!card || (e.target.closest && e.target.closest(".sp-q-acts"))) return;
+    if (card.classList.contains("open")) {
+      card.classList.remove("open");
+      biliSubsOpenKey = "";
+    }
+  });
+}
+
+function biliSubsPageEnsure() {
+  if (document.getElementById("biliSubsPage")) return;
+  var pg = document.createElement("div");
+  pg.id = "biliSubsPage";
+  pg.className = "sp-page";
+  document.body.appendChild(pg);   /* 挂 body：上级若有 transform，fixed 会跟着跑偏 */
+  biliSubsSwipeBind(pg);
+}
+function biliSubsPageOpen() {
+  biliSubsPageEnsure();
+  var p = document.getElementById("biliSubsPage");
+  if (!p) return;
+  p.classList.add("on");
+  p.scrollTop = 0;
+  biliSubsPageRender();
+}
+function biliSubsPageClose() {
+  var p = document.getElementById("biliSubsPage");
+  if (p) p.classList.remove("on");
+}
+/* 取消 / 全部取消：页面和顶部小卡共用，两边都要跟着重画 */
+function biliSubsPageCancel(b, p) {
+  try { Android.subsCancel(b, String(p)); } catch (e) {}
+  biliSubsHint("已从字幕队列移除");
+  biliSubsOpenKey = "";
+  biliSubsPageRender();
+  try { biliJobsRender(); } catch (e) {}
+}
+/* 插队识别：把这一集提到队首，正在跑的那一集在段边界收尾让位，然后立刻跑它。
+   进度不丢——被让位的那一集退回排队，断点和已下好的音频都留着。 */
+function biliSubsPageJump(b, p) {
+  try {
+    if (Android.subsJump) Android.subsJump(b, String(p));
+  } catch (e) {}
+  biliSubsHint("已插队：当前这一集收尾后就开跑");
+  biliSubsOpenKey = "";
+  setTimeout(function () { biliSubsPageRender(); try { biliJobsRender(); } catch (e) {} }, 300);
+}
+function biliSubsPageCancelAll() {
+  var d = biliSubsLast, n = 0;
+  if (!d) return;
+  for (var i = 0; i < d.items.length; i++) {
+    if (d.items[i].s !== "queued") continue;
+    try { Android.subsCancel(d.items[i].b, String(d.items[i].p)); n++; } catch (e) {}
+  }
+  if (n) biliSubsHint("已取消 " + n + " 集排队");
+  biliSubsPageRender();
+  try { biliJobsRender(); } catch (e) {}
+}
+/* 运行卡状态文案：解码那几秒原来也写「模型识别中」，进度条不动就像卡死；
+   现在按桥给的阶段字段切文案，让用户看见它在干活。暂停是软停：Rust 认完
+   当前这一段（≤2 分钟音频）落好断点才停，所以文案如实说「正在收尾」。 */
+function biliRunLbl(it, paused) {
+  if (paused) return "正在收尾 · 这一段认完就停";
+  return (it && it.g === "decode") ? "解码音频" : "模型识别中";
+}
+function biliSubsPageRender() {
+  var p = document.getElementById("biliSubsPage");
+  if (!p || !p.classList.contains("on")) return;
+  var d = biliSubsCatalogData();
+  if (!d) return;                        /* 桥还没就绪：保留上一次画面 */
+  biliSubsLast = d;
+
+  var run = [], que = [];
+  for (var i = 0; i < d.items.length; i++) {
+    var it = d.items[i];
+    if (it.s === "running") run.push(it);
+    else if (it.s === "queued") que.push(it);
+  }
+  var paused = d.paused === true || (biliSubsLast && biliSubsLast.paused === true && d.paused !== false);
+  /* 整体进度：已落盘（tracks）+ 在跑 + 排队 = 全部。
+     注意 items 只装 running/queued，已完成的条目桥那边只报数量。 */
+  var readyN = d.tracks || 0;
+  var totalN = readyN + run.length + que.length;
+  var allDone = !paused && !run.length && !que.length;
+  var sum = [];
+  if (paused) {
+    /* 数字都在下面的暂停面板里，头部只点一句状态，避免同屏三处重复 */
+    sum.push("已暂停");
+  } else {
+    if (run.length) sum.push("识别中 " + run.length);
+    if (que.length) sum.push("排队 " + que.length);
+    if (d.tracks) sum.push("已完成 " + d.tracks);
+  }
+  var sumStr = sum.join(" · ") || "暂无任务";
+  if (allDone) sumStr = readyN ? ("已全部完成 " + readyN) : "空闲";
+
+  var runKey = "";
+  for (var rk = 0; rk < run.length; rk++) runKey += run[rk].b + ":" + (run[rk].p || 1) + ";";
+  var sig = runKey + "|" + que.length + "|" + (d.tracks || 0) + "|" + (paused ? "p" : "r");
+
+  /* 结构没变就只刷数字和条宽：整页重建会让声波、流光、呼吸框从头播一遍，
+     2 秒轮询一次等于一直在抽。 */
+  if (p.dataset.sig === sig) {
+    var se = p.querySelector(".sp-sum");
+    if (se) se.textContent = sumStr;
+    for (var rl = 0; rl < run.length; rl++) {
+      var key2 = run[rl].b + "-" + (run[rl].p || 1);
+      var cell = p.querySelector('.sp-run[data-k="' + key2 + '"]');
+      if (!cell) continue;
+      var lb = cell.querySelector(".sp-run-lbl");
+      if (lb) {
+        var lt = biliRunLbl(run[rl], paused);
+        if (lb.textContent !== lt) lb.textContent = lt;
+      }
+      var lab = cell.querySelector(".sp-run-p");
+      if (lab) {
+        var txt = run[rl].c > 0 ? biliPctText(run[rl].c) : "处理中";
+        if (lab.textContent !== txt) {     /* 变化时才闪一下，静止不闪 */
+          lab.textContent = txt;
+          lab.classList.remove("flash");
+          void lab.offsetWidth;
+          lab.classList.add("flash");
+        }
+      }
+      var bw = cell.querySelector(".sp-run-bar b");
+      if (bw) bw.style.width = Math.max(2, run[rl].c || 0) + "%";
+    }
+    return;
+  }
+  p.dataset.sig = sig;
+
+  /* 重绘会换掉 innerHTML，先把滚动位置记住，否则用户滚到中间会跳回顶部 */
+  var oldBody = p.querySelector(".sp-body");
+  var keep = oldBody ? oldBody.scrollTop : 0;
+
+  var h = '<div class="sp-hd">' +
+            '<i class="sp-back" onclick="biliSubsPageClose()">‹</i>' +
+            '<span class="sp-tt">字幕识别</span>' +
+            '<span class="sp-sum">' + sumStr + '</span>' +
+          '</div><div class="sp-body">';
+
+  if (allDone) {
+    /* 没有待识别的视频了：整页换一句空态。原来这里会并排出现
+       「现在没有正在识别的视频」+「没有排队等待的视频」，看着像坏了。 */
+    h += '<div class="sp-done-all">' +
+           '<i class="sp-da-ic">✓</i>' +
+           '<b>目前没有视频需要识别哦</b>' +
+           '<small>' + (readyN ? ('已缓存 ' + readyN + ' 集字幕，播放时直接使用')
+                               : '在选集里点「缓存」就能加入识别队列') + '</small>' +
+         '</div>';
+  } else {
+    /* 整体进度条：已完成 / 全部，给「还要等多久」一个直观答案 */
+    if (totalN > 0) {
+      var allPct = Math.round(readyN * 100 / totalN);
+      h += '<div class="sp-prog">' +
+             '<div class="sp-prog-top"><span>识别进度</span><b>' + readyN + ' / ' + totalN +
+               ' · ' + allPct + '%</b></div>' +
+             '<i class="sp-prog-bar"><b style="width:' + (readyN * 100 / totalN) + '%"></b></i>' +
+           '</div>';
+    }
+
+  /* ---- 识别队列：运行态一行标题，暂停/继续的按钮放在运行卡里（见下） ---- */
+  h += '<div class="sp-sec"><div class="sp-sec-t"><span>' + (paused ? "识别队列" : "识别中") + '</span>' +
+       (run.length ? '<small>' + run.length + '</small>' : '') +
+       '</div>';
+  if (paused) {
+    /* 暂停不能只是一行了事：大标题 + 徽章 + 下一集 + 整宽主按钮，
+       一眼就能看出「停了」并且知道点哪儿继续。 */
+    var nx = que.length ? que[0] : null;
+    var cnt = que.length ? ("还剩 " + que.length + " 集在排队")
+                         : (d.tracks ? "队列已清空" : "队列是空的");
+    if (d.tracks) cnt += " · 已完成 " + d.tracks;
+    h += '<div class="sp-pz">' +
+           '<div class="sp-pz-hd">' +
+             '<i class="sp-pz-ic"></i>' +
+             '<div class="sp-pz-l"><b>已暂停识别</b><small>' + cnt + '</small></div>' +
+           '</div>' +
+           (nx ? ('<div class="sp-pz-nx">下一集 <em>P' + (nx.p || 1) + '</em> · ' +
+                  esc(nx.t || ("第 " + nx.p + " 集")) + '</div>') : '') +
+           '<div class="sp-pz-tip">进度和断点都留着，继续就从断点接着跑</div>' +
+           '<div class="sp-pz-btn" onclick="biliSubsTogglePause()">' +
+             '<i class="sp-pz-play"></i>继续识别</div>' +
+         '</div>';
+  } else if (!run.length) {
+    h += '<div class="sp-empty">现在没有正在识别的视频</div>';
+  }
+  for (var r = 0; r < run.length; r++) {
+    var ri = run[r], pct = ri.c > 0 ? ri.c : 0;
+    var rvt = biliCatTitleOf({ b: ri.b, vt: ri.vt });
+    var rkey = ri.b + "-" + (ri.p || 1);
+    h += '<div class="sp-run' + (paused ? " hold" : "") + '" data-k="' + esc(rkey) + '">' +
+           '<div class="sp-run-top">' +
+             '<i class="sp-wave"><i></i><i></i><i></i><i></i><i></i></i>' +
+             '<span class="sp-run-lbl">' + biliRunLbl(ri, paused) + '</span>' +
+             '<span class="sp-run-p">' + (pct > 0 ? biliPctText(pct) : "处理中") + '</span>' +
+           '</div>' +
+           '<div class="sp-run-t">P' + (ri.p || 1) + ' · ' +
+             esc(ri.t || ("第 " + ri.p + " 集")) + '</div>' +
+           (rvt ? '<div class="sp-run-sub">' + esc(rvt) + '</div>' : '') +
+           '<i class="sp-run-bar"><b style="width:' + Math.max(2, pct) + '%"></b></i>' +
+           '<div class="sp-run-foot">' +
+             '<i class="sp-run-pz" onclick="biliSubsTogglePause()">' +
+               '<i class="sp-run-pz-ic' + (paused ? " play" : "") + '"></i>' +
+               (paused ? "继续识别" : "暂停识别") + '</i>' +
+             '<i class="sp-run-x" onclick="biliSubsPageCancel(\'' +
+               esc(ri.b) + '\',' + (ri.p || 1) + ')">取消识别</i>' +
+           '</div>' +
+         '</div>';
+    if (!ri.vt) biliCatBackfillVt({ b: ri.b, vt: ri.vt, items: [ri] });
+  }
+  h += '</div>';
+
+  /* ---- 排队中 ---- */
+  h += '<div class="sp-sec"><div class="sp-sec-t"><span>排队中</span>' +
+       (que.length ? '<small>' + que.length + '</small>' : '') + '</div>';
+  if (!que.length) {
+    h += '<div class="sp-empty">没有排队等待的视频</div>';
+  } else {
+    h += '<div class="sp-q-list">';
+    /* 第 42 轮：140 条排队里每张卡都复读同一行来源，长列表里那行只剩纹理噪声。
+       同一条来源只在这一段的第一项上写一次，后面共享同一来源的条目直接省掉。 */
+    var lastVt = "";
+    for (var q = 0; q < que.length; q++) {
+      var qi = que[q];
+      /* 来源：老队列条目没存 vt，就靠 localStorage 标题表 / 当前播放兜底；
+         实在拿不到就退回 bvid 本身，别让某一行空着（不然一行有来源一行没有，看着像漏了）。 */
+      var qvt = biliCatTitleOf({ b: qi.b, vt: qi.vt });
+      if (!qvt) qvt = "视频 " + qi.b;
+      var showSrc = (qvt !== lastVt);
+      lastVt = qvt;
+      var qk = qi.b + "-" + (qi.p || 1);
+      var qpct = qi.c > 0 ? biliPctText(qi.c) : "";
+      /* 每项一张独立卡：左滑露出「插队识别 / 取消排队」两个专用键。
+         动作层压在卡下面，face 往左平移把动作层掀出来。
+         键内文字竖排两行（2 字一行），窄按钮里也不会溢出。 */
+      h += '<div class="sp-q-card" data-k="' + esc(qk) + '">' +
+             '<div class="sp-q-acts">' +
+               '<i class="sp-q-act jump" onclick="biliSubsPageJump(\'' + esc(qi.b) + '\',' +
+                 (qi.p || 1) + ')"><b>↑</b><em>插队</em><em>识别</em></i>' +
+               '<i class="sp-q-act del" onclick="biliSubsPageCancel(\'' + esc(qi.b) + '\',' +
+                 (qi.p || 1) + ')"><b>✕</b><em>取消</em><em>排队</em></i>' +
+             '</div>' +
+             '<div class="sp-q-face">' +
+               '<div class="sp-q-l">' +
+                 '<div class="sp-q-row"><b class="sp-q-n">' + (q + 1) + '</b>' +
+                   '<span>P' + (qi.p || 1) + ' · ' +
+                   esc(qi.t || ("第 " + qi.p + " 集")) + '</span></div>' +
+                 '<div class="sp-q-sub">' +
+                   (showSrc ? '<small>' + esc(qvt) + '</small>' : '') +
+                   (qpct ? '<i class="sp-q-pct">已识别 ' + qpct + '</i>' : '') +
+                 '</div>' +
+               '</div>' +
+             '</div>' +
+           '</div>';
+    }
+    h += '</div>';
+    h += '<div class="sp-all" onclick="biliSubsPageCancelAll()">全部取消排队 · ' +
+         que.length + ' 集</div>';
+  }
+  h += '</div>';
+
+  /* ---- 已完成 ---- */
+  if (d.tracks) {
+    h += '<div class="sp-sec"><div class="sp-sec-t"><span>已完成</span><small>' +
+         d.tracks + '</small></div>' +
+         '<div class="sp-note">已落盘的字幕在播放页直接用，不用再识别。</div></div>';
+  }
+  }                                          /* ← else（allDone 分支）到此结束 */
+  h += '</div>';                        /* sp-body */
+
+  p.innerHTML = h;
+  var nb = p.querySelector(".sp-body");
+  if (nb && keep) nb.scrollTop = keep;
+  /* 2 秒轮询会重建整页：把左滑展开的那一项还原，不然刚划开就自己弹回去 */
+  if (biliSubsOpenKey) {
+    var oc = p.querySelector('.sp-q-card[data-k="' + biliSubsOpenKey + '"]');
+    if (oc) oc.classList.add("open");
+    else biliSubsOpenKey = "";
+  }
 }
 var biliJobsTimer = 0;
 function biliJobsPoll() {
@@ -2006,6 +2917,11 @@ function biliJobsPoll() {
     var box = document.getElementById("biliJobs");
     if (!box) { clearInterval(biliJobsTimer); biliJobsTimer = 0; return; }
     biliJobsRender();
+    /* 识别页开着就跟着刷：它是用户正盯着看的那份清单 */
+    try {
+      var sp = document.getElementById("biliSubsPage");
+      if (sp && sp.classList.contains("on")) biliSubsPageRender();
+    } catch (e) {}
   }, 2000);
   biliJobsRender();
 }
@@ -2014,8 +2930,7 @@ function biliSubsMarks(q) {
   var rows = document.querySelectorAll("#biliList .bili-ep[data-p]");
   if (!rows.length) return;
   if (!q) q = biliQueue();
-  var map = {};
-  for (var i = 0; i < q.length; i++) map[q[i].p] = q[i];
+  var map = biliQueueMap(q);
   for (var j = 0; j < rows.length; j++) {
     var b = rows[j];
     var p = parseInt(b.getAttribute("data-p"), 10) || 0;
@@ -2026,9 +2941,13 @@ function biliSubsMarks(q) {
     b.classList.toggle("pg-run", run);
     b.classList.toggle("pg-que", que);
     if (el) {
-      if (run) el.textContent = "字幕 " + ((m.c > 0) ? (m.c + "%") : "处理中");
+      if (run) el.textContent = "字幕 " + ((m.c > 0) ? biliPctText(m.c) : "处理中");
       else if (que) el.textContent = "排队中";
-      else if (m && m.s === "ready") el.textContent = "100%";
+      /* 第 44 轮：已就绪原来写死 "100%"，正好排在观看进度右边 ——
+         两个百分比并排（"看到 2%  100%"），谁也说明不了自己是什么。
+         改成正在播那一行给一个小 "CC"（跟播放器里的字幕按钮同一个词），
+         其余已就绪的集整列留空：它们右侧的「缓存」按钮已经隐藏，本身就说明有字幕了。 */
+      else if (m && m.s === "ready") el.textContent = b.classList.contains("on") ? "CC" : "";
       else el.textContent = "";
     }
     var act = b.querySelector(".ep-act");
@@ -2038,6 +2957,7 @@ function biliSubsMarks(q) {
       else { act.textContent = "缓存"; act.style.display = ""; }
     }
   }
+  biliEpAllPaint(q);
 }
 
 /** 每 2 秒刷新一次：分P进度徽标 + 当前集进度条 + 完成后切轨 */
@@ -2113,18 +3033,22 @@ function biliOfficialLoad() {
   catch (e) { biliOffPending = ""; toast("获取官方字幕失败"); }
 }
 window.onOfficialSubs = function (r) {
+  var pending = biliOffPending;
   biliOffPending = "";
-  if (!r || !r.ok) { toast(r && r.error ? r.error : "这条视频没有官方字幕"); return; }
+  /* 请求回来时用户可能已关字幕或切到本地：这份上游轨不能覆盖当前状态 */
+  if (subsMode() !== "official" || !biliSubOn) return;
+  var k0 = biliSubsIds();
+  if (pending && pending !== k0.bvid + ":" + k0.page) return;
+  if (!r || !r.ok) { toast(r && r.error ? r.error : "这条视频没有上游字幕"); return; }
   var segs = biliTrackNormalize(r.segs || []);
-  if (!segs.length) { toast("这条视频没有官方字幕"); return; }
+  if (!segs.length) { toast("这条视频没有上游字幕"); return; }
   var k = biliSubsIds();
   biliTrack = segs;
   biliTrackKey = k.bvid + ":" + k.page + ":off";
   biliTrackIdx = -1; biliCuePage = -1;
-  if (!biliSubOn) return;
   var v = document.getElementById("biliVideo");
   biliSubsSync(v ? v.currentTime : 0);
-  biliSubsHint("官方字幕已加载");
+  biliSubsHint("上游字幕已加载");
 };
 
 function biliSubsOn() {
@@ -2146,13 +3070,7 @@ function biliSubsOn() {
   var capG = document.getElementById("biliCap");
   if (capG) capG.style.display = "none";
   if (st.state === "none" && window.Android && Android.subsStart) {
-    /* 最多同时缓存两个：两个都在跑/排队时不再接新的，避免越排越多 */
-    var pend = biliPendingAll();
-    if (pend.length >= 2) {
-      toast("最多同时缓存 2 个视频，等一个跑完再加哦");
-      return;
-    }
-    try { Android.subsStart(k.bvid, String(k.page), biliSubsTitle()); } catch (e) {}
+    biliQueueStart(k.bvid, k.page, biliSubsTitle());
     biliSubsHint("字幕君开始生成啦，生成完会自动显示");
     biliSubsPoll();
     return;
@@ -2170,28 +3088,129 @@ function biliSubsOnPage() {
   if (biliSubOn) biliSubsOn();
 }
 
-function biliSubToggle(ev) {
+function biliSubMenuTap(ev) {
   if (ev && ev.stopPropagation) ev.stopPropagation();
+  var m = document.getElementById("biliSubMenu");
+  if (!m) return;
+  if (m.classList.contains("show")) { biliSubMenuClose(); return; }
+  biliRateClose();
+  biliSubMenuSync();
+  /* 内嵌播放器很矮时藏掉说明行：按钮文案已能说明来源，弹窗也才贴得住 CC */
+  var p = document.querySelector(".bili-player");
+  m.classList.toggle("short", !!(p && p.clientHeight < 190));
+  m.classList.add("show");
+  biliSubMenuPlace();
+  biliShowCtl();
+  /* 弹窗开着时别让控制条自动缩回去（关弹窗时再恢复计时） */
+  if (biliHideT) { clearTimeout(biliHideT); biliHideT = null; }
+}
+/* 贴着 CC 按钮摆：底边距按钮 8px，水平以按钮中心居中，超出播放器则夹住 */
+function biliSubMenuPlace() {
+  var m = document.getElementById("biliSubMenu");
+  var p = document.querySelector(".bili-player");
+  var cc = document.getElementById("biliCcBtn");
+  if (!m || !p || !cc || !m.classList.contains("show")) return;
+  var x = 0, y = 0, el = cc;
+  while (el && el !== p) { x += el.offsetLeft; y += el.offsetTop; el = el.offsetParent; }
+  if (el !== p) {
+    var pr = p.getBoundingClientRect(), cr = cc.getBoundingClientRect();
+    x = cr.left - pr.left; y = cr.top - pr.top;
+  }
+  var mw = m.offsetWidth, mh = m.offsetHeight;
+  var left = x + cc.offsetWidth / 2 - mw / 2;
+  left = Math.max(8, Math.min(p.clientWidth - mw - 8, left));
+  var below = p.clientHeight - y + 8;
+  var maxBelow = p.clientHeight - mh - 8;
+  if (below > maxBelow) below = Math.max(6, maxBelow);
+  m.style.left = Math.round(left) + "px";
+  m.style.right = "auto";
+  m.style.bottom = Math.round(below) + "px";
+  m.style.top = "auto";
+  var arrow = Math.max(14, Math.min(mw - 14, x + cc.offsetWidth / 2 - left));
+  m.style.setProperty("--arrow", Math.round(arrow) + "px");
+}
+window.addEventListener("resize", function () {
+  var m = document.getElementById("biliSubMenu");
+  if (m && m.classList.contains("show")) biliSubMenuPlace();
+});
+function biliSubMenuClose() {
+  var m = document.getElementById("biliSubMenu");
+  if (!m || !m.classList.contains("show")) return;
+  m.classList.remove("show");
+  biliShowCtl();
+}
+function biliSubMenuSync() {
+  var sw = document.getElementById("biliSubSwitch");
+  if (sw) {
+    sw.classList.toggle("on", biliSubOn);
+    sw.setAttribute("aria-checked", biliSubOn ? "true" : "false");
+  }
+  var m = subsMode();
+  var l = document.getElementById("biliSrcLocal");
+  var o = document.getElementById("biliSrcOfficial");
+  if (l) l.classList.toggle("on", m === "local");
+  if (o) o.classList.toggle("on", m === "official");
+  var tip = document.getElementById("biliSubTip");
+  if (tip) tip.textContent = m === "official" ? "视频自带字幕，免生成" : "离线生成，首次需等待";
+}
+function biliSubMasterTap(ev) {
+  if (ev && ev.stopPropagation) ev.stopPropagation();
+  biliSubSetOn(!biliSubOn);
+}
+function biliSubClearCue() {
+  try { biliCueStop(); } catch (e) {}
+  var cap = document.getElementById("biliCap");
+  if (!cap) return;
+  var capCur0 = document.getElementById("bcapCur");
+  cap.style.display = "none";
+  if (bcapClearTimer) { clearTimeout(bcapClearTimer); bcapClearTimer = 0; }
+  if (bcapPumpTimer) { clearTimeout(bcapPumpTimer); bcapPumpTimer = 0; }
+  if (capCur0) capCur0.textContent = ""; else cap.textContent = "";
+  bcapCurText = ""; bcapLastRaw = ""; bcapFresh = 0;
+  bcapQueue = ""; bcapFinPending = false;
+}
+function biliSubSetOn(on) {
+  biliSubOn = !!on;
   var b = document.getElementById("biliCcBtn");
-  biliSubOn = !biliSubOn;
   if (b) b.classList.toggle("on", biliSubOn);
+  biliSubMenuSync();
   var cap = document.getElementById("biliCap");
   if (!biliSubOn) {
-    try { biliCueStop(); } catch (e) {}
-    if (cap) {
-      var capCur0 = document.getElementById("bcapCur");
-      cap.style.display = "none";
-      if (bcapClearTimer) { clearTimeout(bcapClearTimer); bcapClearTimer = 0; }
-      if (bcapPumpTimer) { clearTimeout(bcapPumpTimer); bcapPumpTimer = 0; }
-      if (capCur0) capCur0.textContent = ""; else cap.textContent = "";
-      bcapCurText = ""; bcapLastRaw = ""; bcapFresh = 0;
-      bcapQueue = ""; bcapFinPending = false;
-    }
+    biliSubClearCue();
     biliSubsStopPoll();
     return;
   }
   if (cap) cap.style.display = biliIsFull() ? "" : "none";
   biliSubsOn();
+}
+function biliSubModePick(mode) {
+  var m = mode === "official" ? "official" : "local";
+  if (subsMode() === m) { biliSubMenuSync(); return; }
+  subsModeSet(m);
+  biliSubMenuSync();
+  if (!biliSubOn) return;
+  /* 切来源：上一套轨、挂起中的请求、采集节点全部作废，再按新来源重挂 */
+  biliOffPending = "";
+  biliTrack = null; biliTrackKey = ""; biliTrackIdx = -1; biliCuePage = -1;
+  try { biliSubDetach(); } catch (e) {}
+  biliSubsStopPoll();
+  biliSubClearCue();
+  var cap = document.getElementById("biliCap");
+  if (cap) cap.style.display = biliIsFull() ? "" : "none";
+  biliSubsOn();
+}
+function biliSubMenuOutside(ev) {
+  var m = document.getElementById("biliSubMenu");
+  if (!m || !m.classList.contains("show")) return;
+  var t = ev.target;
+  if (m.contains(t)) return;
+  var cc = document.getElementById("biliCcBtn");
+  if (cc && (cc === t || cc.contains(t))) return;
+  biliSubMenuClose();
+}
+if (!window.__biliSubOutsideHooked) {
+  window.__biliSubOutsideHooked = true;
+  document.addEventListener("pointerdown", biliSubMenuOutside, true);
 }
 /* 单行逐句字幕：只显示当前这一句，一行放不下的部分从左侧滚走；
    识别引擎每次回的是「当前整句的累积文本」而非增量，按前缀差算出新吐出的字，

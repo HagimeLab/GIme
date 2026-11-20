@@ -128,6 +128,52 @@ public final class BiliWeb {
         return playOf(d);
     }
 
+    /**
+     * 只取音频流（离线字幕专用，播放器不走这里）。
+     *
+     * <p>{@code fnval=16 + platform=html5} 会返回 DASH：音频单独一条 m4a（AAC），
+     * 直链校验与 html5 的 mp4 完全同口径（Referer + UA 即可，2026-11-20 真机实测
+     * Range 206 / 全量可下）。注意 pc 口径（不带 platform）的 DASH 直链会 403，别改。
+     * 字幕只要 16k 单声道，选最低码率的音频档就够；实测 988s 课程视频 7.8MB，
+     * 是同集 720P mp4（30.5MB）的 25%，高动态视频差距更大。
+     *
+     * <p>拿不到 DASH（老视频/特殊源）返回 url=""，调用方回退 {@link #play}。
+     */
+    public static JSONObject playAudio(String cookie, String bvid, long cid) throws Exception {
+        JSONObject d = call("/x/player/playurl",
+                q("bvid", bvid, "cid", String.valueOf(cid), "qn", "64",
+                        "fnval", "16", "fourk", "1", "platform", "html5", "high_quality", "1"), cookie);
+        return playAudioOf(d);
+    }
+
+    /** DASH 响应 → {url,size,timelength}；size 按码率×时长估算，下载进度以 HTTP 长度为准。 */
+    public static JSONObject playAudioOf(JSONObject data) {
+        JSONObject o = new JSONObject();
+        put(o, "timelength", data.optLong("timelength"));
+        JSONObject dash = data.optJSONObject("dash");
+        JSONArray auds = dash == null ? null : dash.optJSONArray("audio");
+        JSONObject best = null;
+        if (auds != null) {
+            for (int i = 0; i < auds.length(); i++) {
+                JSONObject a = auds.optJSONObject(i);
+                if (a == null) continue;
+                String u = a.optString("baseUrl", a.optString("base_url"));
+                if (u.isEmpty()) continue;
+                if (best == null || a.optLong("bandwidth", Long.MAX_VALUE)
+                        < best.optLong("bandwidth", Long.MAX_VALUE)) best = a;
+            }
+        }
+        if (best == null) {
+            put(o, "url", "");
+            put(o, "size", 0);
+            return o;
+        }
+        put(o, "url", best.optString("baseUrl", best.optString("base_url")));
+        put(o, "size", best.optLong("bandwidth") * data.optLong("timelength") / 8000L);
+        put(o, "audioId", best.optInt("id"));
+        return o;
+    }
+
     /* ==================== 纯解析（回归打这里） ==================== */
 
     /**

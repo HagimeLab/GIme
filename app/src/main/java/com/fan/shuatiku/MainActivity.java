@@ -12,7 +12,12 @@ import java.net.URL;
 import java.net.URLConnection;
 import java.util.ArrayDeque;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -21,16 +26,21 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.net.ConnectivityManager;
+import android.net.NetworkInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.provider.Settings;
@@ -139,6 +149,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        LIVE = new java.lang.ref.WeakReference<>(this);
         /* 整页固定竖屏：全屏视频的横屏由页面把播放器层旋转实现，Activity 不再跟着转 */
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         CronetNet.install(this);
@@ -662,6 +673,24 @@ public class MainActivity extends Activity {
         });
     }
 
+    /* ---------------- 后台服务的 WebView 出口 ----------------
+       模型下载跑在 AsrModelService 里，页面可能已经退回后台甚至被回收。
+       服务只拿到一个 Application Context，所以留一个弱引用入口：
+       Activity 活着就把进度喂给页面，Activity 没了就静默丢弃（服务自己更新通知）。 */
+    private static java.lang.ref.WeakReference<MainActivity> LIVE =
+            new java.lang.ref.WeakReference<>(null);
+
+    /** 服务线程调用：把一段 JS 送到当前页面前台（没有 Activity 就什么也不做）。 */
+    public static void pushJs(final String script) {
+        final MainActivity a = LIVE.get();
+        if (a == null) return;
+        a.runOnUiThread(new Runnable() {
+            @Override public void run() {
+                try { if (a.web != null) a.web.evaluateJavascript(script, null); } catch (Throwable ignored) { }
+            }
+        });
+    }
+
     /* ---------------- 流式批量上屏 ----------------
        上游一个 token 一帧地吐，逐帧 evaluateJavascript 会把 WebView 主线程
        打满：页面卡、字反而冒得更慢。这里把增量先攒在 StringBuilder 里，
@@ -834,9 +863,39 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** 字幕后台生成前申请一次省电豁免：Freeme 等 ROM 熄屏后会直接 force-stop 进程，
+        没有豁免前台服务和 wake lock 都撑不住。只问一次，用户拒绝后可从「我的」再进。 */
+    private void askBatteryExemptOnce() {
+        if (Build.VERSION.SDK_INT < 23) return;
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null && pm.isIgnoringBatteryOptimizations(getPackageName())) return;
+            android.content.SharedPreferences sp = getSharedPreferences("ds", MODE_PRIVATE);
+            if (sp.getBoolean("subs_battery_asked", false)) return;
+            sp.edit().putBoolean("subs_battery_asked", true).apply();
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        Intent i = new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                        i.setData(android.net.Uri.parse("package:" + getPackageName()));
+                        startActivity(i);
+                    } catch (Throwable t) {
+                        try {
+                            startActivity(new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                        } catch (Throwable ignored) { }
+                    }
+                }
+            });
+        } catch (Throwable ignored) { }
+    }
+
     @Override
     protected void onResume() {
         super.onResume();
+        /* 进程被杀会留下 running/queued 记录，回前台时把字幕队列接上，进度才不会停住 */
+        try { SubsJobService.resumeIfPending(getApplicationContext()); } catch (Throwable ignored) { }
+        /* 上次退 APP 时还在下的更新包：系统下载器没停，这里把进度和「去安装」接回来 */
+        try { if (pageReady) updater.resumePending(); } catch (Throwable ignored) { }
         if (remindCheckPending && pageReady) {
             remindCheckPending = false;
             js("window.onRemindPerm&&window.onRemindPerm();");
@@ -863,6 +922,7 @@ public class MainActivity extends Activity {
         /* 收藏流是回环服务：页面一走就没有观众了，先回收发出去的编号再停服务。 */
         BiliStream.revokeAll();
         BiliStream.stop();
+        LIVE = new java.lang.ref.WeakReference<>(null);
         super.onDestroy();
     }
 
@@ -948,6 +1008,31 @@ public class MainActivity extends Activity {
             }
         };
 
+        /**
+         * 页面的触感反馈：大肥鱼面板拖到某一档（1/2 · 2/3 · 全屏）时震一下。
+         *
+         * <p>长度由页面给（8~40ms），这里再夹一次：桥对页面全开，页面传个 5000 就会把
+         * 马达当成闹钟。框架自带的那套触摸震动在 {@link #killTouchHaptics} 里已经关掉了，
+         * 这条是显式调用，跟它不冲突。
+         */
+        @JavascriptInterface
+        public void haptic(final int ms) {
+            final int d = ms < 8 ? 8 : (ms > 40 ? 40 : ms);
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        Vibrator v = (Vibrator) getSystemService(VIBRATOR_SERVICE);
+                        if (v == null || !v.hasVibrator()) return;
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            v.vibrate(VibrationEffect.createOneShot(d, VibrationEffect.DEFAULT_AMPLITUDE));
+                        } else {
+                            v.vibrate(d);
+                        }
+                    } catch (Throwable ignored) { }
+                }
+            });
+        }
+
         @JavascriptInterface
         public void asrStart() { AsrEngine.start(getApplicationContext(), asrHost); }
 
@@ -978,6 +1063,21 @@ public class MainActivity extends Activity {
                     AsrEngine.selfTestTrack(getApplicationContext(), asrHost);
                 }
             }, "asr-track-test").start();
+        }
+
+        /** 仅 debug：自检探针——回报构建变体、模型文件在位情况，避免盲猜线程有没有起来。 */
+        @JavascriptInterface
+        public String asrProbe() {
+            if (!BuildConfig.DEBUG) return "release";
+            java.io.File dir = AsrModels.modelDir(getApplicationContext(), AsrModels.MODEL_ID);
+            java.io.File pcm = new java.io.File(getApplicationContext().getFilesDir(),
+                    "asr/test60.pcm");
+            java.io.File dbg = new java.io.File(getApplicationContext().getFilesDir(),
+                    "asr/.track_debug");
+            return "debug|enc=" + new java.io.File(dir, "encoder.onnx").isFile()
+                    + "|slow=" + new java.io.File(dir, "encoder-epoch-99-avg-1.int8.onnx").isFile()
+                    + "|pcm=" + pcm.isFile() + "|dbg=" + dbg.isFile()
+                    + "|size=" + dbg.length() + "|ver=" + BuildConfig.VERSION_NAME;
         }
 
         @JavascriptInterface
@@ -1012,7 +1112,8 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void asrModelDownload(final String id) {
-            AsrModels.download(getApplicationContext(), asrHost, id);
+            /* 交给前台服务：退后台/熄屏继续下，通知栏有进度，进程被杀也能续 */
+            AsrModelService.start(getApplicationContext(), id);
         }
 
         @JavascriptInterface
@@ -1034,6 +1135,8 @@ public class MainActivity extends Activity {
                     pushInsets();          /* 页面（含重载后的）刚把 __insets 挂上，补灌一次安全区 */
                     pumpImports();
                     mcpStart();
+                    /* 页面这次才真的能收 JS：把上次没下完的更新包状态推过去 */
+                    try { updater.resumePending(); } catch (Throwable ignored) { }
                 }
             });
         }
@@ -1325,12 +1428,78 @@ public class MainActivity extends Activity {
         /** 入队生成某集字幕（同时会由服务自动补下一集）。 */
         @JavascriptInterface
         public void subsStart(String bvid, String pageStr, String title) {
+            askBatteryExemptOnce();
             try { SubsJobService.enqueue(MainActivity.this, bvid, Integer.parseInt(pageStr.trim()), title); } catch (Throwable ignored) { }
+        }
+
+        /** 带视频标题的入队：缓存目录按视频分组，需要知道这一集属于哪部视频。 */
+        @JavascriptInterface
+        public void subsStartV(String bvid, String pageStr, String title, String vtitle) {
+            askBatteryExemptOnce();
+            try {
+                SubsJobService.enqueue(MainActivity.this, bvid, Integer.parseInt(pageStr.trim()), title, vtitle);
+            } catch (Throwable ignored) { }
+        }
+
+        /**
+         * 批量入队「缓存全集」：一次调用把这一部视频缺的集全部写进队列。
+         *
+         * @param pagesCsv   逗号分隔的分P号，例如 "3,4,5"
+         * @param titlesJson 分P标题的 JSON 数组，和 pagesCsv 顺序对应；可为空
+         * @return 真正新入队的集数；失败返回 -1（前端据此决定是否退回逐集入队）
+         */
+        @JavascriptInterface
+        public String subsQueueAll(String bvid, String pagesCsv, String titlesJson, String vtitle) {
+            try {
+                if (bvid == null || pagesCsv == null) return "-1";
+                String[] ps = pagesCsv.split(",");
+                int[] pages = new int[ps.length];
+                int n = 0;
+                for (int i = 0; i < ps.length; i++) {
+                    String s = ps[i].trim();
+                    if (s.isEmpty()) continue;
+                    try { pages[n++] = Integer.parseInt(s); } catch (Throwable ignored) { }
+                }
+                if (n == 0) return "0";
+                int[] realPages = new int[n];
+                System.arraycopy(pages, 0, realPages, 0, n);
+                String[] titles = new String[n];
+                if (titlesJson != null && !titlesJson.isEmpty()) {
+                    JSONArray a = new JSONArray(titlesJson);
+                    for (int i = 0; i < n && i < a.length(); i++) titles[i] = a.optString(i, "");
+                }
+                return String.valueOf(SubsJobService.enqueueBatch(MainActivity.this, bvid, realPages, titles, vtitle));
+            } catch (Throwable t) {
+                return "-1";
+            }
         }
 
         @JavascriptInterface
         public void subsCancel(String bvid, String pageStr) {
             try { SubsJobService.cancel(MainActivity.this, bvid, Integer.parseInt(pageStr.trim())); } catch (Throwable ignored) { }
+        }
+
+        /** 暂停字幕识别：跑到段边界就停，队列与断点都留着。 */
+        @JavascriptInterface
+        public void subsPause() {
+            try { SubsJobService.pause(MainActivity.this); } catch (Throwable ignored) { }
+        }
+
+        /** 继续字幕识别：从断点接着跑。 */
+        @JavascriptInterface
+        public void subsResume() {
+            try { SubsJobService.resume(MainActivity.this); } catch (Throwable ignored) { }
+        }
+
+        @JavascriptInterface
+        public String subsPaused() {
+            try { return SubsStore.paused(MainActivity.this) ? "1" : "0"; } catch (Throwable t) { return "0"; }
+        }
+
+        /** 插队识别：当前这一集在段边界收尾让位，立刻改跑这一集。 */
+        @JavascriptInterface
+        public void subsJump(String bvid, String pageStr) {
+            try { SubsJobService.jump(MainActivity.this, bvid, Integer.parseInt(pageStr.trim())); } catch (Throwable ignored) { }
         }
 
         /** 官方字幕：异步取上游 AI 字幕，完成后回调 window.onOfficialSubs({ok,segs})。 */
@@ -1402,11 +1571,12 @@ public class MainActivity extends Activity {
                     String st = o.optString("status");
                     if (!"running".equals(st) && !"queued".equals(st)) continue;
                     int done = o.optInt("done"), total = o.optInt("total");
-                    int pct = total > 0 ? (int) Math.min(99L, 100L * done / total) : 0;
+                    double pct = total > 0 ? Math.min(99.99, 100.0 * done / total) : 0;
                     JSONObject e = new JSONObject();
                     e.put("b", o.optString("bvid"));
                     e.put("p", o.optInt("page"));
                     e.put("t", o.optString("title"));
+                    e.put("vt", o.optString("vt", ""));
                     e.put("s", st);
                     e.put("c", pct);
                     out.put(e);
@@ -1415,6 +1585,46 @@ public class MainActivity extends Activity {
             return out.toString();
         }
 
+        /**
+         * 缓存目录：一次取回全库「正在跑 + 排队中」的清单和计数。
+         *
+         * <p>原来的 subsPending 只服务于顶部的 4 张小卡，够看不够管——用户要的是能看到
+         * 所有在排队的集、能逐条或整部取消。这里把状态、视频标题、进度一并给出，
+         * 分组交给页面做（同一个视频的集在队列里本来就是连续的，但页面按 bvid 分组更稳）。
+         */
+        @JavascriptInterface
+        public String subsCatalog() {
+            JSONObject out = new JSONObject();
+            JSONArray items = new JSONArray();
+            int running = 0, queued = 0, ready = 0;
+            try {
+                JSONArray q = SubsStore.queue(MainActivity.this);
+                for (int i = 0; i < q.length(); i++) {
+                    JSONObject o = q.optJSONObject(i);
+                    if (o == null) continue;
+                    String st = o.optString("status");
+                    if ("ready".equals(st)) { ready++; continue; }
+                    if (!"running".equals(st) && !"queued".equals(st)) continue;
+                    if ("running".equals(st)) running++; else queued++;
+                    int done = o.optInt("done"), total = o.optInt("total");
+                    double pct = total > 0 ? Math.min(99.99, 100.0 * done / total) : 0;
+                    JSONObject e = new JSONObject();
+                    e.put("b", o.optString("bvid"));
+                    e.put("p", o.optInt("page"));
+                    e.put("t", o.optString("title"));
+                    e.put("vt", o.optString("vt", ""));
+                    e.put("s", st);
+                    e.put("c", pct);
+                    e.put("g", o.optString("stage", ""));
+                    items.put(e);
+                }
+                out.put("running", running).put("queued", queued).put("ready", ready);
+                out.put("tracks", SubsStore.trackCount(MainActivity.this));
+                out.put("paused", SubsStore.paused(MainActivity.this));
+                out.put("items", items);
+            } catch (Throwable ignored) { }
+            return out.toString();
+        }
         /** 这个视频所有分P的生成状态：[{p:1,s:"running",c:43}]，给分P按钮挂进度徽标用。 */
         @JavascriptInterface
         public String subsQueue(String bvid) {
@@ -1426,11 +1636,13 @@ public class MainActivity extends Activity {
                     JSONObject o = q.optJSONObject(i);
                     if (o == null || bvid == null || !bvid.equals(o.optString("bvid"))) continue;
                     int done = o.optInt("done"), total = o.optInt("total");
-                    int pct = total > 0 ? (int) Math.min(99L, 100L * done / total) : 0;
+                    String st0 = o.optString("status");
+                    double pct = "ready".equals(st0) ? 100.0
+                            : (total > 0 ? Math.min(99.99, 100.0 * done / total) : 0);
                     JSONObject e = new JSONObject();
                     int pg = o.optInt("page");
                     e.put("p", pg);
-                    e.put("s", o.optString("status"));
+                    e.put("s", st0);
                     e.put("c", pct);
                     out.put(e);
                     seen.add(pg);
@@ -1459,7 +1671,9 @@ public class MainActivity extends Activity {
                 if (e != null) {
                     int done = e.optInt("done"), total = e.optInt("total");
                     o.put("done", done).put("total", total);
-                    o.put("pct", total > 0 ? (int) (100L * done / total) : 0);
+                    double pct = "ready".equals(st) ? 100.0
+                            : (total > 0 ? Math.min(99.99, 100.0 * done / total) : 0);
+                    o.put("pct", pct);
                     o.put("title", e.optString("title"));
                 }
             } catch (Throwable t) {
@@ -1529,6 +1743,12 @@ public class MainActivity extends Activity {
             getSharedPreferences(BiliLoginActivity.PREFS, MODE_PRIVATE).edit().clear().apply();
             BiliStream.revokeAll();
             BiliStream.stop();
+            /* prepare 缓存里的 src 票刚被 revokeAll 回收，且键不含账号维度：
+               不清的话换号后 5min 内会命中旧缓存 → 播放器 404 / 拿到上一账号的清晰度。 */
+            synchronized (PREPARE_CACHE) {
+                PREPARE_CACHE.clear();
+                PREPARING.clear();
+            }
             js("window.onBiliLogout&&window.onBiliLogout()");
         }
 
@@ -1581,6 +1801,92 @@ public class MainActivity extends Activity {
          * 没有上游直链，也没有 cookie。页面把 src 塞进 {@code <video>} 即可，
          * 拖进度条的 Range 由 BiliStream 透传。
          */
+        /* —— 播放准备结果的短缓存：切集与相邻集预取共用 ——
+           同一个 bvid|page 在 5 分钟内再问，直接回上次的 JSON，省掉 view+playurl 两次 API。
+           票本身 2 小时，所以缓存过期只影响「要不要重新取地址」，不影响已在播的流。 */
+        private static final int PREPARE_CACHE_MAX = 6;
+        private static final long PREPARE_CACHE_TTL_MS = 5 * 60 * 1000L;
+        private static final LinkedHashMap<String, String[]> PREPARE_CACHE =
+                new LinkedHashMap<String, String[]>(PREPARE_CACHE_MAX, 0.75f, true) {
+                    @Override protected boolean removeEldestEntry(Map.Entry<String, String[]> e) {
+                        return size() > PREPARE_CACHE_MAX;
+                    }
+                };
+        /** 正在预取的键：防抖，同一集被连续触发两次也只发一份请求。 */
+        private static final Set<String> PREPARING = new HashSet<String>();
+        /** 预取线程：单线程、低优先级、守护线程，不去抢播放和字幕的 CPU。 */
+        private static ExecutorService PREFETCH;
+
+        private static String prepareKey(String bvid, int page) { return bvid + "|" + page; }
+
+        private static String cacheGet(String key) {
+            synchronized (PREPARE_CACHE) {
+                String[] v = PREPARE_CACHE.get(key);
+                if (v == null) return null;
+                long at = 0L;
+                try { at = Long.parseLong(v[1]); } catch (Throwable ignored) { }
+                if (System.currentTimeMillis() - at > PREPARE_CACHE_TTL_MS) {
+                    PREPARE_CACHE.remove(key);
+                    return null;
+                }
+                return v[0];
+            }
+        }
+
+        private static void cachePut(String key, String json) {
+            synchronized (PREPARE_CACHE) {
+                PREPARE_CACHE.put(key, new String[]{json, Long.toString(System.currentTimeMillis())});
+            }
+        }
+
+        /**
+         * 预取下一集：用户在播放器里停留一下就提前把地址备好，切集时省掉两趟 API。
+         * 只预取「下一集」，不预取上一集，省接口配额。
+         */
+        private void prefetchNext(final String bvid, int page) {
+            String json = cacheGet(prepareKey(bvid, page));
+            if (json == null) return;
+            int pages = 0;
+            try { pages = new JSONObject(json).optInt("pages", 0); } catch (Throwable ignored) { }
+            if (pages > 0 && page >= pages) return;      // 已经是最后一集
+            enqueuePrefetch(bvid, page + 1);
+        }
+
+        private void enqueuePrefetch(final String bvid, final int page) {
+            final String key = prepareKey(bvid, page);
+            if (cacheGet(key) != null) return;
+            synchronized (PREPARE_CACHE) {
+                if (!PREPARING.add(key)) return;          // 已在排队或正在做
+            }
+            if (PREFETCH == null) {
+                PREFETCH = Executors.newSingleThreadExecutor(new java.util.concurrent.ThreadFactory() {
+                    @Override public Thread newThread(Runnable r) {
+                        Thread t = new Thread(r, "bili-prefetch");
+                        t.setPriority(Thread.MIN_PRIORITY);
+                        t.setDaemon(true);
+                        return t;
+                    }
+                });
+            }
+            try {
+                PREFETCH.execute(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            String cookie = biliCookie();
+                            if (cookie.isEmpty()) return;
+                            /* chain=false：预取不再往下链，避免一次播放把整季都请求一遍 */
+                            prepareJson(bvid, page, cookie, key, false);
+                        } catch (Throwable ignored) {
+                        } finally {
+                            synchronized (PREPARE_CACHE) { PREPARING.remove(key); }
+                        }
+                    }
+                });
+            } catch (Throwable e) {
+                synchronized (PREPARE_CACHE) { PREPARING.remove(key); }
+            }
+        }
+
         @JavascriptInterface
         public String biliPrepare(String bvid, String pageStr) {
             String bad = BridgeGuard.biliBvid(bvid);
@@ -1595,6 +1901,48 @@ public class MainActivity extends Activity {
             if (bad != null) return biliErr(bad);
             String cookie = biliCookie();
             if (cookie.isEmpty()) return biliErr("还没绑定哔哩哔哩");
+            String key = prepareKey(bvid, page);
+            String hit = cacheGet(key);
+            if (hit != null) {
+                prefetchNext(bvid, page);
+                return hit;
+            }
+            return prepareJson(bvid, page, cookie, key, true);
+        }
+
+        /** 页面显式请求预取（进入播放器后调用）；不阻塞 JS，失败静默。 */
+        @JavascriptInterface
+        public void biliPrefetch(String bvid, String pageStr) {
+            if (BridgeGuard.biliBvid(bvid) != null) return;
+            int page;
+            try {
+                page = Integer.parseInt(pageStr == null || pageStr.trim().isEmpty() ? "1" : pageStr.trim());
+            } catch (Exception e) {
+                return;
+            }
+            if (BridgeGuard.biliPage(page) != null) return;
+            enqueuePrefetch(bvid, page);
+        }
+
+        /** 当前网络类型：WiFi 才让 <video preload="auto"> 提前囤，蜂窝只取元数据省流量。 */
+        @JavascriptInterface
+        public String netKind() {
+            try {
+                ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+                if (cm == null) return "unknown";
+                NetworkInfo ni = cm.getActiveNetworkInfo();
+                if (ni == null || !ni.isConnected()) return "none";
+                int t = ni.getType();
+                if (t == ConnectivityManager.TYPE_WIFI || t == ConnectivityManager.TYPE_ETHERNET) {
+                    return "wifi";
+                }
+                return "mobile";
+            } catch (Throwable e) {
+                return "unknown";
+            }
+        }
+
+        private String prepareJson(String bvid, int page, String cookie, String key, boolean chain) {
             try {
                 JSONObject v = BiliWeb.view(cookie, bvid);
                 JSONArray pages = v.optJSONArray("pages");
@@ -1619,7 +1967,7 @@ public class MainActivity extends Activity {
                     x.put("d", pp.optInt("duration", 0));
                     parts.put(x);
                 }
-                return new JSONObject().put("ok", true)
+                String json = new JSONObject().put("ok", true)
                         .put("title", v.optString("title", ""))
                         .put("part", pg.optString("part", ""))
                         .put("page", page)
@@ -1630,6 +1978,9 @@ public class MainActivity extends Activity {
                         .put("size", play.optLong("size", 0L))
                         .put("duration", pg.optLong("duration", 0L))
                         .put("src", src).toString();
+                cachePut(key, json);
+                if (chain) prefetchNext(bvid, page);
+                return json;
             } catch (BiliWeb.ApiError e) {
                 return biliErr(e.getMessage());
             } catch (Exception e) {
@@ -2021,10 +2372,15 @@ public class MainActivity extends Activity {
             updater.download(url);
         }
 
+        /** 上次已经下好的更新包：页面点「立即安装」走这里。 */
+        @JavascriptInterface
+        public void installPendingUpdate() {
+            updater.installPending();
+        }
+
         /** 页面传多个下载源时走这里；逐个试，第一个通的就是它。 */
         @JavascriptInterface
-        public void downloadUpdateFrom(String urlsJson) {
-            java.util.List<String> list = new java.util.ArrayList<String>();
+        public void downloadUpdateFrom(String urlsJson) {            java.util.List<String> list = new java.util.ArrayList<String>();
             try {
                 JSONArray arr = new JSONArray(urlsJson);
                 for (int i = 0; i < arr.length(); i++) {
