@@ -4,7 +4,7 @@
 
 这张表是 **P0 的导出面**：把现在暴露出去的东西一次列清楚，标明每个方法的入参形状与信任级别，供 P2 设计 AgentLoop 的工具注册时对照，也供后续安全收口时判断「哪些口子必须先收紧」。
 
-- 生成依据：`app/src/main/java/com/fan/shuatiku/MainActivity.java` 里全部 `@JavascriptInterface` 注解方法（当前 **91 个**）。
+- 生成依据：`app/src/main/java/com/fan/shuatiku/MainActivity.java` 里全部 `@JavascriptInterface` 注解方法（当前 **98 个**）。
 - P0 已加闸的方法在「P0 校验」一列写明；标 `—` 的表示本次未改动（见文末「P0 没做什么」）。
 - 校验规则集中在 `BridgeGuard.java`（纯逻辑、零 Android 依赖），回归用例在 `tools/BridgeTest.java`，由 `tools/check.cmd` 的 `js bridge guard` 段执行。
 
@@ -171,6 +171,18 @@
 | 90 | `takeLegacyStorage()` | — | `String` | L0 | — | 取回中转的存档（新域启动时读一次） |
 | 91 | `installPendingUpdate()` | — | `void` | **L3** | **只认本 App 已下好的包** | 装上次下完的更新包（`REQUEST_INSTALL_PACKAGES` + 系统授权页）；地址来自清单，页面无法指定 |
 
+### B站收藏异步与抖音收藏（视频 tab 第二来源）
+
+| # | 方法 | 入参 | 返回 | 级别 | P0 校验 | 说明 |
+| --- | --- | --- | --- | --- | --- | --- |
+| 92 | `biliItemsAsync(fid, pn, token)` | `fid`、`pn`、`token` | `void`（回 `window.biliItemsCb(token,json)`） | L0 | **`biliFid` / `biliPn` / `okId`** | `biliItems` 的异步版：网络挪到后台线程，页面不冻；token 对不上就丢弃 |
+| 93 | `dyStatus()` | — | `String`(JSON) | L0 | — | 抖音绑定状态 `{ok,bound,uid,nick,avatar,loginAt}`；cookie 只存原生侧，页面拿不到 |
+| 94 | `dyLogin()` | — | `void`（回 `window.onDyLogin`） | L2 | — | 拉起抖音网页登录页（真实 WebView，passport `/login_page` 手机号表单）；回来只回「成功 / 取消」，真判据（`sessionid` 相对进来时变化）在原生侧 |
+| 95 | `dyLogout()` | — | `void`（回 `window.onDyLogout`） | L1 | — | 清本地会话 + 销毁页内 fetch 传输层 + 只回收抖音来源的播放编号（不动 B 站） |
+| 96 | `dyCollectsAsync(cursorStr, token)` | `cursorStr`、`token` | `void`（回 `window.dyCollectsCb(token,json)`） | L0 | **`dyCursor` / `okId`** | 我创建的收藏夹列表 `{ok,folders:[{id,title,count}],hasMore,cursor}`；请求由常驻 WebView 页内 fetch 发出（抖音 JS 自动补签） |
+| 97 | `dyItemsAsync(folderId, cursorStr, token)` | `folderId`、`cursorStr`、`token` | `void`（回 `window.dyItemsCb(token,json)`） | L0 | **`dyId` / `dyCursor` / `okId`** | 收藏条目分页：`folderId="all"` 走全部收藏（POST listcollection），否则走指定收藏夹；`{ok,list,hasMore,cursor}` |
+| 98 | `dyPrepareAsync(awemeId, token)` | `awemeId`、`token` | `void`（回 `window.dyPrepareCb(token,json)`） | L2 | **`dyId` / `okId`** | 详情 → play_addr（playwm→play 去水印）→ 立刻换回环编号；回包 `src` 只可能是 `127.0.0.1:8766/dy/…`，不带上游直链也不带 cookie |
+
 ## P0 加的闸门（`BridgeGuard`）
 
 四条规则，全部纯字符串判断，不依赖 Android，可在桌面直接跑单测。
@@ -187,6 +199,8 @@
 | `biliBvid(bvid)` | `biliPrepare` | `BV` + 10 位字母数字，或 `av` + 数字；≤ 20 字符 |
 | `biliPn(pn)` | `biliItems` | 1..100 |
 | `biliPage(page)` | `biliPrepare` | 1..1000 |
+| `dyId(id)` | `dyItemsAsync` / `dyPrepareAsync` | 纯数字（aweme_id / collects_id）、≤ 20 位；`"all"` 由桥方法自己放行，不进闸门 |
+| `dyCursor(cursor)` | `dyCollectsAsync` / `dyItemsAsync` | ≥ 0 的 long（抖音游标是毫秒时间戳量级，不设小上限） |
 
 下载源白名单与 `DownloadSources.forFile()` 生成的六个入口一一对应：
 
