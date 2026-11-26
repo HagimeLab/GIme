@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 绑定抖音：App 内底部浮层（不是另一个全屏网页）。
+         透明窗口 + 背景压暗，只留上方一小条能看见主页面，读起来像弹层而不是跳页。 -->
+    <style name="DyLoginSheet" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:backgroundDimAmount">0.55</item>
+        <item name="android:windowAnimationStyle">@style/DySheetAnim</item>
+        <item name="android:windowSoftInputMode">adjustResize</item>
+        <!-- 浮层铺满全屏（压暗才是整屏），状态栏/导航栏透明，图标转白以配深色压暗 -->
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+
+    <style name="DySheetAnim">
+        <item name="android:windowEnterAnimation">@anim/dy_sheet_in</item>
+        <item name="android:windowExitAnimation">@anim/dy_sheet_out</item>
+    </style>
+</resources>
