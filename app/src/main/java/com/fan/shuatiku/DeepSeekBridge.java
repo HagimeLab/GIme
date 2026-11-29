@@ -41,10 +41,14 @@ public final class DeepSeekBridge {
         final String sessionId;
         final Long parent;
         final long at;
-        Turn(String sessionId, Long parent, long at) {
+        /** 这个上游会话最后一次收到的固定规则指纹；空表示老记录，下一轮补发一次。 */
+        final String rulesHash;
+        Turn(String sessionId, Long parent, long at) { this(sessionId, parent, at, ""); }
+        Turn(String sessionId, Long parent, long at, String rulesHash) {
             this.sessionId = sessionId;
             this.parent = parent;
             this.at = at;
+            this.rulesHash = rulesHash == null ? "" : rulesHash;
         }
     }
 
@@ -92,105 +96,16 @@ public final class DeepSeekBridge {
     /** 退避基数：第 n 次重试前等 n 倍（1s、2s），不要一断就狂打上游。 */
     private static final int RETRY_DELAY_MS = 1000;
 
-    /** 正在跑的请求 → 它的 DeepSeekWeb，用来支持「取消」。 */
-    private final ConcurrentHashMap<String, DeepSeekWeb> cancelOf =
-            new ConcurrentHashMap<String, DeepSeekWeb>();
-
     /**
-     * 出站节流：串行化 + 抖动间隔 + 每分钟上限。
+     * 正在跑的请求（含还在队列里排队的）→ 取消状态。
      *
-     * <p>封号的直接诱因就是「短时间内连续打上游」。真人在网页上打字有间隔，而且
-     * **间隔不等长**——固定 1.2 秒一次的节奏本身就是机器特征。所以这里两发之间取
-     * {@code MIN_GAP_MS}+随机 0~{@link #JITTER_MS}，任意 60 秒窗口内不超过
-     * {@link #MAX_PER_MINUTE} 发。
-     *
-     * <p>窗口与「上次发送时刻」都落盘：否则杀掉 App 重开就是一台全新的限速器，
-     * 这是最容易被拿来自动化的一个洞。
+     * <p>必须在 {@link #ask} 入口就登记：如果等任务出队再挂句柄，用户在这段时间
+     * 点停止，cancel 找不到人，后台随后照样建会话、发请求。
      */
-    private static final class Throttle {
-        private final java.util.ArrayDeque<Long> window = new java.util.ArrayDeque<Long>();
-        private final java.util.Random rnd = new java.util.Random();
-        private final Runnable onChange;
-        private long last = 0;
-        /** 下一次要等多久：每次成功发送后重新掷一次，别让间隔成为常量。 */
-        private long nextGap = MIN_GAP_MS;
+    private final ConcurrentHashMap<String, BridgeReq> requests =
+            new ConcurrentHashMap<String, BridgeReq>();
 
-        Throttle(Runnable onChange) { this.onChange = onChange; }
-
-        /**
-         * 取一个发送许可；不够就睡够。
-         *
-         * @param waitHint 第一次需要等待时回调，把「要等多久」告诉页面
-         * @return true 表示已等到（永远为 true，留个返回值便于将来改成可拒绝）
-         */
-        synchronized boolean acquire(WaitHint waitHint) throws InterruptedException {
-            boolean hinted = false;
-            while (true) {
-                long now = System.currentTimeMillis();
-                trim(now);
-                long wait = 0;
-                if (last > 0 && now - last < nextGap) wait = nextGap - (now - last);
-                if (window.size() >= MAX_PER_MINUTE) {
-                    long oldest = window.peekFirst();
-                    long until = oldest + 60_000L - now;
-                    if (until > wait) wait = until;
-                }
-                if (wait <= 0) {
-                    window.addLast(now);
-                    last = now;
-                    nextGap = MIN_GAP_MS + rnd.nextInt(JITTER_MS + 1);
-                    fire();
-                    return true;
-                }
-                if (!hinted && waitHint != null && wait >= 1000) {
-                    hinted = true;
-                    waitHint.waiting(wait);
-                }
-                Thread.sleep(Math.min(wait, 5_000L));
-            }
-        }
-
-        private void trim(long now) {
-            while (!window.isEmpty() && now - window.peekFirst() > 60_000L) window.pollFirst();
-        }
-
-        synchronized long lastAt() { return last; }
-
-        /** 60 秒窗口的快照（逗号分隔的时间戳），调用方拿去落盘。 */
-        synchronized String windowCsv() {
-            StringBuilder b = new StringBuilder();
-            for (Long t : window) {
-                if (b.length() > 0) b.append(',');
-                b.append(t);
-            }
-            return b.toString();
-        }
-
-        /** 重启后把窗口接上：跨重启也要守同一分钟额度。 */
-        synchronized void restore(long lastAt, String csv) {
-            last = Math.max(0, lastAt);
-            window.clear();
-            if (csv != null && !csv.isEmpty()) {
-                for (String one : csv.split(",")) {
-                    try {
-                        long t = Long.parseLong(one.trim());
-                        if (t > 0) window.addLast(t);
-                    } catch (NumberFormatException ignored) { }
-                }
-            }
-            trim(System.currentTimeMillis());
-        }
-
-        /** 状态变了就让调用方落一次盘（apply()，不挡问答线程）。 */
-        private void fire() {
-            if (onChange == null) return;
-            try { onChange.run(); } catch (Exception ignored) { }
-        }
-    }
-
-    private interface WaitHint { void waiting(long ms); }
-
-    private final Throttle throttle;
+    private final SendThrottle throttle;
 
     private final Activity activity;
     private final SharedPreferences prefs;
@@ -218,7 +133,8 @@ public final class DeepSeekBridge {
         // 页面会话 ↔ 上游会话的映射跨重启：删会话时要能找到网页侧那条
         restoreTurns();
         // 节流器要能在状态变化时落盘，所以把回调接上再恢复窗口
-        throttle = new Throttle(new Runnable() {
+        throttle = new SendThrottle(MIN_GAP_MS, JITTER_MS, MAX_PER_MINUTE,
+                new java.util.Random(), new Runnable() {
             @Override public void run() { persistThrottle(); }
         });
         throttle.restore(prefs.getLong(PREF_SEND_LAST, 0), prefs.getString(PREF_SEND_WINDOW, ""));
@@ -242,6 +158,7 @@ public final class DeepSeekBridge {
                 o.put("sid", t.sessionId);
                 o.put("p", t.parent == null ? JSONObject.NULL : t.parent);
                 o.put("at", t.at);
+                o.put("rh", t.rulesHash);
                 arr.put(o);
             }
             prefs.edit().putString(PREF_TURNS, arr.toString()).apply();
@@ -260,7 +177,7 @@ public final class DeepSeekBridge {
                 String sid = o.optString("sid", "");
                 if (k.isEmpty() || sid.isEmpty()) continue;
                 Long parent = o.isNull("p") ? null : o.optLong("p");
-                turns.put(k, new Turn(sid, parent, o.optLong("at", 0)));
+                turns.put(k, new Turn(sid, parent, o.optLong("at", 0), o.optString("rh", "")));
             }
         } catch (Exception ignored) {
             prefs.edit().remove(PREF_TURNS).apply();
@@ -293,7 +210,7 @@ public final class DeepSeekBridge {
             throw new DeepSeekWeb.DeepSeekException(40003, "还没登录 DeepSeek，请先在设置里用手机号登录");
         }
         DeepSeekWeb web = openWeb(token);
-        throttle.acquire(null);
+        throttle.acquire(null, null);
         JSONObject biz = web.uploadBytes(data, name, mime, true, "default", progress);
         String id = biz.optString("id", "");
         if (id.isEmpty()) throw new DeepSeekWeb.DeepSeekException(-1, "上传成功但没拿到 file id");
@@ -325,7 +242,7 @@ public final class DeepSeekBridge {
             @Override public void run() {
                 try {
                     DeepSeekWeb web = openWeb(token);
-                    throttle.acquire(null);
+                    throttle.acquire(null, null);
                     web.deleteSession(t.sessionId);
                     if (BuildConfig.DEBUG) {
                         android.util.Log.d("GImeDS", "session deleted key=" + shortSid(convKey)
@@ -358,11 +275,62 @@ public final class DeepSeekBridge {
         return o.toString();
     }
 
-    /** 清掉登录态（退出登录）。 */
+    /**
+     * 清掉登录态（退出登录 / 换号）：一条链路把整套凭据都收走。
+     *
+     * <ol>
+     *   <li>App 私有配置：token / 手机号 / 登录时间 / Cookie / 设备指纹；</li>
+     *   <li>会话映射：那是「这个账号的上游会话 id」，换号后拿新凭证去续旧会话只会多一条报错；</li>
+     *   <li>WebView 里 chat.deepseek.com 的 Cookie：登录页自己的会话是跨进程持久化的，
+     *       不清的话下一次打开登录页还带着上个账号的 {@code ds_session_id} / WAF 会话。</li>
+     * </ol>
+     *
+     * <p>登录页 localStorage 里的 {@code userToken} 只能在那个 WebView 里清，登录页打开时
+     * 会自己处理（见 {@link DeepSeekLoginActivity}）。
+     */
     static void clear(Activity a) {
         a.getSharedPreferences(PREFS, Activity.MODE_PRIVATE).edit()
                 .remove(PREF_TOKEN).remove(PREF_MOBILE).remove(PREF_LOGIN_AT)
-                .remove(PREF_COOKIE).remove(PREF_DEVICE_ID).apply();
+                .remove(PREF_COOKIE).remove(PREF_DEVICE_ID)
+                .remove(PREF_TURNS).apply();
+        clearCookies();
+    }
+
+    /**
+     * 把登录 WebView 里 deepseek 域的 Cookie 全部设成过期。
+     *
+     * <p>CookieManager 没有按域删除的接口，只能拿现有 Cookie 的名字逐个过期。
+     * 两个域都设一遍：{@code chat.deepseek.com} 的会话 Cookie 和
+     * {@code .deepseek.com} 的 WAF/统计 Cookie 落在不同域上。
+     */
+    static void clearCookies() {
+        try {
+            android.webkit.CookieManager cm = android.webkit.CookieManager.getInstance();
+            String jar = cm.getCookie(DeepSeekWeb.ORIGIN);
+            if (jar != null && !jar.isEmpty()) {
+                String[] domains = {"chat.deepseek.com", ".deepseek.com"};
+                for (String part : jar.split(";")) {
+                    String kv = part.trim();
+                    int eq = kv.indexOf('=');
+                    if (eq <= 0) continue;
+                    String name = kv.substring(0, eq).trim();
+                    if (name.isEmpty()) continue;
+                    for (String d : domains) {
+                        cm.setCookie(DeepSeekWeb.ORIGIN, name + "=; Max-Age=0; Path=/; Domain=" + d);
+                    }
+                }
+            }
+            cm.flush();
+            if (BuildConfig.DEBUG) android.util.Log.d("GImeDS", "cookies cleared");
+        } catch (Exception e) {
+            android.util.Log.d("GImeDS", "clear cookies failed: " + e);
+        }
+    }
+
+    /** 退出登录时由实例侧同步清内存里的会话映射（静态 clear 只清盘）。 */
+    void clearTurns() {
+        turns.clear();
+        prefs.edit().remove(PREF_TURNS).apply();
     }
 
     /** 打开登录页。 */
@@ -388,7 +356,72 @@ public final class DeepSeekBridge {
                 }
             } catch (Exception ignored) { }
         }
+        logTokenAgeOnce(t);
         return t;
+    }
+
+    /** 诊断用（仅 debug 包）：报 JWT 的 iat/exp 与当前时间差，不泄露令牌本体。 */
+    private static boolean tokenAgeLogged;
+    private void logTokenAgeOnce(String t) {
+        if (tokenAgeLogged || !BuildConfig.DEBUG || t.isEmpty()) return;
+        tokenAgeLogged = true;
+        try {
+            String[] parts = t.split("\\.");
+            if (parts.length >= 2) {
+                byte[] payload = android.util.Base64.decode(parts[1],
+                        android.util.Base64.URL_SAFE | android.util.Base64.NO_WRAP);
+                org.json.JSONObject j = new org.json.JSONObject(new String(payload, "UTF-8"));
+                long iat = j.optLong("iat", 0), exp = j.optLong("exp", 0);
+                long now = System.currentTimeMillis() / 1000L;
+                android.util.Log.i("GImeDS", "token age iat=" + iat + " exp=" + exp
+                        + " now=" + now + " leftSec=" + (exp - now)
+                        + " keys=" + j.names());
+            } else {
+                android.util.Log.i("GImeDS", "token not-jwt parts=" + parts.length);
+            }
+        } catch (Exception e) {
+            android.util.Log.i("GImeDS", "token age parse fail " + e);
+        }
+        try {
+            String ck = SecurePrefs.dec(prefs.getString(DeepSeekLoginActivity.PREF_COOKIE, ""));
+            StringBuilder names = new StringBuilder();
+            for (String kv : ck.split(";")) {
+                String k = kv.trim();
+                int eq = k.indexOf('=');
+                if (eq > 0) names.append(k.substring(0, eq)).append(',');
+            }
+            android.util.Log.i("GImeDS", "token shape len=" + t.length()
+                    + " head=" + t.substring(0, Math.min(6, t.length()))
+                    + " loginAt=" + prefs.getLong(DeepSeekLoginActivity.PREF_LOGIN_AT, 0)
+                    + " cookieNames=" + names);
+        } catch (Exception ignored) { }
+    }
+
+    /**
+     * 诊断用（仅 debug 包）：401 之后用三种凭证组合各问一次 users/current，
+     * 区分「token 被上游作废」与「Cookie 会话还活着、响应回显了新 token」。
+     * 只报长度与是否同值，不泄露凭证本体。
+     */
+    private void probeAuth() {
+        String tk = token();
+        String ck = SecurePrefs.dec(prefs.getString(DeepSeekLoginActivity.PREF_COOKIE, ""));
+        String dv = SecurePrefs.dec(prefs.getString(DeepSeekLoginActivity.PREF_DEVICE_ID, ""));
+        String[][] modes = {{"token", tk, "", ""}, {"cookie", "", ck, dv}, {"both", tk, ck, dv}};
+        for (String[] m : modes) {
+            try {
+                String raw = new DeepSeekWeb(m[1], m[2], m[3]).currentRaw();
+                org.json.JSONObject j = new org.json.JSONObject(raw);
+                org.json.JSONObject biz = j.optJSONObject("data") == null
+                        ? null : j.optJSONObject("data").optJSONObject("biz_data");
+                String echo = biz == null ? "" : biz.optString("token", "");
+                android.util.Log.i("GImeDS", "probe " + m[0] + " code=" + j.optInt("code", -1)
+                        + " msg=" + j.optString("msg", "")
+                        + " mobile=" + (biz != null && !biz.optString("mobile_number", "").isEmpty())
+                        + " echoLen=" + echo.length() + " echoSame=" + echo.equals(tk));
+            } catch (Exception ex) {
+                android.util.Log.i("GImeDS", "probe " + m[0] + " err=" + ex);
+            }
+        }
     }
 
     /**
@@ -399,24 +432,48 @@ public final class DeepSeekBridge {
      * @param body OpenAI 请求体（JSON 字符串）
      */
     void ask(final String id, final String body) {
-        pool.execute(new Runnable() {
-            @Override public void run() {
-                try {
-                    String out = runSync(id, body);
-                    sink.toJs("window.onChatApi(" + quote(id) + ",200," + quote(out) + ")");
-                } catch (DeepSeekWeb.DeepSeekException e) {
-                    // 登录失效要让页面能识别出来，单独给一个可读的 401
-                    int status = e.isAuthError() ? 401 : 502;
-                    fail(id, status, e.getMessage());
-                } catch (Exception e) {
-                    String m = e.getMessage();
-                    if (m == null) m = e.getClass().getSimpleName();
-                    fail(id, 502, m);
-                } finally {
-                    cancelOf.remove(id);
+        /* 先登记再入队：任务可能在这条单线程池里排几十秒（前面还有一轮、或在
+           节流窗口里睡），这期间用户点停止必须立刻找得到这个请求。 */
+        final BridgeReq r = new BridgeReq();
+        requests.put(id, r);
+        try {
+            pool.execute(new Runnable() {
+                @Override public void run() {
+                    try {
+                        if (r.isCancelled()) return;
+                        String out = runSync(r, id, body);
+                        /* 结果算完、回包前用户刚好点了停止：页面已经收手，别再推一条迟到结果。 */
+                        if (r.isCancelled()) return;
+                        sink.toJs("window.onChatApi(" + quote(id) + ",200," + quote(out) + ")");
+                    } catch (BridgeReq.Cancelled stopped) {
+                        /* 用户主动停止：不回调错误。页面本地已经收口，回 502 反而会多插一条报错。 */
+                    } catch (DeepSeekWeb.DeepSeekException e) {
+                        if (r.isCancelled()) return;
+                        if (e.isAuthError()) {
+                            if (BuildConfig.DEBUG) probeAuth();
+                            /* 上游已不认这份凭证（40003）。本地留着它只会每次发送都 401：
+                               清掉 token 让状态回到未登录，下一次发送自动送用户去重新登录。
+                               Cookie/设备指纹保留，重登时还能接上 WAF 会话。 */
+                            prefs.edit().remove(PREF_TOKEN).apply();
+                            fail(id, 401, "登录已失效（上游不认当前凭证），请重新登录 DeepSeek");
+                        } else {
+                            fail(id, 502, e.getMessage());
+                        }
+                    } catch (Exception e) {
+                        if (r.isCancelled()) return;
+                        String m = e.getMessage();
+                        if (m == null) m = e.getClass().getSimpleName();
+                        fail(id, 502, m);
+                    } finally {
+                        requests.remove(id, r);
+                    }
                 }
-            }
-        });
+            });
+        } catch (RuntimeException e) {
+            /* 线程池已关（Activity 退出）时别把请求留在表里。 */
+            requests.remove(id, r);
+            throw e;
+        }
     }
 
     /**
@@ -441,10 +498,10 @@ public final class DeepSeekBridge {
         return "网络不稳定（" + why + "），正在重试 " + attempt + "/" + MAX_RETRY;
     }
 
-    /** 取消一个正在跑的请求（用户点了「停止」）。 */
+    /** 取消一个排队中或正在跑的请求（用户点了「停止」）。 */
     void cancel(String id) {
-        DeepSeekWeb web = cancelOf.remove(id);
-        if (web != null) web.cancel();
+        BridgeReq r = requests.get(id);
+        if (r != null) r.cancel();
     }
 
     /**
@@ -470,7 +527,7 @@ public final class DeepSeekBridge {
                 String expiredSid = t == null ? "" : t.sessionId;
                 try {
                     DeepSeekWeb web = openWeb(token);
-                    throttle.acquire(null);
+                    throttle.acquire(null, null);
                     String sid = web.createSession();
                     turns.put(convKey, new Turn(sid, null, System.currentTimeMillis()));
                     persistTurns();
@@ -499,7 +556,8 @@ public final class DeepSeekBridge {
     }
 
     /** 同步跑完一次对话（在池线程里执行）。 */
-    private String runSync(final String id, String bodyJson) throws Exception {
+    private String runSync(BridgeReq r, final String id, String bodyJson) throws Exception {
+        r.check();
         String token = token();
         if (token.isEmpty()) {
             throw new DeepSeekWeb.DeepSeekException(40003, "还没登录 DeepSeek，请先在设置里用手机号登录");
@@ -510,6 +568,7 @@ public final class DeepSeekBridge {
         if (messages == null) messages = new JSONArray();
         JSONArray tools = req.optJSONArray("tools");
         boolean search = req.optBoolean("search", true);
+        r.check();
         /* 带图的一轮：页面先把图传上来拿到 id，这里原样转给完成请求。
            只有解析状态是 SUCCESS 的 id 才有效，页面侧已经替我们等过了。 */
         java.util.List<String> refFileIds = null;
@@ -528,7 +587,11 @@ public final class DeepSeekBridge {
         if (convKey.isEmpty()) convKey = "default";
 
         final DeepSeekWeb web = openWeb(token);
-        cancelOf.put(id, web);
+        /* 取消若发生在 openWeb 与 attach 之间，attach 会立刻把取消转给 web。 */
+        r.attach(new Runnable() {
+            @Override public void run() { web.cancel(); }
+        });
+        r.check();
 
         /* 拿会话：命中就用，过期就重建。
            复用时只发「最新这一轮」，历史由上游会话链负责，
@@ -547,15 +610,30 @@ public final class DeepSeekBridge {
         String prompt;
         String sid;
         Long parent;
+        /* 固定规则（页面第一条 system）+ 工具说明只在「新会话」或「规则真的变了」时发。
+           上游会话本身记得前面说过什么，逐轮把 9k 规则和 9k 工具定义再灌一遍纯属烧 token。
+           最后一轮页面故意不给 tools：不能因为少了工具就误判成规则变化、又把规则重发。 */
+        String rulesHashNow = DeepSeekClient.rulesHash(messages, tools);
+        String usedHash = rulesHashNow;
+        boolean sendRules = true;
+        if (prev != null) {
+            boolean noTools = tools == null || tools.length() == 0;
+            sendRules = !noTools && (prev.rulesHash.isEmpty() || !prev.rulesHash.equals(rulesHashNow));
+            if (!sendRules) usedHash = prev.rulesHash.isEmpty() ? rulesHashNow : prev.rulesHash;
+        }
         if (prev != null) {
             sid = prev.sessionId;
             parent = prev.parent;
-            prompt = DeepSeekClient.buildPrompt(DeepSeekClient.latestTurn(messages), tools);
+            prompt = DeepSeekClient.buildPrompt(
+                    DeepSeekClient.latestTurn(messages, !sendRules), sendRules ? tools : null);
         } else {
-            throttle.acquire(ms -> sink.toJs("window.onChatThrottle(" + quote(id) + "," + ms + ")"));
+            if (!throttle.acquire(ms -> sink.toJs("window.onChatThrottle(" + quote(id) + "," + ms + ")"),
+                    r::isCancelled)) throw new BridgeReq.Cancelled();
+            r.check();
             sid = web.createSession();
             parent = null;
             prompt = DeepSeekClient.buildPrompt(messages, tools);
+            usedHash = rulesHashNow;
         }
         /* 这一轮是不是在复用一个已有会话：复用失败要能分辨「会话过期」和「真的出错」，
            前者重建一次就好，后者重试只会白撞上游。 */
@@ -584,7 +662,10 @@ public final class DeepSeekBridge {
             try {
                 content.setLength(0);
                 reasoning.setLength(0);
-                throttle.acquire(ms -> sink.toJs("window.onChatThrottle(" + quote(id) + "," + ms + ")"));
+                r.check();
+                if (!throttle.acquire(ms -> sink.toJs("window.onChatThrottle(" + quote(id) + "," + ms + ")"),
+                        r::isCancelled)) throw new BridgeReq.Cancelled();
+                r.check();
                 web.stream(prompt, sid, parent, true, search, refFileIds, new DeepSeekWeb.Listener() {
                     @Override public void onThinking(String t) {
                         reasoning.append(t);
@@ -600,6 +681,8 @@ public final class DeepSeekBridge {
                 });
                 break;
             } catch (Exception e) {
+                /* 取消可能表现为 IOException / 读超时：先认取消，别把它当网络抖动重试。 */
+                if (r.isCancelled() || web.isCancelled()) throw new BridgeReq.Cancelled();
                 boolean gotSomething = content.length() > 0 || reasoning.length() > 0;
                 attempt++;
 
@@ -609,10 +692,7 @@ public final class DeepSeekBridge {
                     DeepSeekWeb.DeepSeekException de = (DeepSeekWeb.DeepSeekException) e;
                     /* 上游表达「别问了」就停手，不重试、也不做超时封停：
                        继续撞等于把警告当耳旁风；要不要接着问交给用户判断。 */
-                    if (RiskGuard.isRisk(de.code, de.getMessage())) {
-                        cancelOf.remove(id);
-                        throw de;
-                    }
+                    if (RiskGuard.isRisk(de.code, de.getMessage())) throw de;
                     // 登录失效只能靠重新登录，重建会话只是多撞一次上游
                     if (de.isAuthError()) throw de;
                 }
@@ -632,14 +712,17 @@ public final class DeepSeekBridge {
                 String oldSid = sid;
                 if (staleSession) {
                     reused = false;
-                    try {
-                        throttle.acquire(null);
-                        sid = web.createSession();
-                        parent = null;
-                        /* 旧会话已经失效；等这一轮成功后再删，避免网页版留下
-                           一条与 App 对不上的孤儿会话，也避免新建失败时无处可退。 */
-                        deleteAfter = oldSid;
-                    } catch (Exception ignored) { }
+                    if (!throttle.acquire(null, r::isCancelled)) throw new BridgeReq.Cancelled();
+                    r.check();
+                    sid = web.createSession();
+                    r.check();
+                    parent = null;
+                    /* 新会话没看过固定规则：必须整段补发，否则重建后模型是「失忆」的。 */
+                    prompt = DeepSeekClient.buildPrompt(messages, tools);
+                    usedHash = rulesHashNow;
+                    /* 旧会话已经失效；等这一轮成功后再删，避免网页版留下
+                       一条与 App 对不上的孤儿会话，也避免新建失败时无处可退。 */
+                    deleteAfter = oldSid;
                 }
                 if (BuildConfig.DEBUG) {
                     android.util.Log.d("GImeDS", "retry " + attempt + " key=" + shortSid(convKey)
@@ -647,11 +730,7 @@ public final class DeepSeekBridge {
                 }
                 sink.toJs("window.onChatRetry(" + quote(id) + "," + attempt + ","
                         + quote(retryNote(attempt, e)) + ")");
-                try { Thread.sleep(RETRY_DELAY_MS * attempt); }
-                catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    throw e;
-                }
+                r.sleep(RETRY_DELAY_MS * (long) attempt);
             }
         }
         } finally {
@@ -659,7 +738,6 @@ public final class DeepSeekBridge {
                Streamer 要攒够 24 字或 40ms 才发，被中断时最多 23 个字连同异常一起丢掉。 */
             thinkOut.finish();
             textOut.finish();
-            cancelOf.remove(id);
         }
         if (BuildConfig.DEBUG) {
             // 只报长度与是否挂上，不输出令牌值；用 logcat -s GImeDS 看
@@ -667,7 +745,7 @@ public final class DeepSeekBridge {
         }
 
         if (REUSE_SESSION && respId[0] >= 0) {
-            turns.put(convKey, new Turn(sid, respId[0], System.currentTimeMillis()));
+            turns.put(convKey, new Turn(sid, respId[0], System.currentTimeMillis(), usedHash));
             persistTurns();
             if (deleteAfter != null && !deleteAfter.equals(sid)) {
                 try { web.deleteSession(deleteAfter); } catch (Exception ignored) { }

@@ -74,6 +74,10 @@ public class DeepSeekLoginActivity extends Activity {
     private final Set<String> pageSeen = new HashSet<>();
     /** 页面流量里被一次性判否的 token，只给它一次延迟重试（登录态可能刚写入）。 */
     private final Set<String> pageRetried = new HashSet<>();
+    /** 本地没有 token（已退出/换号）：先把登录页残留的旧账号会话清干净。 */
+    private boolean switching;
+    /** 登录页 localStorage 只清一次，清完重载一遍防止页面内存里还攥着旧 token。 */
+    private boolean storageCleared;
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -81,6 +85,12 @@ public class DeepSeekLoginActivity extends Activity {
         CronetNet.install(this);
         DeepSeekWeb.setDevice(android.os.Build.MODEL, android.os.Build.VERSION.RELEASE);
         setTitle("登录 DeepSeek");
+        /* 本地没有 token（换号/退出登录后进来）：旧账号的 WebView Cookie 与 localStorage
+           必须清掉，否则登录页会带着上个账号的 WAF 会话/游客 token 去登录，既可能自动
+           回到旧账号，也容易让上游把这台设备当成异常客户端。 */
+        switching = unwrap(SecurePrefs.dec(
+                getSharedPreferences(PREFS, MODE_PRIVATE).getString(PREF_TOKEN, ""))).isEmpty();
+        if (switching) clearDeepSeekCookies();
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(0xFFEDEEF1);
@@ -96,6 +106,27 @@ public class DeepSeekLoginActivity extends Activity {
         s.setUserAgentString(loginUa(this));
         web.setWebViewClient(new WebViewClient() {
             @Override public void onPageFinished(WebView view, String url) {
+                /* 换号进来的第一趟：localStorage 里可能还留着上个账号的 userToken
+                   （页面会据此判定「已登录」，登录页就永远回不到表单）。
+                   只有真的读到旧 token 才清 + 重载；本来就干净就别重载——
+                   重载会把用户已经开始输入的手机号/密码冲掉。 */
+                if (switching && !storageCleared) {
+                    view.evaluateJavascript(
+                            "String(localStorage.getItem('userToken')||'')",
+                            v -> {
+                                if (destroyed) return;
+                                if (v == null || v.equals("null") || v.replace("\"", "").isEmpty()) {
+                                    storageCleared = true;
+                                    probe();
+                                    return;
+                                }
+                                storageCleared = true;
+                                view.evaluateJavascript(
+                                        "try{localStorage.clear();sessionStorage.clear();}catch(e){}",
+                                        x -> { if (!destroyed) view.reload(); });
+                            });
+                    return;
+                }
                 probe();
             }
 
@@ -191,6 +222,9 @@ public class DeepSeekLoginActivity extends Activity {
      */
     private void onPageToken(String token, String cookie, String device) {
         if (destroyed) return;
+        /* 换号的这一趟，页面初次加载时流量里带的是「切换前那个账号」的 token ——
+           那不是用户要的账号。等 localStorage 清空、重载之后再认流量。 */
+        if (switching && !storageCleared) return;
         if (cookie != null && !cookie.isEmpty()) pageCookie = cookie;
         if (device != null && !device.isEmpty()) pageDevice = device;
         if (captured) {
@@ -231,6 +265,9 @@ public class DeepSeekLoginActivity extends Activity {
      */
     private void probe() {
         if (captured) return;
+        /* 换号时页面还带着上个账号的 localStorage，先别去验它的 token，
+           等清完重载（storageCleared）之后再探。 */
+        if (switching && !storageCleared) return;
         readToken(tok -> {
             if (captured || tok.isEmpty()) return;
             // 问过上游且明确不是登录态的同一个 token，跳过（登录后 token 会变）
@@ -328,6 +365,17 @@ public class DeepSeekLoginActivity extends Activity {
                     ? "还连不上 DeepSeek（" + err + "），请检查网络后重试"
                     : "还没登录成功。请完成手机号登录（游客状态下不算）");
         }
+    }
+
+    /**
+     * 清掉登录 WebView 里 chat.deepseek.com 的 Cookie。
+     *
+     * <p>换号时不能只删 App 私有配置：WebView 的 Cookie 是跨进程持久化的，
+     * 上一个账号的 {@code ds_session_id} / WAF 会话留着，登录页就会带着旧会话去登录。
+     * CookieManager 没有按域删除的接口，只能把已知的每个名字设成就过期。
+     */
+    private void clearDeepSeekCookies() {
+        DeepSeekBridge.clearCookies();
     }
 
     /** 从 WebView 的 CookieManager 取整串 Cookie（含 httpOnly 的 ds_session_id）。 */

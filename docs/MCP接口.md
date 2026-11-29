@@ -33,6 +33,8 @@ adb forward tcp:8765 tcp:8765
 | `list_questions` | 提取单题/多题与选项 | `bank`、`ids`、`offset`、`limit`、`type`、`query`、`wrong`、`compact` |
 | `write_explanations` | 写或改解析（explain）与主观题参考答案（ref） | `bank`、`items[{id, explain?, ref?}]`、`mode=replace\|append` |
 | `write_answers` | 改客观题（单选/多选/判断）的正确答案 | `bank`、`items[{id, answer:["A"]}]` |
+| `edit_questions` | 在一个题库里删掉一道题（`action=delete`），或补进一道新题（`action=add`） | `bank`、`action`、`id`（删除必填）、`question`（新增必填）、`dryRun` |
+| `ask_user` | 运行中要用户拍板时问一句：App 内底部升起弹窗让人点选/自己写 | `question`（必填）、`options[{string}]`、`header`、`allowCustom` |
 | `create_plan` | 建立执行方案（可只给目标+天数，也可给逐日内容） | `goal`（必填）、`totalDays`、`title`、`days`、`notify`、`note` |
 | `update_plan` | 改方案：暂停/恢复、改名、开关提醒、加删项、勾选、整体重排 | `planId`、`action`、`date`、`text`、`done`、`title`、`days`、`notify`、`note` |
 | `delete_plan` | 删除方案及其执行记录（不可恢复） | `planId` |
@@ -48,6 +50,19 @@ adb forward tcp:8765 tcp:8765
 （不带题干/选项，建计划时用，避免重复读正文烧 token）。
 `write_answers` 只接受客观题，选项字母必须存在；单选/判断只能一个答案，
 主观题请用 `write_explanations` 改参考答案。写操作只在用户明确要求时调用。
+
+`edit_questions` 一个工具两个动作：
+`action=delete` 给 `id`，只删这一道题；它的做题记录、错题、收藏、续刷快照和
+正在做的这一组里都会一起摘掉，删的是当前那题时会自动跳到下一题。
+`action=add` 给 `question`（`type` / `stem` 必填），客观题必须带 `answer` 与 `options`
+且对得上；缺答案或缺选项的题不收，也不会替调用方补答案。
+同一道题重复添加会被拒（返回 `DUPLICATE`），`dryRun:true` 只给预览不落盘。
+
+`ask_user` 只在「大肥鱼对话」里可用：模型调用后这一轮挂起，底部升起一张弹窗，
+把 `options` 逐个列成可点的选项，最后再补一项「自己写一个答案」（`allowCustom:false`
+才不补）。用户点选或写完，答案作为这次工具的结果回给模型，它才接着往下做；
+用户按返回键/下滑关掉，按「跳过」回给模型。
+MCP 的 `tools/call` 走不通这条（外部程序那头没有界面），会直接返回错误。
 
 方案工具与页面共用同一份 `plans.json` 与同一个 `rev`：
 `action` 枚举就是 `PlanStore.ACTIONS`（pause / resume / rename / remind_on / remind_off /
@@ -96,6 +111,28 @@ curl -s http://127.0.0.1:8765/mcp \
 - 工具能改题库文件（导入、写解析），但没有删除题库的工具；删除题库仍在 App 界面里做。
 - 方案可以 `delete_plan`（方案要求如此），但它只删 `plans.json` 里的那一份，
   碰不到题库、进度或错题本。
+
+## 超时与重试语义（2026-11 起）
+
+页面执行工具是同步的：HTTP 线程把请求交给 WebView，最多等 **20 秒**。WebView 当时
+正在解析大题库 / 重排列表时，这条 `__mcpHandle` 会排在队尾，等它跑起来时调用方
+早就收到超时了。以前这里什么都没做，结果是「客户端已经报错，写操作过一会儿还是
+落盘了」——客户端一重试就写两遍。现在按下面这套收口：
+
+| 机制 | 作用 |
+|---|---|
+| `Android.mcpAlive(id)` | 页面执行前问一句「还有人等吗」。超时已被撤回的请求返回 `false`，页面直接丢弃，不再落盘 |
+| `Android.mcpSkip(id)` | 页面确认「这次没跑」时回调，原生立刻清账，下一次重试才能重新执行一次 |
+| 操作键 singleflight | 键 = `method + 工具名 + 规范化参数 + requestState + 规范化 inputResponses`（SHA-256）。同一操作并发重入挂同一个 wait，页面只执行一次；MRTR 的首轮与带答案续跑是两个操作，不会互相命中 |
+| 幂等结果缓存 | 只有「会落盘的工具 + `resultType=complete` + 非 `isError`」的结果留 **10 分钟**；`input_required`、执行失败、JSON-RPC error 一律不缓存（否则续跑会拿回「请选择题库」，临时写盘失败也没法重试）。读工具不缓存 |
+| 迟到回包 | 等的人已经超时走了，回包仍按操作键收口：写成功进缓存；同时清掉操作账本并唤醒还挂在同一键上的别名请求，后续同参重试不会继续等旧 wait 的 20 秒 |
+| 连接线程 | 有界池 **4 线程 + 16 队列**；打满直接回 `503 server busy; retry later`，不再每连接 `new Thread` |
+
+客户端建议：收到 `-32603 no response within 20s` 或 HTTP 503 时按指数退避重试；
+同一写操作请原样重发（参数与键序一致），才能命中幂等缓存。
+
+已知未做：重型解析仍在 WebView JS 线程（`mcpDispatch` 是同步函数），大题库导入
+期间会拖慢其它页面操作。真正的解法是把解析与合并搬到原生线程，属于后续改造。
 
 ## P3 · 双版本：2025 版式 + 2026-07-28 无状态
 

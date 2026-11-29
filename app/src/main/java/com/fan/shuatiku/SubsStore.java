@@ -30,6 +30,15 @@ public final class SubsStore {
 
     private static final Object LOCK = new Object();
 
+    /* queue.json 的内存快照。页面心跳每 0.4 秒要读几十次队列（每行一次桥调用），
+       原来每次都磁盘读 + 全量 JSON 解析，还和识别线程的写盘抢同一把锁 ——
+       播放/字幕/滑动全被这条 IO 链拖住。现在读只走内存，写盘成功后顺手更新快照。 */
+    private static String QSNAP = null;
+
+    /* 轨文件读缓存：bvid-page → [文件指纹, 内容或 null]。hasTrack/subsState 每 0.9 秒
+       就把整条轨（几十 KB）读出来解析一遍，纯属浪费；指纹（长度+mtime）没变就直接用。 */
+    private static final java.util.HashMap<String, String[]> TRACK_CACHE = new java.util.HashMap<>();
+
     /** 暂停开关的落盘位置：跨进程重启也要保持「用户按了暂停」这个意思 */
     private static final String PREFS = "gime_subs";
     private static final String K_PAUSED = "paused";
@@ -61,17 +70,28 @@ public final class SubsStore {
     public static String readTrack(Context c, String bvid, int page) {
         File f = trackFile(c, bvid, page);
         if (!f.isFile()) return null;
+        String key = bvid + "-" + page;
+        String stamp = f.length() + ":" + f.lastModified();
+        synchronized (LOCK) {
+            String[] hit = TRACK_CACHE.get(key);
+            if (hit != null && stamp.equals(hit[0])) return hit[1];
+        }
+        String out = null;
         try {
             String s = readAll(f);
             JSONObject o = new JSONObject(s);
-            if (o.optInt("ver", 0) != TRACK_VER) return null;
-            if (!MODEL_TAG.equals(o.optString("model", ""))) return null;
-            JSONArray segs = o.optJSONArray("segs");
-            if (segs == null || segs.length() == 0) return null;
-            return s;
+            if (o.optInt("ver", 0) == TRACK_VER && MODEL_TAG.equals(o.optString("model", ""))) {
+                JSONArray segs = o.optJSONArray("segs");
+                if (segs != null && segs.length() > 0) out = s;
+            }
         } catch (Throwable t) {
-            return null;
+            out = null;
         }
+        synchronized (LOCK) {
+            if (TRACK_CACHE.size() > 96) TRACK_CACHE.clear();   /* 有界：全库也就几百条轨 */
+            TRACK_CACHE.put(key, new String[]{ stamp, out });
+        }
+        return out;
     }
 
     public static boolean hasTrack(Context c, String bvid, int page) {
@@ -187,13 +207,17 @@ public final class SubsStore {
 
     public static JSONArray queue(Context c) {
         synchronized (LOCK) {
-            File f = queueFile(c);
-            if (!f.isFile()) return new JSONArray();
-            try {
-                return new JSONArray(readAll(f));
-            } catch (Throwable t) {
-                return new JSONArray();
+            if (QSNAP == null) {
+                File f = queueFile(c);
+                String s = "[]";
+                if (f.isFile()) {
+                    try { s = readAll(f); } catch (Throwable t) { s = "[]"; }
+                }
+                QSNAP = s;
             }
+            /* 返回新解析的副本：调用方（put/setProgress）会直接改这份数组再写回，
+               不能把缓存本体交出去。解析几 KB 字符串是微秒级，不碰磁盘。 */
+            try { return new JSONArray(QSNAP); } catch (Throwable t) { return new JSONArray(); }
         }
     }
 
@@ -202,13 +226,15 @@ public final class SubsStore {
             File f = queueFile(c);
             File tmp = new File(f.getPath() + ".tmp");
             try {
+                String s = a.toString();
                 FileOutputStream fos = new FileOutputStream(tmp);
-                fos.write(a.toString().getBytes("UTF-8"));
+                fos.write(s.getBytes("UTF-8"));
                 fos.close();
                 if (!tmp.renameTo(f)) {
                     if (f.exists()) f.delete();
                     if (!tmp.renameTo(f)) return;
                 }
+                QSNAP = s;   /* 写盘成功才更新快照，读侧立刻看到新状态 */
             } catch (Throwable ignored) { }
         }
     }
@@ -305,6 +331,7 @@ public final class SubsStore {
                         /* 之前 failed 的条目：重置进度重新排队，hi 也要清，否则旧高水位会顶住新进度 */
                         found.put("status", "queued").put("done", 0).put("total", 0).put("hi", 0);
                         found.remove("stage");
+                        found.remove("src");        /* 上一轮的起点标记不能跟着新排队走 */
                         if (title != null && !title.isEmpty()) found.put("title", title);
                         if (vtitle != null && !vtitle.isEmpty()) found.put("vt", vtitle);
                     }
@@ -345,6 +372,26 @@ public final class SubsStore {
         }
     }
 
+    /** 清掉「只前进不后退」的最高点垫底：一次运行会话开始（含暂停很久后续跑、进程重启续跑）时调。
+        平滑值在真值长时间不动时会匀速蹭到领先真值好几个点（hi 记的是蹭出来的高值），
+        续跑真值回落到断点后若仍垫 hi，队列文件就冻在旧高值——通知栏写实时值正常、
+        app 内读队列的进度卡却卡 90.x 不动，就是这条路。会话内的小回跳仍由 setProgress 垫住。 */
+    public static void clearProgressHi(Context c, String bvid, int page) {
+        synchronized (LOCK) {
+            JSONArray a = queue(c);
+            for (int i = 0; i < a.length(); i++) {
+                JSONObject o = a.optJSONObject(i);
+                if (o != null && bvid.equals(o.optString("bvid")) && o.optInt("page") == page) {
+                    if (o.has("hi")) {
+                        o.remove("hi");
+                        writeQueue(c, a);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     /** 运行阶段：decode=正在解码音频 / asr=模型识别中。前端据此换状态文案，
         让解码那几秒看起来是「在干活」而不是进度卡死。 */
     public static void setStage(Context c, String bvid, int page, String stage) {
@@ -366,8 +413,28 @@ public final class SubsStore {
         }
     }
 
-    public static void remove(Context c, String bvid, int page) {
+    /** 这一轮进度的起点：cache=音频已在本地、这一轮没有下载；resume=接着上次的断点跑。
+        空串表示从头下载并识别。识别页据此在运行卡上标一句，解释百分比为什么不是从 0 起。 */
+    public static void setSource(Context c, String bvid, int page, String src) {
         synchronized (LOCK) {
+            JSONArray a = queue(c);
+            boolean changed = false;
+            for (int i = 0; i < a.length(); i++) {
+                JSONObject o = a.optJSONObject(i);
+                if (o != null && bvid.equals(o.optString("bvid")) && o.optInt("page") == page) {
+                    if (src == null || src.isEmpty()) {
+                        if (o.has("src")) { o.remove("src"); changed = true; }
+                    } else if (!src.equals(o.optString("src", ""))) {
+                        try { o.put("src", src); changed = true; } catch (Throwable ignored) { }
+                    }
+                    break;
+                }
+            }
+            if (changed) writeQueue(c, a);
+        }
+    }
+
+    public static void remove(Context c, String bvid, int page) {        synchronized (LOCK) {
             JSONArray a = queue(c);
             JSONArray b = new JSONArray();
             for (int i = 0; i < a.length(); i++) {

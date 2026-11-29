@@ -29,19 +29,91 @@ import org.json.JSONObject;
 final class OpenAiStream {
 
     private static final int CONNECT_TIMEOUT = 20000;
+    /** 真正的「上游一直不说话」上限（原读超时语义，保留）。 */
     private static final int READ_TIMEOUT = 180000;
+    /**
+     * socket 读的单次等待。桌面 JDK 上 close / disconnect 都打断不了阻塞读，
+     * 只能设小一点、每轮超时先看取消标记（数据不会丢：自己缓存半行）。
+     * 安卓不走这条路——真机上 1.5s 读超时会把连接判死（见 {@link StreamCancel}），
+     * 安卓用 180s 长读 + disconnect。
+     */
+    private static final int READ_POLL_MS = 1500;
+    /** 跑在安卓运行时上：用长读 + disconnect 取消，而不是短线轮询。 */
+    private static final boolean ON_ANDROID;
+    static {
+        boolean a = false;
+        try { Class.forName("android.os.Build"); a = true; } catch (Throwable ignored) { }
+        ON_ANDROID = a;
+    }
+    /** 实际 socket 读超时：安卓 180s（空闲即真超时），桌面 1.5s（当轮询用）。 */
+    private static final int READ_WAIT_MS = ON_ANDROID ? READ_TIMEOUT : READ_POLL_MS;
 
-    /** 回调：正文增量、思维链增量、结束原因，以及工具调用增量。 */
+    /** 回调：正文增量、思维链增量、结束原因、真实用量，以及工具调用增量。 */
     interface Listener {
         void onContent(String delta);
         void onReasoning(String delta);
         void onFinish(String reason);
 
         /**
+         * 上游带回来的真实用量（prompt / completion tokens）。
+         *
+         * <p>开流时已经要了 {@code stream_options.include_usage}，但用量帧没有
+         * {@code choices}，旧实现直接 continue 掉了，页面只能按字符数估。
+         * 上下文预算、费用与诊断都靠这个数，必须完整透传。
+         */
+        default void onUsage(JSONObject usage) { }
+
+        /**
          * 工具调用增量。上游按 index 分片推（arguments 是一截一截来的），
          * 所以这里只交分片，由调用方按 index 合并。
          */
         default void onToolCall(int index, String id, String name, String argsChunk) { }
+    }
+
+    /** 把连接与「中止器」交给调用方：用户点停止时才能真的掐断 socket。 */
+    interface ConnBinder {
+        void bind(HttpURLConnection c, Cancel cancel);
+    }
+
+    /** 中止一次正在进行的流读取。 */
+    interface Cancel {
+        void cancel();
+    }
+
+    /**
+     * 流读取的中止器。
+     *
+     * <p>真机上不能靠 1.5s 的读超时来轮询取消：安卓的 HttpURLConnection 一旦
+     * {@code SocketTimeoutException} 就把这条连接判死（实测空闲 1.5s 后上游就看到
+     * 客户端断开），正常的长思考、首帧慢都会被误杀。所以安卓上改成「长读 +
+     * 另起线程 disconnect」：正常读最多等 180s，用户点停止时由独立线程关连接，
+     * 读循环随即以 IOException 收场（真机实测 0.4s 收场）。disconnect 放到独立
+     * 线程是为了不让它卡住调用方（WebView 的 JS 桥线程）。
+     *
+     * <p>桌面 JDK 的阻塞读不认 disconnect（实测会一直挂到上游发完），所以桌面
+     * 仍用 1.5s 读超时轮询取消；那只是跑单测的环境，不是发布目标。
+     */
+    static final class StreamCancel implements Cancel {
+        private volatile boolean cancelled;
+        private volatile HttpURLConnection conn;
+
+        /** 连接建好后登记：取消时要能关掉它。 */
+        void bind(HttpURLConnection c) { conn = c; }
+
+        public void cancel() {
+            cancelled = true;
+            final HttpURLConnection c = conn;
+            if (c == null) return;
+            Thread t = new Thread(new Runnable() {
+                @Override public void run() {
+                    try { c.disconnect(); } catch (Throwable ignored) { }
+                }
+            }, "gime-chat-abort");
+            t.setDaemon(true);
+            t.start();
+        }
+
+        boolean isCancelled() { return cancelled; }
     }
 
     private OpenAiStream() {}
@@ -52,6 +124,17 @@ final class OpenAiStream {
      * @return 上游的 finish_reason（拿不到就返回 "stop"）
      */
     static String run(String url, String apiKey, String bodyJson, Listener listener) throws Exception {
+        return run(url, apiKey, bodyJson, listener, null);
+    }
+
+    /**
+     * 同 {@link #run(String, String, String, Listener)}，可把连接与中止器交出去。
+     *
+     * <p>绑定发生在 connect 之前；若调用方在此之前就点过停止，拿到中止器后立即
+     * {@link Cancel#cancel()} 即可，这里的读循环会以 IOException 收场。
+     */
+    static String run(String url, String apiKey, String bodyJson, Listener listener,
+                      ConnBinder binder) throws Exception {
         // 请求体加 stream:true，并让上游把 usage 一起带回来
         JSONObject body = new JSONObject(bodyJson);
         body.put("stream", true);
@@ -65,11 +148,18 @@ final class OpenAiStream {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setRequestMethod("POST");
         c.setConnectTimeout(CONNECT_TIMEOUT);
-        c.setReadTimeout(READ_TIMEOUT);
+        c.setReadTimeout(READ_WAIT_MS);
         c.setRequestProperty("Content-Type", "application/json");
         c.setRequestProperty("Accept", "text/event-stream");
         if (apiKey != null && !apiKey.isEmpty()) {
             c.setRequestProperty("Authorization", "Bearer " + apiKey);
+        }
+        /* 连接刚建好（还没 connect）就交出去：用户点停止时另一端才能关掉输入流 */
+        final StreamCancel cancel = new StreamCancel();
+        /* 先登记连接：页面若在建连前就点停止，bind 之后 cancel 也能直接关掉它 */
+        cancel.bind(c);
+        if (binder != null) {
+            try { binder.bind(c, cancel); } catch (Throwable ignored) { }
         }
         byte[] b = body.toString().getBytes(StandardCharsets.UTF_8);
         c.setDoOutput(true);
@@ -93,13 +183,15 @@ final class OpenAiStream {
                        所以错误体读不到时，退回「状态码 + 一句人话」，别把原始状态码
                        直接抛给用户（他看不懂，也不知道该改什么）。 */
                     String raw = "";
-                    try { raw = readAll(c.getErrorStream()); } catch (Exception ignored) { }
+                    try { raw = readAll(c.getErrorStream(), cancel); } catch (Exception ignored) { }
                     String msg = raw.isEmpty() ? httpHint(code) : extractError(raw, code);
                     throw new ApiException(code, msg);
                 }
-                String raw = readAll(c.getInputStream());
+                String raw = readAll(c.getInputStream(), cancel);
                 // 非流式回包：整段解析后当作一次增量吐出去
                 JSONObject one = new JSONObject(raw);
+                JSONObject usage = one.optJSONObject("usage");
+                if (usage != null) listener.onUsage(usage);
                 JSONObject msg = one.optJSONArray("choices") == null ? null
                         : one.getJSONArray("choices").optJSONObject(0);
                 JSONObject m = msg == null ? null : msg.optJSONObject("message");
@@ -116,9 +208,10 @@ final class OpenAiStream {
                 return fr;
             }
 
-            BufferedReader r = new BufferedReader(new InputStreamReader(c.getInputStream(), StandardCharsets.UTF_8));
+            InputStream stream = c.getInputStream();
+            LineReader lr = new LineReader(stream, cancel);
             String line;
-            while ((line = r.readLine()) != null) {
+            while ((line = lr.next()) != null) {
                 String s = line.trim();
                 if (s.isEmpty() || s.startsWith(":")) continue;      // 空行/注释心跳
                 if (!s.startsWith("data:")) continue;                // 只认 data 行
@@ -136,6 +229,10 @@ final class OpenAiStream {
                 }
 
                 JSONArray choices = o.optJSONArray("choices");
+                /* 用量帧没有 choices（include_usage 的收尾帧），以前在这里被丢掉，
+                   于是 API Key 模式永远只能按字符数估 token。先收用量再判断正文。 */
+                JSONObject usage = o.optJSONObject("usage");
+                if (usage != null) listener.onUsage(usage);
                 if (choices == null || choices.length() == 0) continue;
                 JSONObject ch = choices.optJSONObject(0);
                 if (ch == null) continue;
@@ -252,15 +349,93 @@ final class OpenAiStream {
         }
     }
 
-    private static String readAll(InputStream in) throws Exception {
+    private static String readAll(InputStream in, StreamCancel cancel) throws Exception {
         if (in == null) return "";
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         try {
+            long last = System.currentTimeMillis();
             byte[] buf = new byte[8192];
-            int n;
-            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+            while (true) {
+                if (cancel.isCancelled()) throw new java.io.IOException("aborted");
+                try {
+                    int n = in.read(buf);
+                    if (n < 0) break;
+                    if (n == 0) continue;
+                    out.write(buf, 0, n);
+                    last = System.currentTimeMillis();
+                } catch (java.net.SocketTimeoutException te) {
+                    /* 单次读超时只是「暂时没数据」：取消/整体空闲超时才真结束。 */
+                    if (cancel.isCancelled()) throw new java.io.IOException("aborted");
+                    if (System.currentTimeMillis() - last > READ_TIMEOUT) {
+                        throw new java.io.IOException("read timeout");
+                    }
+                }
+            }
         } finally { in.close(); }
         return out.toString("UTF-8");
+    }
+
+    /**
+     * 按行读 SSE，但把 socket 的读超时当时钟用。
+     *
+     * <p>为什么不用 BufferedReader：桌面 JDK 的阻塞 {@code read()} 不认外面的
+     * close / disconnect（实测会挂到上游发完），所以桌面把单次读压到 READ_POLL_MS
+     * 当轮询；安卓不受这个限制，用 180s 长读 + disconnect 取消（见 {@link StreamCancel}）。
+     * 半行数据存在自己的缓冲里，一次超时不会丢字。
+     */
+    private static final class LineReader {
+        private final InputStream in;
+        private final StreamCancel cancel;
+        private final byte[] buf = new byte[4096];
+        private int pos, len;
+        private final ByteArrayOutputStream line = new ByteArrayOutputStream();
+        private long lastData = System.currentTimeMillis();
+
+        LineReader(InputStream in, StreamCancel cancel) {
+            this.in = in;
+            this.cancel = cancel;
+        }
+
+        String next() throws java.io.IOException {
+            while (true) {
+                if (pos < len) {
+                    byte b = buf[pos++];
+                    if (b == '\n') {
+                        String s = line.toString("UTF-8");
+                        line.reset();
+                        return s;
+                    }
+                    line.write(b);
+                    continue;
+                }
+                if (cancel.isCancelled()) throw new java.io.IOException("aborted");
+                try {
+                    int n = in.read(buf, 0, buf.length);
+                    if (n < 0) {
+                        if (line.size() > 0) {
+                            String s = line.toString("UTF-8");
+                            line.reset();
+                            return s;
+                        }
+                        return null;
+                    }
+                    pos = 0;
+                    len = n;
+                    lastData = System.currentTimeMillis();
+                } catch (java.io.IOException ioe) {
+                    /* 取消时读会以 IOException 收场（disconnect 关连接）；先认标记，
+                       别把用户主动停止报成网络错误。 */
+                    if (cancel.isCancelled()) throw new java.io.IOException("aborted", ioe);
+                    if (ioe instanceof java.net.SocketTimeoutException) {
+                        if (System.currentTimeMillis() - lastData > READ_TIMEOUT) {
+                            throw new java.io.IOException("read timeout", ioe);
+                        }
+                        continue;   // 桌面轮询用：只是看一眼取消标记，接着等
+                    }
+                    throw ioe;
+                }
+            }
+        }
     }
 
     /** 把上游错误体翻成人话。OpenAI 风格是 {"error":{"message":...}}。 */

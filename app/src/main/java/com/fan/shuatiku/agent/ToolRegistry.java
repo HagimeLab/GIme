@@ -5,7 +5,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * 10 个工具的唯一定义处：名字、描述、严格 JSON Schema、前置条件、副作用、
+ * 12 个工具的唯一定义处：名字、描述、严格 JSON Schema、前置条件、副作用、
  * 幂等声明、错误类型和 MCP 的 readOnly/destructive 标注都在这里。
  *
  * <p>执行仍留在页面 JS（题库解析、落盘、渲染复用同一套），本类只输出 schema：
@@ -19,7 +19,7 @@ public final class ToolRegistry {
     /** MCP / loop 共用的固定顺序。改动顺序等于改 prompt，需同步回归。 */
     public static final String[] ORDER = {
             "list_banks", "import_bank", "list_questions", "write_explanations", "write_answers",
-            "create_plan", "update_plan", "delete_plan", "list_plans", "notify_phone"
+            "edit_questions", "ask_user", "create_plan", "update_plan", "delete_plan", "list_plans", "notify_phone"
     };
 
     private ToolRegistry() { }
@@ -43,6 +43,8 @@ public final class ToolRegistry {
         a.put(listQuestions());
         a.put(writeExplanations());
         a.put(writeAnswers());
+        a.put(editQuestions());
+        a.put(askUser());
         a.put(createPlan());
         a.put(updatePlan());
         a.put(deletePlan());
@@ -127,6 +129,53 @@ public final class ToolRegistry {
                 false, true, true, "重写题库文件里的答案",
                 new String[]{"题库存在", "用户明确要求修改", "题目可判分"},
                 new String[]{"BANK_NOT_FOUND", "ITEM_NOT_FOUND", "INVALID_ANSWER", "WRITE_FAILED"});
+    }
+
+    private static JSONObject editQuestions() {
+        JSONObject quest = emptyProps();
+        put(quest, "num", with(prop("integer", "题号，不填就接在这份题库最后"), "minimum", 1));
+        put(quest, "type", with(prop("string", "单选 single / 多选 multi / 判断 judge / 填空 fill / 解答 short"),
+                "enum", arr(new String[]{"single", "multi", "judge", "fill", "short"})));
+        put(quest, "stem", with(prop("string", "题干，不带题号和题型标记"), "minLength", 1));
+        put(quest, "options", arrayOf(prop("string", "选项正文，按顺序就是 A、B、C…"), "选项正文；判断题可省", 0));
+        put(quest, "answer", arrayOf(prop("string", "正确选项字母，如 A / C"), "客观题的正确选项字母数组", 0));
+        put(quest, "explain", prop("string", "解析，原文没有就留空"));
+        put(quest, "ref", prop("string", "主观题参考答案；客观题留空"));
+        JSONObject questSchema = schema(quest, new String[]{"type", "stem"});
+        JSONObject p = emptyProps();
+        put(p, "bank", with(prop("string", "题库 id 或显示名"), "minLength", 1));
+        put(p, "action", with(prop("string", "add 补进一道新题 / delete 删掉一道题"),
+                "enum", arr(new String[]{"add", "delete"})));
+        put(p, "id", with(prop("string", "delete 时必填：要删的题目 id（先用 list_questions 取）"), "minLength", 1));
+        put(p, "question", with(questSchema, "description", "add 时必填的新题；客观题要带答案与选项，缺了不收"));
+        put(p, "dryRun", prop("boolean", "只校验并返回变更预览，不写盘"));
+        return tool("edit_questions",
+                "在一个题库里删掉一道题，或补进一道新题。action=add 要 question" +
+                "（type / stem 必填，客观题的 answer 与 options 必须对得上，缺答案或缺选项的题不收、也不许自己编答案）；" +
+                "action=delete 要 id。" +
+                "删除会连带清掉这道题的做题记录、错题与收藏；同一道题重复添加会被拒。" +
+                "只在用户明确要求增删题目时调用。",
+                schema(p, new String[]{"bank", "action"}),
+                false, true, false, "重写题库文件：删掉一题或追加一题，并同步做题记录",
+                new String[]{"题库存在", "用户明确要求增删题目", "新增题完整（客观题有答案与选项）"},
+                new String[]{"BANK_NOT_FOUND", "ITEM_NOT_FOUND", "INVALID_QUESTION", "DUPLICATE", "WRITE_FAILED"});
+    }
+
+    private static JSONObject askUser() {
+        JSONObject p = emptyProps();
+        put(p, "question", with(prop("string", "要问用户的那一句话：写清在选什么，别把选项塞进问题里"),
+                "minLength", 1));
+        put(p, "options", arrayOf(with(prop("string", "一个可选项的行文，短一点"), "minLength", 1),
+                "给用户点的可选项 2-6 个；App 会自动在最后再补一个「自己写一个答案」", 1));
+        put(p, "header", prop("string", "弹窗标题，缺省「大肥鱼想问你」"));
+        put(p, "allowCustom", prop("boolean", "是否在最后留「自己写一个答案」，默认 true"));
+        return tool("ask_user",
+                "跑到一半需要用户拍板时问一句：底部升起弹窗，列出 options 让用户点，最后那项是「自己写一个答案」。" +
+                "一次只问一个问题；用户选完（或写完）才会继续往下做。" +
+                "问的必须是确实影响下一步的短问题，不要用它做寒暄或连着追问。",
+                schema(p, new String[]{"question"}),
+                true, false, false, "暂停当前回答，等用户在弹窗里选择/填写后继续",
+                new String[]{"需要用户决定才能继续"}, new String[]{"INVALID_ARGS", "NO_OPTIONS"});
     }
 
     private static JSONObject createPlan() {

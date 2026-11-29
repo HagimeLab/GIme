@@ -80,7 +80,7 @@ public final class AsrModels {
      *  Release `v1.1.8-models`；断点按卷计（已下好的卷不再重下），
      *  任一卷失败/校验不过自动降级下一条源，不弹错。
      *  2026-11-20 起：Gitee 首源 → 直链（GitHub Release 资产直出）→ GitHub 分块 API。 */
-    private static final boolean USE_GITEE_MODELS = true;
+    private static final boolean USE_GITEE_MODELS = !BuildConfig.DEBUG;
 
     /** 项目唯一的本地字幕模型。 */
     public static final String MODEL_ID = "xasr";
@@ -121,8 +121,8 @@ public final class AsrModels {
     private static final Model[] MODELS = {
             new Model(MODEL_ID, "本地字幕模型",
                     "X-ASR 中英语音识别模型经过自主量化 MatMul、Conv，以及 onnxsim 折叠动态 Shape",
-                    0L, 168586449L,
-                    "ffb6733dfbf8f0dee3cab678c1e42caf33853edc61f7c180b968a05df370f7d4",
+                    0L, 168507068L,
+                    "d092f1890f3e15c5d3d8b3da1c4d056fb3f9a18c79c6ab60cfa41ae9b0bb0a4d",
                     "gime-asr-xasr-1920ms-int8.zip",
                     new String[]{"encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"},
                     MODEL_URL)

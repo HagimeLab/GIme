@@ -212,6 +212,59 @@ public final class BridgeGuard {
         return null;
     }
 
+    /* ==================== 抖音收藏 ==================== */
+
+    /**
+     * 抖音作品 id / 收藏夹 id：纯数字，15..20 位。
+     * aweme_id 与 collects_id 都是 19 位左右的雪花 id；只认数字、卡长度，
+     * 挡住拼接也免得一个被污染的历史字符串进了上游请求路径。
+     */
+    static String dyId(String id) {
+        if (id == null || id.trim().isEmpty()) return "id 为空";
+        String s = id.trim();
+        if (s.length() < 1 || s.length() > 20) return "id 长度不对";
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') return "id 只能是数字";
+        }
+        return null;
+    }
+
+    /** 收藏翻页游标：0..Long.MAX，负数拒。上游 cursor 是毫秒级游标，非页码。 */
+    static String dyCursor(long cursor) {
+        if (cursor < 0) return "游标不能为负";
+        return null;
+    }
+
+    /** 合集 id：纯数字，≤ 30 位（mix_id 是雪花号量级；不设小上限以免换号段时误伤）。 */
+    static String mixId(String id) {
+        if (id == null || id.trim().isEmpty()) return "合集 id 为空";
+        String s = id.trim();
+        if (s.length() > 30) return "合集 id 太长";
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c < '0' || c > '9') return "合集 id 只能是数字";
+        }
+        return null;
+    }
+
+    /* ==================== 本地视频库 ==================== */
+
+    /**
+     * 本地视频 id：{@code lv} + 16 位小写 hex（{@link LocalVideoStore} 发号形状）。
+     * 钉死形状，免得被污染的历史字符串拼进文件路径或播放票。
+     */
+    static String lvId(String id) {
+        if (id == null || id.trim().isEmpty()) return "本地视频 id 为空";
+        String s = id.trim();
+        if (s.length() != 18 || s.charAt(0) != 'l' || s.charAt(1) != 'v') return "本地视频 id 形状不对";
+        for (int i = 2; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return "本地视频 id 含非法字符";
+        }
+        return null;
+    }
+
     /**
      * http(s) 地址的公共判定。
      *

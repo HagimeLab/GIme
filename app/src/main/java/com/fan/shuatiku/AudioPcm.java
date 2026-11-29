@@ -22,6 +22,38 @@ import java.nio.ShortBuffer;
  */
 public final class AudioPcm {
 
+    /** 诊断用：把某文件的轨道布局、能不能取到样本摊开成一行文本（字幕生成失败时落盘）。 */
+    public static String probe(File f) {
+        StringBuilder sb = new StringBuilder();
+        MediaExtractor ex = new MediaExtractor();
+        try {
+            ex.setDataSource(f.getAbsolutePath());
+            int n = ex.getTrackCount();
+            sb.append(" tracks=").append(n);
+            int aIdx = -1;
+            for (int i = 0; i < n; i++) {
+                MediaFormat mf = ex.getTrackFormat(i);
+                String mime = mf.containsKey(MediaFormat.KEY_MIME) ? mf.getString(MediaFormat.KEY_MIME) : "?";
+                sb.append(" [").append(i).append("]").append(mime);
+                if (mf.containsKey(MediaFormat.KEY_DURATION)) sb.append("/us=").append(mf.getLong(MediaFormat.KEY_DURATION));
+                if (mime != null && mime.startsWith("audio") && aIdx < 0) aIdx = i;
+            }
+            if (aIdx < 0) { sb.append(" no-audio-track"); return sb.toString(); }
+            ex.selectTrack(aIdx);
+            long t = ex.getSampleTime();
+            sb.append(" sel=").append(aIdx).append(" firstUs=").append(t);
+            int sz = -1;
+            try { ByteBuffer b = ByteBuffer.allocate(1 << 16); sz = ex.readSampleData(b, 0); } catch (Throwable tt) { sb.append(" readEx=").append(tt); }
+            sb.append(" readSize=").append(sz);
+            if (sz > 0) { long t2 = ex.getSampleTime(); sb.append(" afterReadUs=").append(t2); ex.advance(); sb.append(" advUs=").append(ex.getSampleTime()); }
+        } catch (Throwable t) {
+            sb.append(" probeEx=").append(t);
+        } finally {
+            try { ex.release(); } catch (Throwable ignored) { }
+        }
+        return sb.toString();
+    }
+
     public static final int OUT_RATE = 16000;
 
     public interface SegCb {
@@ -136,6 +168,160 @@ public final class AudioPcm {
         }
     }
 
+    /** 外部停止信号（暂停/取消）：解码线程每轮循环看一眼，及时收手。 */
+    public interface Stop {
+        boolean stop();
+    }
+
+    /** 顺序解码：整条音轨只建一次 MediaExtractor/MediaCodec，从头读到尾，按 segSec 切段回调。
+        <p>比 decodeSegments 省掉两笔开销：每段一次的 seekTo(PREVIOUS_SYNC)（会回退重复解码）
+        和解码器创建/配置（13 段就是 13 次）。段边界只做一次样本切分，时间轴严格连续。
+        <p>回调在调用线程（通常是解码线程）里执行，可阻塞——上层用它做预取队列。 */
+    public static void decodeStream(File f, int segSec, double fromSec, SegCb cb, DecodeCb dcb, Stop stop) throws Exception {
+        if (segSec <= 0) segSec = 300;
+        long durMs = durationMs(f);
+        if (durMs <= 0) {          /* 容器拿不到时长：退回旧路径，不猜断点 */
+            decodeSegments(f, segSec, fromSec, cb, dcb);
+            return;
+        }
+        double dur = durMs / 1000.0;
+        double start = Math.max(0, Math.min(fromSec, dur));
+        if (start >= dur - 0.05) return;
+
+        MediaExtractor ex = new MediaExtractor();
+        ex.setDataSource(f.getAbsolutePath());
+        int track = -1;
+        MediaFormat fmt = null;
+        for (int i = 0; i < ex.getTrackCount(); i++) {
+            MediaFormat mf = ex.getTrackFormat(i);
+            String mime = mf.getString(MediaFormat.KEY_MIME);
+            if (mime != null && mime.startsWith("audio/")) { track = i; fmt = mf; break; }
+        }
+        if (track < 0) { ex.release(); throw new IllegalStateException("没有音轨"); }
+        ex.selectTrack(track);
+
+        String mime = fmt.getString(MediaFormat.KEY_MIME);
+        int srcRate = fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE) ? fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) : 44100;
+        int channels = fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT) ? fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) : 2;
+
+        long startUs = (long) (start * 1e6);
+        /* 从头解的常见情况（fromSec=0）不要 seek：整段视频（抖音下载下来的是 h264+aac 的
+           mp4）里 seekTo(0, PREVIOUS_SYNC) 落在视频同步帧上，音频轨当场 getSampleTime()
+           回 -1，下面会静默 return —— 表现就是「下载 100%、进度停在 30%、然后变红」，
+           而且不抛异常、不留任何日志。 */
+        if (start > 0.05) ex.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
+        long firstUs = ex.getSampleTime();
+        if (firstUs < 0 && start > 0.05) {
+            /* 定位之后仍取不到样本：退回到从头读，宁可多解一点也别整集判失败 */
+            ex.seekTo(0, MediaExtractor.SEEK_TO_CLOSEST_SYNC);
+            firstUs = ex.getSampleTime();
+        }
+        /* 抖音这类「整段视频」容器里，音轨的样本时间在预读时经常还拿不到（回 -1），
+           但真正 readSampleData 是能出样本的。所以这里不把它当错误：先按未知处理，
+           读到第一个样本时再把 skip 校正过来。原来直接 return，等于抖音字幕永远解不出。 */
+        boolean skipPending = firstUs < 0;
+
+        MediaCodec codec = MediaCodec.createDecoderByType(mime);
+        codec.configure(fmt, null, null, 0);
+        codec.start();
+
+        Resampler rs = new Resampler(srcRate, channels);
+        int need = segSec * OUT_RATE;
+        int skip = skipPending ? 0 : (int) Math.round(Math.max(0.0, (startUs - firstUs) / 1e6) * OUT_RATE);
+        double segStart = start;
+        boolean inputDone = false, outputDone = false, stopped = false;
+        int idle = 0;
+        long lastDecReport = 0;
+        MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+
+        try {
+            while (!outputDone) {
+                if (stop != null && stop.stop()) { stopped = true; break; }
+                if (!inputDone) {
+                    int inIdx = codec.dequeueInputBuffer(10000);
+                    if (inIdx >= 0) {
+                        ByteBuffer ib = codec.getInputBuffer(inIdx);
+                        /* 能不能出样本只看 readSampleData；时间戳不能当判据 —— 抖音这些 mp4 的
+                           音轨首个样本时间戳是负的（AAC 编码器预滚 -161133µs），原来
+                           「sampleUs < 0 就发 EOS」等于第一帧就收工，整条轨一个字也解不出来。 */
+                        int size = ex.readSampleData(ib, 0);
+                        if (size < 0) {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                            inputDone = true;
+                        } else {
+                            long sampleUs = ex.getSampleTime();
+                            long ptsUs = sampleUs < 0 ? 0 : sampleUs;
+                            if (skipPending) {
+                                /* 第一个样本到手：现在才知道解出来的头在哪，把「多解出来的前段」补扣掉 */
+                                firstUs = ptsUs;
+                                skip = (int) Math.round(Math.max(0.0, (startUs - ptsUs) / 1e6) * OUT_RATE);
+                                skipPending = false;
+                            }
+                            codec.queueInputBuffer(inIdx, 0, size, ptsUs, 0);
+                            ex.advance();
+                            idle = 0;
+                        }
+                    }
+                }
+                int outIdx = codec.dequeueOutputBuffer(info, 10000);
+                if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    MediaFormat of = codec.getOutputFormat();
+                    if (of.containsKey(MediaFormat.KEY_SAMPLE_RATE)) srcRate = of.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                    if (of.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) channels = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
+                    rs = new Resampler(srcRate, channels);
+                    idle = 0;
+                } else if (outIdx >= 0) {
+                    ByteBuffer ob = codec.getOutputBuffer(outIdx);
+                    if (ob != null && info.size > 0) {
+                        ob.position(info.offset);
+                        ob.limit(info.offset + info.size);
+                        rs.push(ob);
+                        if (dcb != null && info.presentationTimeUs > 0) {
+                            long now = System.currentTimeMillis();
+                            if (now - lastDecReport >= 1200) {
+                                lastDecReport = now;
+                                dcb.onDecode(info.presentationTimeUs / 1e6);
+                            }
+                        }
+                    }
+                    boolean eos = (info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0;
+                    codec.releaseOutputBuffer(outIdx, false);
+                    idle = 0;
+                    /* 够一段就切出来交出去：调用方拿到就能立刻送识别，段边界不留解码尾巴 */
+                    while (rs.size() >= need) {
+                        if (!drainSkip(rs, skip)) { skip = 0; break; }
+                        skip = 0;
+                        float[] segPcm = rs.takeTop(need);
+                        if (stop != null && stop.stop()) { stopped = true; break; }
+                        cb.onSegment(segPcm, segStart);
+                        segStart += need / (double) OUT_RATE;
+                        if (stopped) break;
+                    }
+                    if (eos) outputDone = true;
+                } else if (inputDone && ++idle > 200) {
+                    break;
+                }
+            }
+            if (!stopped) {
+                if (skip > 0) { drainSkip(rs, skip); skip = 0; }
+                int rem = rs.size();
+                if (rem > 0) cb.onSegment(rs.takeTop(rem), segStart);
+            }
+        } finally {
+            try { codec.stop(); } catch (Throwable ignored) { }
+            try { codec.release(); } catch (Throwable ignored) { }
+            try { ex.release(); } catch (Throwable ignored) { }
+        }
+    }
+
+    /** 丢掉 seek 回退带来的多余样本；返回 true 表示已经丢够（或本来就不需要丢）。 */
+    private static boolean drainSkip(Resampler rs, int skip) {
+        if (skip <= 0) return true;
+        int n = Math.min(skip, rs.size());
+        rs.skip(n);
+        return n >= skip;
+    }
+
     /** 分段解码：长视频整条 PCM 会撑爆内存（92 分钟 ≈ 356MB float），按时间片解、解完就交出去。 */
     public static void decodeSegments(File f, int segSec, SegCb cb) throws Exception {
         decodeSegments(f, segSec, 0, cb);
@@ -185,8 +371,9 @@ public final class AudioPcm {
 
         long startUs = (long) (startSec * 1e6), endUs = (long) (endSec * 1e6);
         ex.seekTo(startUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC);
+        /* 首样本时间戳可能是负数（AAC 预滚），不能拿「< 0」当没有样本；真正读一次才知道。 */
         long firstUs = ex.getSampleTime();
-        if (firstUs < 0) { ex.release(); return new float[0]; }
+        boolean firstPending = firstUs < 0;
 
         MediaCodec codec = MediaCodec.createDecoderByType(mime);
         codec.configure(fmt, null, null, 0);
@@ -203,20 +390,17 @@ public final class AudioPcm {
                 int inIdx = codec.dequeueInputBuffer(10000);
                 if (inIdx >= 0) {
                     ByteBuffer ib = codec.getInputBuffer(inIdx);
-                    long sampleUs = ex.getSampleTime();
-                    if (sampleUs < 0 || sampleUs >= endUs) {
+                    int size = ex.readSampleData(ib, 0);
+                    long sampleUs = size < 0 ? -1 : ex.getSampleTime();
+                    long ptsUs = sampleUs < 0 ? 0 : sampleUs;
+                    if (firstPending && size >= 0) { firstUs = ptsUs; firstPending = false; }
+                    if (size < 0 || (sampleUs >= 0 && sampleUs >= endUs)) {
                         codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
                         inputDone = true;
                     } else {
-                        int size = ex.readSampleData(ib, 0);
-                        if (size < 0) {
-                            codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
-                            inputDone = true;
-                        } else {
-                            codec.queueInputBuffer(inIdx, 0, size, sampleUs, 0);
-                            ex.advance();
-                            idle = 0;
-                        }
+                        codec.queueInputBuffer(inIdx, 0, size, ptsUs, 0);
+                        ex.advance();
+                        idle = 0;
                     }
                 }
             }
@@ -305,7 +489,9 @@ public final class AudioPcm {
                         codec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
                         inputDone = true;
                     } else {
-                        codec.queueInputBuffer(inIdx, 0, size, ex.getSampleTime(), 0);
+                        /* 时间戳可能是负的（AAC 预滚），MediaCodec 只接受非负 PTS */
+                        long pts = ex.getSampleTime();
+                        codec.queueInputBuffer(inIdx, 0, size, pts < 0 ? 0 : pts, 0);
                         ex.advance();
                         idle = 0;
                     }
@@ -396,11 +582,30 @@ public final class AudioPcm {
 
         private void add(float v) {
             if (n == out.length) {
-                float[] g = new float[out.length + OUT_RATE * 60];
+                /* 一次翻倍：300s 段（4.8M 样本）只扩容 3 次，比每次 +60s 反复拷贝省得多 */
+                float[] g = new float[out.length * 2];
                 System.arraycopy(out, 0, g, 0, out.length);
                 out = g;
             }
             out[n++] = v;
+        }
+
+        int size() { return n; }
+
+        /** 丢掉开头 cnt 个样本（seek 回退的多余音频）。 */
+        void skip(int cnt) {
+            if (cnt <= 0) return;
+            if (cnt >= n) { n = 0; return; }
+            System.arraycopy(out, cnt, out, 0, n - cnt);
+            n -= cnt;
+        }
+
+        /** 取走开头 cnt 个样本，剩下的留在缓冲里接着攒。 */
+        float[] takeTop(int cnt) {
+            float[] r = new float[cnt];
+            System.arraycopy(out, 0, r, 0, cnt);
+            skip(cnt);
+            return r;
         }
 
         float[] finish() {

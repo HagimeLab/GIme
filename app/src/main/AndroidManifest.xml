@@ -26,7 +26,7 @@
         android:icon="@mipmap/ic_launcher"
         android:label="GIme"
         android:networkSecurityConfig="@xml/net_sec"
-        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        android:theme="@style/AppTheme">
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize"
@@ -59,6 +59,24 @@
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="*/*" />
+            </intent-filter>
+
+            <!-- 微信 / QQ 里视频「用其他应用打开」或分享 → 导入本地视频库。
+                 VIEW 显式声明 video/*，GIme 才会出现在视频的「打开方式」里；
+                 SEND 的 */* 已能接住分享，这里再给视频一个语义明确的入口标签。
+                 进来后由 startImport 按 MIME / 扩展名分流进 LocalVideoStore。 -->
+            <intent-filter android:label="导入本地视频">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="video/*" />
+            </intent-filter>
+            <intent-filter android:label="导入本地视频">
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="video/*" />
             </intent-filter>
         </activity>
 
@@ -101,6 +119,20 @@
             android:name=".BiliLoginActivity"
             android:exported="false"
             android:label="绑定哔哩哔哩"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name=".BiliLoginSheetActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:label="绑定哔哩哔哩"
+            android:theme="@style/DyLoginSheet"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name=".DouyinLoginActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:label="绑定抖音"
+            android:theme="@style/DyLoginSheet"
             android:windowSoftInputMode="adjustResize" />
     </application>
 

@@ -141,15 +141,29 @@ public final class DeepSeekClient {
     }
 
     /**
-     * 只截出「最新一轮」的消息，供复用上游会话时用。
+     * 只截出「最新一轮」的消息，供复用上游会话时用（保留全部 system）。
      *
      * <p>复用上游会话时历史由上游维护，若再把整段历史拍平发过去，模型会看到两遍。
-     * 这里保留：所有 system 消息（含本轮工具规则）+ 最后一条 user 及其之后的内容
+     * 这里保留：所有 system 消息 + 最后一条 user 及其之后的内容
      * （assistant 的工具调用轮次 + tool 结果）。
      *
      * <p>如果没有 user 消息（异常情况），退回整段，宁可重复也不要丢上下文。
      */
     static JSONArray latestTurn(JSONArray messages) {
+        return latestTurn(messages, false);
+    }
+
+    /**
+     * 只截出「最新一轮」，并可选择不再带上固定规则。
+     *
+     * <p>{@code dropRules=true} 用于复用会话且规则没变的场景：第一条 system 是
+     * 全部稳定规则 + OpenUI 签名，工具说明又在 prompt 最前面；这两块每轮重发
+     * 合计近 2 万字符，而它们早就在上游会话上下文里了。这里只丢第一条 system，
+     * 后面的可变上下文（当前题、方案、记忆、联网提示）仍照发。
+     *
+     * @param dropRules 是否丢掉第一条 system（固定规则）
+     */
+    static JSONArray latestTurn(JSONArray messages, boolean dropRules) {
         if (messages == null || messages.length() == 0) return new JSONArray();
         int lastUser = -1;
         for (int i = messages.length() - 1; i >= 0; i--) {
@@ -157,15 +171,62 @@ public final class DeepSeekClient {
             if (m != null && "user".equals(m.optString("role"))) { lastUser = i; break; }
         }
         if (lastUser < 0) return messages;
+        int rulesIdx = -1;
+        if (dropRules) {
+            for (int i = 0; i < messages.length(); i++) {
+                JSONObject m = messages.optJSONObject(i);
+                if (m != null && "system".equals(m.optString("role"))) { rulesIdx = i; break; }
+            }
+        }
         JSONArray out = new JSONArray();
         for (int i = 0; i < messages.length(); i++) {
             JSONObject m = messages.optJSONObject(i);
             if (m == null) continue;
             String role = m.optString("role");
-            if ("system".equals(role)) { out.put(m); continue; }
+            if ("system".equals(role)) {
+                if (i != rulesIdx) out.put(m);
+                continue;
+            }
             if (i >= lastUser) out.put(m);
         }
         return out;
+    }
+
+    /**
+     * 固定规则的指纹：第一条 system（稳定规则 + OpenUI 签名）+ 工具定义。
+     *
+     * <p>只拿来判断「这个上游会话还要不要再吃一遍规则」，不参与请求本身。
+     * 可变上下文（题目/方案/记忆/联网）故意不算进来，否则每问一句哈希都变，
+     * 规则又会被全量重发，省不下来。最后一轮页面不给 tools 时由调用方沿用
+     * 上一轮的指纹，不能把「少发工具」误判成规则变化。
+     */
+    static String rulesHash(JSONArray messages, JSONArray tools) {
+        String firstSystem = "";
+        if (messages != null) {
+            for (int i = 0; i < messages.length(); i++) {
+                JSONObject m = messages.optJSONObject(i);
+                if (m != null && "system".equals(m.optString("role"))) {
+                    firstSystem = extractText(m.opt("content"));
+                    break;
+                }
+            }
+        }
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+            md.update(firstSystem.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            md.update((byte) 0);
+            String t = tools == null ? "" : tools.toString();
+            md.update(t.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            byte[] d = md.digest();
+            StringBuilder b = new StringBuilder();
+            for (int i = 0; i < d.length && b.length() < 16; i++) {
+                b.append(String.format("%02x", d[i]));
+            }
+            return b.toString();
+        } catch (Exception e) {
+            /* 算法一定存在；真出意外就退化成「规则变了」，宁可多发也不让模型失忆。 */
+            return "nodigest-" + firstSystem.length() + "-" + (tools == null ? 0 : tools.length());
+        }
     }
 
     /** 解析结果：可见正文 + OpenAI 风格 tool_calls。 */

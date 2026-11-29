@@ -5,8 +5,19 @@
    动效：250ms cubic-bezier(0.16,1,0.3,1) 回弹，退出 200ms ease-in
    ============================================================ */
 * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-/* 安卓内核给点过的按钮画一圈系统橙焦点环，破坏黑白灰；触屏没有键盘导航，直接去掉 */
-button:focus, input:focus { outline: none; }
+/* 触屏没有键盘导航，去掉系统橙焦点环；但键盘/外接键盘仍要能看见焦点：
+   :focus-visible 只在键盘导航时出现，不破坏触屏观感。 */
+:focus { outline: none; }
+/* 上面那条必须是裸 :focus，不能只写 :focus-visible。Android 11 这类老 WebView 压根没有
+   :focus-visible（matches(':focus-visible') 直接抛错），UA 样式的 :focus { outline: auto }
+   于是照常生效，还带着 ROM 主题色（这台机器是 rgb(229,151,0) 琥珀）。弹层 #chat 是
+   tabindex="-1"、一打开就 focus() 自己，结果整块弹层贴了一圈橙框——点哪都以为是点击给的。
+   作者样式优先于 UA 样式，裸 :focus 一条就压得住；键盘导航靠下面的 :focus-visible 抬回来
+   （优先级 0,1,1 > 0,1,0，新 WebView 上灰色描边照旧）。 */
+button:focus-visible, input:focus-visible, textarea:focus-visible,
+select:focus-visible, summary:focus-visible, a:focus-visible, [tabindex]:focus-visible {
+  outline: 2px solid var(--ink-2); outline-offset: 2px; border-radius: 6px;
+}
 /* 全屏 App 不画滚动条：滚动位置不靠它，截图里那条灰线反而像渲染残影 */
 html { scrollbar-width: none; }
 html::-webkit-scrollbar, .chat-list::-webkit-scrollbar { display: none; }
@@ -200,10 +211,6 @@ svg { display: block; }
 .cats-toggle:active { background: var(--surface); }
 .cats-toggle .ar { margin-left: 3px; transition: transform .3s var(--ease); }
 .cats-toggle[aria-expanded="false"] .ar { transform: rotate(-90deg); }
-@media (prefers-reduced-motion: reduce) {
-  .cat, .cats-fold, .cats-fold .cats, .cats-toggle .ar,
-  .fold, .fold-head .ar, .swipe > .card, .swipe > .task { transition: none; }
-}
 
 .task { display: flex; align-items: center; width: 100%; padding: 15px 18px; margin-bottom: 12px;
         border-radius: var(--r-in); background: var(--surface); border: 1px solid var(--line); text-align: left; }
@@ -324,6 +331,15 @@ button.rec:active { opacity: .62; }
 
 .q-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch;
           padding: 20px 22px calc(var(--sb) + 130px); }
+/* ---------- 换题转场 ----------
+   旧题面在换的瞬间被拍成一张静态快照贴回原位（.q-ghost，尺寸/内边距与 .q-body 一致），
+   它自己滑走并淡出；新题面已经渲染在下面，于是看到的是"旧页从卡下抽走、新页从来的方向顶上来"。
+   为什么不用两块实时 DOM 并排：题面里的折叠块、文本框都有状态，复制一份会跑两套，
+   快照是一次性静态图，没有第二份状态可言。 */
+.q-ghost { position: absolute; z-index: 5; overflow: hidden; pointer-events: none;
+           background: var(--paper); will-change: transform, opacity; }
+.q-ghost .q-ghost-in { padding: 20px 22px calc(var(--sb) + 130px); }
+.q-ghost * { animation: none !important; transition: none !important; }
 .stem-card { padding: 22px; border-radius: var(--r-card); background: var(--raise); box-shadow: var(--sh); }
 .stem-card .tagrow { margin-bottom: 12px; }
 .tag { display: inline-block; padding: 4px 11px; border-radius: 999px; background: var(--surface);
@@ -338,6 +354,11 @@ button.rec:active { opacity: .62; }
 .opt { display: flex; align-items: center; width: 100%; padding: 17px 18px; margin-bottom: 13px;
        border-radius: var(--r-in); background: var(--raise); box-shadow: var(--sh-sm); text-align: left;
        font-size: .9375rem; }
+/* 判分揭示：黑底 ✓ / 虚框 ✕ 是"同一张卡换了身衣服"，不该瞬间硬切 */
+.opt { transition: background-color .22s var(--ease), border-color .22s var(--ease),
+                   box-shadow .22s var(--ease), color .22s var(--ease), opacity .22s var(--ease); }
+.opt.right .m, .opt.wrong .m { animation: markIn .3s var(--ease) both; }
+@keyframes markIn { from { transform: scale(.4); opacity: 0; } to { transform: scale(1); opacity: 1; } }
 .opt:active { box-shadow: var(--sink); }
 .opt .k { flex: 0 0 28px; font-weight: 800; color: var(--ink-2); }
 .opt .v { flex: 1; line-height: 1.65; -webkit-user-select: text; user-select: text; }
@@ -391,7 +412,7 @@ button.rec:active { opacity: .62; }
 .verdict .tx { flex: 1; }
 .verdict .tx b { display: block; font-size: 1.125rem; font-weight: 800; letter-spacing: 1px; }
 .verdict .tx i { display: block; font-style: normal; font-size: .75rem; opacity: .72; margin-top: 2px; }
-@keyframes pop { from { transform: scale(.92); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+@keyframes pop { from { transform: translateY(12px) scale(.94); opacity: 0; } to { transform: translateY(0) scale(1); opacity: 1; } }
 @keyframes shake { 10%,90% { transform: translateX(-3px); } 20%,80% { transform: translateX(5px); }
                    30%,50%,70% { transform: translateX(-8px); } 40%,60% { transform: translateX(8px); } }
 .shake { animation: shake .45s both; }
@@ -546,7 +567,6 @@ button.rec:active { opacity: .62; }
 .msg .bubble.typing { color: var(--ink-2); }
 .msg .bubble .ub-file { display: block; margin-top: 6px; font-size: .6875rem; opacity: .72; }
 .chat-hero .chat-file { margin: 0 0 10px; width: 100%; }
-.msg .bubble.typing .wlist { display: block; margin-top: 7px; font-size: .8125rem; line-height: 1.7; }
 .msg .bubble.typing .wlist i { font-style: normal; margin-right: 7px; }
 .msg .bubble.typing .wlist i.ok { color: var(--ink-2); }
 .msg .bubble.typing .wlist i.err { color: #D14343; }
@@ -554,6 +574,10 @@ button.rec:active { opacity: .62; }
 .msg .bubble.typing .spin { display: inline-block; width: 12px; height: 12px; margin-right: 8px;
   border: 2px solid var(--ink-3); border-top-color: transparent; border-radius: 50%;
   vertical-align: -1px; animation: spin .8s linear infinite; }
+/* 当前动作：只一行，说明正在查哪个库/写哪道题；失败时打叉标红并留到下一次动作 */
+.msg .bubble.typing .lw-act { display: block; margin: 3px 0 0 20px; font-size: .75rem;
+  line-height: 1.5; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.msg .bubble.typing .lw-act.bad { color: #D14343; }
 @keyframes spin { to { transform: rotate(360deg); } }
 /* 大肥鱼正文的 Markdown：只作用于 .md，思考链与用户消息不受影响 */
 .md p { margin: 0 0 8px; }
@@ -598,7 +622,7 @@ button.rec:active { opacity: .62; }
 .think > summary::-webkit-details-marker { display: none; }
 .think > summary::before { content: "▸ "; }
 .think[open] > summary::before { content: "▾ "; }
-.think-body { margin-top: 8px; padding: 10px 12px; border-radius: 10px; background: var(--raise);
+.think-body, .rt-body { margin-top: 8px; padding: 10px 12px; border-radius: 10px; background: var(--raise);
               max-height: 190px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; }
 .think-body::-webkit-scrollbar { display: none; }
 .chat-note { margin: 8px 4px; text-align: center; font-size: .75rem; color: var(--ink-2); }
@@ -879,6 +903,8 @@ button.rec:active { opacity: .62; }
 .bili-item .bili-rt { flex: 0 0 20px; text-align: right; color: var(--ink-3); }
 .bili-off { opacity: .55; }
 .bili-more { padding: 16px 0; text-align: center; font-size: .8125rem; color: var(--ink-2); }
+/* 合集自动翻页时的进度行：只是状态，不吃点击，也别让它看起来像个按钮 */
+.bili-more.dy-epmore { color: var(--ink-3); pointer-events: none; }
 .bili-player { margin: 6px 0 14px; position: relative; }
 /* 内嵌态：视频高度必须留在「视口 - 悬浮导航」之内，否则 16:9 按宽度算出来的高度会超出视口，
    底部的控制条正好被 .tabs 盖住（实测 800x360 视口下视频高 425，超出 69px）。
@@ -1046,6 +1072,10 @@ button.rec:active { opacity: .62; }
   50% { transform: scaleY(1); }
 }
 .sp-run-lbl { flex: 1 1 auto; min-width: 0; font-size: .75rem; color: var(--ink-2); }
+/* 来源标签：说明这一轮的百分比为什么不是从 0 起（已缓存音频 / 断点续跑） */
+.sp-run-tag { flex: 0 0 auto; margin-left: 6px; padding: 1px 6px; border-radius: 6px;
+  font-size: .625rem; color: var(--ink-2); background: var(--pill-bg);
+  border: 1px solid var(--line); white-space: nowrap; }
 .sp-run-p { display: none; }                 /* 旧层的百分比节点：这版改由大数字承担 */
 .sp-run-pn { flex: 0 0 auto; margin-left: 8px; font-size: .6875rem;
   color: var(--ink-3); font-variant-numeric: tabular-nums; }
@@ -1195,6 +1225,11 @@ button.rec:active { opacity: .62; }
   animation: epAllPulse .9s ease-in-out infinite; }
 @keyframes epAllPulse { 0%, 100% { opacity: .3; } 50% { opacity: 1; } }
 .bili-pages.off { display: none; }
+/* 合集作品列表页的「选集」卡：这一页上面没有标题/时长那段 meta，
+   原来的 .card.pad（22px 四周）+ .bili-eptog（16px 上外边距）会留出一条空带，
+   所以这里把上下内边距收掉、折叠头贴着卡边排。 */
+.dy-epcard { padding: 0 22px 12px; }
+.dy-epcard .bili-eptog { width: 100%; margin: 0; padding: 14px 2px 11px; border-top: 0; }
 /* 字幕设置：本地 / 官方二选一 */
 .bili-ctl { position: absolute; left: 0; right: 0; bottom: 0; display: flex; align-items: center;
             height: 46px; padding: 0 8px; border-radius: 0 0 12px 12px; color: #fff;
@@ -1228,10 +1263,12 @@ button.rec:active { opacity: .62; }
 #tab-video.bili-full .bili-body { padding: 0; }
 #tab-video.bili-full .bili-player { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh;
                                    margin: 0; background: #000; z-index: 1201; display: block; }
-/* 全屏时画面铺满整个手机屏幕：cover 裁掉多出来的边，不留黑边（contain 会留左右黑边） */
+/* 全屏时画面完整铺在屏幕里：contain 保证整幅画面都在（多出的地方留黑），
+   原来写 cover 会按高度放大、把画面上下/左右裁掉——真机上就是「视频被放太大，
+   底部一截看不见」。 */
 #tab-video.bili-full .bili-player video { position: absolute; top: 0; left: 0;
                                          width: 100%; height: 100%; border-radius: 0;
-                                         background: #000; object-fit: cover;
+                                         background: #000; object-fit: contain;
                                          max-height: none; }
 /* 控制条浮在画面底部（渐变半透明），不再单独占一条，保证画面真·满屏 */
 #tab-video.bili-full .bili-ctl { position: absolute; left: 0; right: 0; bottom: 0;
@@ -1293,6 +1330,31 @@ button.rec:active { opacity: .62; }
            overflow: hidden; }
 .bili-vmain small { display: block; font-size: .6875rem; color: var(--ink-3); margin-top: 6px;
                     overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 抖音来源的两栏切换（收藏夹 / 合集）：小号胶囊，压在列表上方 */
+.dy-seg { display: flex; gap: 6px; margin: 0 0 14px; }
+.dy-seg button { border: 1px solid var(--line); background: transparent; color: var(--ink-2);
+                 border-radius: 999px; padding: 7px 16px; font-size: .75rem; line-height: 1.2;
+                 transition: background .15s, color .15s, border-color .15s; }
+.dy-seg button.on { background: var(--ink); color: var(--paper); border-color: var(--ink); }
+/* 合集卡的封面：与收藏夹徽标同尺寸，方形圆角 */
+.bili-fcover { flex: 0 0 auto; width: 40px; height: 40px; border-radius: 10px;
+               object-fit: cover; background: var(--surface); }
+/* 本地视频卡的删除钮：两步确认（第一下变「确认?」），不挤占标题宽度 */
+.lv-del { flex: 0 0 auto; align-self: center; margin-left: 8px; border: 1px solid var(--line);
+          background: transparent; color: var(--ink-3); font-size: .6875rem; line-height: 1;
+          border-radius: 999px; padding: 6px 10px; transition: color .15s, border-color .15s, background .15s; }
+.lv-del.arm { color: #e5484d; border-color: #e5484d; background: rgba(229,72,77,.08); }
+/* 本地列表行的字幕行：百分比 + 「缓存 / 取消 / 重试」胶囊，放在主列底部。
+   右侧那一列留给「删除」——两个胶囊都挤到行尾，标题会被压成一行两个字。
+   字号/颜色跟选集行的 .ep-act 对齐，同一件事看起来得是同一个东西。 */
+.lv-subline { display: flex; align-items: center; margin-top: 8px; }
+.lv-subline .ep-pct { font-size: .6875rem; color: var(--ink-3);
+                      font-variant-numeric: tabular-nums; white-space: nowrap; }
+.lv-subline .ep-act { margin-left: 8px; padding: 4px 10px; border-radius: 999px;
+                      border: 1px solid var(--line); font-size: .6875rem; line-height: 1.2;
+                      color: var(--ink-2); white-space: nowrap; }
+.lv-subline .ep-act:active { background: var(--surface); }
+.bili-v.pg-run .ep-pct { color: var(--ink); }
 .bili-chips { display: flex; flex-wrap: wrap; margin-top: 8px; }
 .bili-chip { font-size: .6875rem; color: var(--ink-2); background: var(--surface);
              border-radius: 999px; padding: 3px 10px; margin: 0 6px 4px 0;
@@ -1717,9 +1779,6 @@ html.swap, html.swap * { transition: none !important; }
 .oui-skel i:nth-child(4) { width: 74%; }
 .oui-skel i:nth-child(n + 5) { width: 50%; }
 @keyframes ouiSkel { 0%, 100% { opacity: .55; } 50% { opacity: 1; } }
-@media (prefers-reduced-motion: reduce) {
-  .oui-skel i { animation: none; }
-}
 
 .oui-metric {
   padding: 2px 14px 2px 0;
@@ -2201,10 +2260,27 @@ html.swap, html.swap * { transition: none !important; }
 .oui-tap:not(.oui-tap-line) { padding-right: 16px; }
 .oui-tap:not(.oui-tap-line)::after { content: "›"; position: absolute; right: 2px; top: 50%;
                                     transform: translateY(-50%); color: var(--ink-3); }
-/* 卡片本体一击展开浮窗（热区是整张卡），右上角给个把手，别让它是个隐形操作 */
+/* 卡片本体一击展开浮窗（热区是整张卡），右上角给个把手，别让它是个隐形操作。
+   内联在正文里的讲解组件（.oui-inline）不浮窗，把手一并去掉。 */
 .oui-card-t::after, .oui > .oui-stack > .oui-title:first-child::after {
   content: "⤢"; float: right; margin-left: 8px; color: var(--ink-3); font-size: .85em; font-weight: 400;
 }
+.oui-inline .oui-card-t::after,
+.oui-inline > .oui-stack > .oui-title:first-child::after { content: none; }
+
+/* ---- 组件内联在回答正文里（字形结合表达）----
+   不再自带一层卡框：外面已经是回答卡，组件只保留内容本身，
+   用一条淡底 + 细分隔把它和上下文字区分开，宽表格/图表在原位横滑。 */
+.bubble .oui-slot { margin: 10px 0; }
+.bubble .oui-slot > .oui {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: none;
+}
+/* 内联组件不再显示「可点开」的按压反馈 */
+.bubble .oui-slot > .oui:active { border-color: var(--line); }
 
 /* 触点：按钮原来实测只有 37px 高，低于 App 自己的 44px 标准（快捷发送就靠它，
    点不准就发到隔壁那颗上）。 */
@@ -2244,6 +2320,18 @@ html.swap, html.swap * { transition: none !important; }
 .pick-t {
   flex: 1 1 auto;
   min-width: 0;
+}
+
+/* 弹窗里的问题本体：一整块浅底，长问题也能换行，不用虚线框（虚线在这套 UI 里是「提示」的意思） */
+.ask-q { margin: 0 0 14px; padding: 14px 16px; border-radius: 14px; background: var(--raise);
+         font-size: .9375rem; line-height: 1.55; white-space: pre-wrap; }
+
+/* 弹窗里「自己写一个答案」那一项：标题一行、说明一行，跟上面的纯选项区分开 */
+.pick-opt.pick-write { align-items: flex-start; }
+
+.pick-lead {
+  display: block;
+  font-weight: 600;
 }
 
 .pick-ok {
@@ -2646,11 +2734,13 @@ button.stat-cell:active { background: var(--surface); }
   color: var(--ink-2); margin-bottom: 8px; }
 .stat-prog .lab b { color: var(--ink); font-weight: 700; }
 
-/* --- m02804 ② 全屏横屏：控制条按钮放大、间距拉开 -------------------------------
-   真机横屏屏幕更宽、手指更粗，28px 圆钮与 6px 间距过密；只在 .bili-full 态放大，
-   内嵌播放页保持 28px/6px 不变。m03116 ① 画面改 object-fit:cover 铺满整屏（不再 contain 留左右大黑边，也不再为控制条扣掉一条高度）；控制条本是半透明浮层，压在画面底部即可透出视频。② 圆钮 36→40px、行/组间距 12→20px、右侧信息留白 16→24px。 */
+/* m03116 ① 曾经把画面改成 object-fit:cover 铺满整屏（想消掉左右黑边）。
+   真机上 cover 会按容器比例把 16:9 的画面纵向放大、上下裁掉一截
+   （用户反馈"全屏视频被过度放大、视频下方一块看不到"）——已改回 contain：
+   整幅画面都在，多出来的边留黑。控制条仍是半透明浮层，压在画面底部。
+   ② 圆钮 36→40px、行/组间距 12→20px、右侧信息留白 16→24px。 */
 #tab-video.bili-full .bili-ctl { height: 80px; padding: 6px 28px 10px; }
-#tab-video.bili-full .bili-player video { width: 100%; height: 100%; object-fit: cover; max-height: none; }
+#tab-video.bili-full .bili-player video { width: 100%; height: 100%; object-fit: contain; max-height: none; }
 #tab-video.bili-full .bili-pause-layer { bottom: 0; }
 #tab-video.bili-full .bili-ctl.progress-v2 .bili-cb-row { flex: 0 0 40px; height: 40px; gap: 20px; }
 #tab-video.bili-full .bili-ctl.progress-v2 .bili-cb-group { gap: 20px; }
@@ -2667,6 +2757,22 @@ button.stat-cell:active { background: var(--surface); }
   border: 3px solid rgba(255,255,255,.26); border-top-color: #fff;
   animation: biliSpin .8s linear infinite; }
 @keyframes biliSpin { to { transform: rotate(360deg); } }
+
+/* 播放失败终态：盖在画面上，给原因和两个出口（重试 / 返回列表） */
+.bili-fail { position: absolute; top: 0; left: 0; right: 0; bottom: 0; display: none;
+  flex-direction: column; align-items: center; justify-content: center; gap: 10px;
+  z-index: 1260; text-align: center; padding: 24px 28px; box-sizing: border-box;
+  background: rgba(10,10,12,.92); }
+.bili-fail.show { display: flex; }
+.bili-fail .bf-ic { width: 42px; height: 42px; display: grid; place-items: center;
+  border-radius: 50%; border: 1px solid rgba(255,255,255,.18); color: var(--ink-2); }
+.bili-fail .bf-ic .ico { width: 22px; height: 22px; }
+.bili-fail b { font-size: .95rem; font-weight: 600; letter-spacing: .01em; }
+.bili-fail em { font-size: .78rem; font-style: normal; color: var(--ink-3); line-height: 1.6; max-width: 19em; }
+.bili-fail .bf-btns { display: flex; gap: 10px; margin-top: 6px; }
+.bili-fail .bili-btn { padding: 8px 20px; font-size: .8rem; }
+.bili-fail .bf-ghost { background: transparent; border: 1px solid rgba(255,255,255,.2); color: var(--ink-2); }
+#tab-video.bili-full .bili-fail { bottom: 80px; }
 
 /* 音量 HUD：全屏右侧 1/4 上下滑时显示（竖向，贴右），3s 自动隐藏 */
 .bili-vol { position: absolute; right: 22px; top: 50%; transform: translateY(-50%) translateX(8px);
@@ -2827,7 +2933,6 @@ button.stat-cell:active { background: var(--surface); }
 .gi-part.ok { background: var(--ink); }
 .gi-ring { position: absolute; left: 0; top: 0; width: 60px; height: 60px; border-radius: 50%;
   border: 2px solid var(--ink); opacity: 0; will-change: transform, opacity; }
-
 
 /* ============================================================================
    导入题库界面（openImport 重做）
@@ -3553,9 +3658,6 @@ button.stat-cell:active { background: var(--surface); }
   100% { transform: scaleX(1);   opacity: .55; }
 }
 .sheet.chat.tick .handle::after { animation: detent-tick .36s var(--ease); }
-@media (prefers-reduced-motion: reduce) {
-  .sheet.chat.tick .handle::after { animation: none; }
-}
 
 /* ============================================================================
    v3.2：底栏收口 + 题型卡重排
@@ -3655,6 +3757,9 @@ button.stat-cell:active { background: var(--surface); }
 #tab-video.bili-full .bili-topbar { transition: opacity .22s var(--ease), transform .22s var(--ease); }
 /* 选集抽屉从右滑进来（它是 absolute 覆盖层，不给 display 加过渡，只能靠入场动画） */
 .bili-epdrawer.on { animation: drawerIn .26s var(--ease); }
+/* 收回时先滑出去再撤 .on（close 里等 190ms），不然 display:none 一落就硬消失 */
+.bili-epdrawer.out { animation: drawerOut .19s cubic-bezier(.4,0,1,1) both; }
+@keyframes drawerOut { from { opacity: 1; transform: none; } to { opacity: .55; transform: translateX(100%); } }
 .bili-epdrawer .epd-item { transition: background .16s var(--ease), border-color .16s var(--ease); }
 .bili-epdrawer .epd-item:active { background: rgba(255,255,255,.1); }
 
@@ -3888,6 +3993,52 @@ button.stat-cell:active { background: var(--surface); }
 /* 副标题缩进到与标题文字左对齐 */
 .sp-q-sub { padding-left: 34px; }
 
+/* ========== 排队清单分组卡 ==========
+   同一合集/同一部多 P 视频不再一集一张卡：一组一张，组头写合集名 + 集数，
+   组里列选集。单条（没有合集也没有多 P）仍走上面的 .sp-q-card。 */
+.sp-qg { margin-bottom: 8px; border-radius: 14px; overflow: hidden;
+  background: var(--raise); border: 1px solid var(--line); }
+.sp-qg-hd { display: flex; align-items: center; padding: 13px 14px; }
+.sp-qg-hd:active { background: rgba(127, 127, 127, .06); }
+.sp-qg-ic { flex: 0 0 auto; width: 30px; height: 30px; margin-right: 10px; border-radius: 9px;
+  display: flex; align-items: center; justify-content: center;
+  background: var(--pill-bg); color: var(--ink-2);
+  font-size: .75rem; font-style: normal; font-weight: 700; letter-spacing: 0; }
+.sp-qg-l { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; }
+.sp-qg-l b { font-size: .9375rem; font-weight: 600; color: var(--ink);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sp-qg-l small { margin-top: 3px; font-size: .6875rem; color: var(--ink-3);
+  font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; }
+.sp-qg-c { flex: 0 0 auto; margin-left: 8px; font-size: .75rem; color: var(--ink-3);
+  font-variant-numeric: tabular-nums; }
+.sp-qg-arw { flex: 0 0 auto; width: 18px; margin-left: 4px; text-align: center;
+  font-style: normal; font-size: 1rem; color: var(--ink-3);
+  transition: transform .2s var(--ease); }
+.sp-qg.open .sp-qg-arw { transform: rotate(90deg); }
+.sp-qg-bd { display: none; border-top: 1px solid var(--line); }
+.sp-qg.open .sp-qg-bd { display: block; }
+.sp-qg-ep { display: flex; align-items: center; padding: 9px 14px; }
+.sp-qg-ep:active { background: rgba(127, 127, 127, .06); }
+.sp-qg-ep em { flex: 0 0 auto; width: 34px; font-style: normal; font-size: .6875rem;
+  color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.sp-qg-ep span { flex: 1 1 auto; min-width: 0; font-size: .8125rem; color: var(--ink);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sp-qg-p { flex: 0 0 auto; margin-left: 8px; font-style: normal; font-size: .6875rem;
+  color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.sp-qg-x { flex: 0 0 auto; width: 22px; height: 22px; margin-left: 10px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  font-style: normal; font-size: .6875rem; color: var(--ink-3); background: var(--pill-bg); }
+.sp-qg-x:active { color: var(--ink); background: rgba(127, 127, 127, .22); }
+.sp-qg-ft { display: flex; padding: 6px 12px 12px; }
+.sp-qg-ft i { flex: 1 1 0; height: 34px; border-radius: 11px;
+  display: flex; align-items: center; justify-content: center;
+  font-style: normal; font-size: .75rem; font-weight: 600; }
+.sp-qg-ft i:first-child { margin-right: 8px; background: var(--ink); color: var(--paper); }
+.sp-qg-ft i:last-child { background: rgba(127, 127, 127, .14); color: var(--ink-2);
+  box-shadow: inset 0 0 0 1px var(--line); }
+.sp-qg-ft i:active { opacity: .86; }
+
 /* ========== 第 37 轮：无数据空态重做 ========== */
 /* 首页「近期刷题 / 最近观看」空态：原来是一行灰字塞在灰卡里，看着像灰胶囊 / 输入框，
    也只是一个占位符。改成 图标 + 一句结论 + 一句"这里会出现什么" + 右侧下一步，
@@ -3964,4 +4115,131 @@ button.stat-cell:active { background: var(--surface); }
   0%   { transform: scale(1); }
   40%  { transform: scale(1.14); }
   100% { transform: scale(1); }
+}
+
+/* --- 播放设置：全屏顶部条的三横线按钮 + 底部设置弹层 -------------------------
+   按钮放在「选集」药丸左边（用户给的位置），只在全屏态出现；
+   弹层挂 body、竖屏正立（全屏那一层整体旋转了 90°，放里面字会躺着）。 */
+#tab-video.bili-full .bili-setbtn { flex: 0 0 auto; width: 36px; height: 36px; padding: 0;
+  display: flex; align-items: center; justify-content: center; border: 0; border-radius: 50%;
+  background: rgba(0,0,0,.42); color: #fff; pointer-events: auto; }
+#tab-video.bili-full .bili-setbtn i { display: block; width: 15px; height: 2px; border-radius: 2px;
+  background: currentColor; box-shadow: 0 -5px 0 currentColor, 0 5px 0 currentColor; }
+#tab-video.bili-full .bili-setbtn:active { background: rgba(255,255,255,.26); }
+
+/* 弹层：全屏态挂在播放器旋转层里（infs），跟着视频一起转 —— 横屏看时面板是正的、
+   从画面底部滑出；非全屏才挂 body 做竖屏底部弹层。两个形态共用同一套内胆。 */
+/* 遮罩显式用 left/top + 100% 撑满：inset:0 在这台 WebView 的旋转层里算出来是 0×0，
+   遮罩看不见（面板打开时画面不变暗、点外面也关不掉）。 */
+.bili-setmask { position: fixed; left: 0; top: 0; width: 100%; height: 100%; z-index: 1390;
+  background: rgba(0,0,0,0); display: none; transition: background-color .2s linear; }
+.bili-setmask.open { display: block; }
+.bili-setmask.show { background: rgba(0,0,0,.56); }
+.bili-setmask.infs { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
+
+.bili-setmenu { position: fixed; left: 50%; bottom: 0; z-index: 1391; display: none;
+  box-sizing: border-box; width: min(94vw, 408px);
+  padding: 16px 18px calc(18px + var(--sb, 0px));
+  border-radius: 22px 22px 0 0; background: #17181b; color: #fff;
+  box-shadow: 0 -14px 44px rgba(0,0,0,.55);
+  transform: translateX(-50%) translateY(102%); opacity: .6;
+  transition: transform .2s ease-in, opacity .18s linear; }
+.bili-setmenu.open { display: block; }
+.bili-setmenu.show { transform: translateX(-50%) translateY(0); opacity: 1;
+  transition: transform .25s cubic-bezier(.16,1,.3,1), opacity .2s linear; }
+/* 全屏横屏：视觉右侧浮起的卡片，从右边滑入（本地 x 大端 = 视觉右侧）。
+   上下各留 26px，卡片不贴边、不压满整条边，避免"盖住视频一半"的突兀感。 */
+.bili-setmenu.infs { position: absolute; left: auto; right: 10px; top: 26px; bottom: 26px;
+  width: 278px; border-radius: 18px; padding: 10px 12px;
+  overflow-y: auto; -webkit-overflow-scrolling: touch;
+  transform: translateX(102%); opacity: 1;
+  transition: transform .2s ease-in; }
+.bili-setmenu.infs.show { transform: translateX(0);
+  transition: transform .25s cubic-bezier(.16,1,.3,1); }
+/* 横屏卡片比竖屏弹层空间紧，内距和行高压一档，三组刚好装下不裁切 */
+.bili-setmenu.infs .set-head b { font-size: .9375rem; }
+.bili-setmenu.infs .set-x { width: 28px; height: 28px; font-size: 15px; }
+.bili-setmenu.infs .set-lab { margin: 10px 2px 6px; font-size: .71875rem; }
+.bili-setmenu.infs .set-row { gap: 8px; }
+.bili-setmenu.infs .set-c { height: 36px; border-radius: 10px; font-size: .8125rem; }
+
+.set-head { display: flex; align-items: center; justify-content: space-between; }
+.set-head b { font-size: 1rem; font-weight: 700; letter-spacing: .01em; }
+.set-x { width: 32px; height: 32px; padding: 0; border: 0; border-radius: 50%;
+  background: rgba(255,255,255,.12); color: #fff; font-size: 16px; line-height: 1;
+  transition: transform .22s cubic-bezier(.16,1,.3,1), background .18s linear; }
+.set-x:active { transform: rotate(90deg) scale(.9); background: rgba(255,255,255,.26); }
+.set-lab { margin: 16px 2px 9px; font-size: .78125rem; color: rgba(255,255,255,.55); }
+.set-row { display: grid; grid-template-columns: repeat(2, 1fr); gap: 9px; }
+.set-row.three { grid-template-columns: repeat(3, 1fr); }
+.set-c { height: 46px; padding: 0; border: 0; border-radius: 12px;
+  background: rgba(255,255,255,.1); color: #fff; font-size: .875rem; font-weight: 600;
+  transition: transform .16s cubic-bezier(.16,1,.3,1), background .18s linear, color .18s linear; }
+.set-c:active, .set-c.press { transform: scale(.92); background: rgba(255,255,255,.24); }
+.set-x:active, .set-x.press { transform: rotate(90deg) scale(.9); background: rgba(255,255,255,.26); }
+.set-c.on { background: #fff; color: #111; }
+/* 点按回弹：每次点击都跑，跟有没有换选无关（同一项再点也能看到"按到了"） */
+.set-c.tap { animation: setTap .24s cubic-bezier(.16,1,.3,1); }
+.set-x.tap { animation: setTap .24s cubic-bezier(.16,1,.3,1); }
+@keyframes setTap {
+  0%   { transform: scale(.93); }
+  55%  { transform: scale(1.02); }
+  100% { transform: scale(1); }
+}
+
+/* ============================================================================
+   抖音收藏（视频 tab 第二来源）
+   列表 / 卡片 / 播放器完整复用 B 站那套视觉语言，这里只补一处差异：
+   来源条两个来源按钮等宽点亮；全屏、旋转、控制条、字幕全走 B 站那条路。
+   ========================================================================== */
+.bili-srcbar button { flex: 1 1 0; text-align: center; }
+
+/* 大肥鱼：回答内过程内联（思考/工具步按轮折进消息流，见 app-chat.js chatTraceBlocksHtml） */
+.blk-acts > * + * { margin-left: 6px; }
+
+.blk-tools summary::-webkit-details-marker { display: none; }
+.blk-tools summary .bt-sum-t { flex: 1; min-width: 0; font-size: .75rem; color: var(--ink-2); font-weight: 600; }
+.blk-tools summary .bt-sum-t::before { content: "▸ "; }
+.blk-tools[open] summary .bt-sum-t::before { content: "▾ "; }
+.blk-tool-list { margin-top: 6px; }
+.blk-tool { display: flex; align-items: flex-start; padding: 7px 9px; border-radius: 11px;
+            background: var(--surface); border: 1px solid var(--line);
+            font-size: .75rem; color: var(--ink-2); line-height: 1.5; }
+.blk-tool + .blk-tool { margin-top: 5px; }
+.blk-tool .bt-idx { flex: 0 0 auto; font-size: .625rem; font-weight: 700; padding: 1px 6px;
+                    border-radius: 999px; background: var(--ink); color: var(--paper);
+                    margin-right: 7px; margin-top: 1px; font-variant-numeric: tabular-nums; }
+.blk-tool i { flex: 0 0 auto; font-style: normal; font-weight: 700; margin-right: 6px; }
+.blk-tool i.ok { color: var(--ok); }
+.blk-tool i.err { color: var(--danger); }
+.blk-tool .bt-txt { flex: 1; min-width: 0; color: var(--ink); word-break: break-word; }
+.blk-tool.err .bt-txt { color: var(--danger); }
+.blk-tool .bt-meta { flex: 0 0 auto; margin-left: 6px; display: inline-flex; align-items: center; }
+.blk-tool .bt-tag, .blk-tool .bt-ms { font-size: .625rem; color: var(--ink-2);
+                                       padding: 1px 5px; border-radius: 6px; background: var(--raise);
+                                       border: 1px solid var(--line); font-variant-numeric: tabular-nums; }
+.blk-tool .bt-tag + .bt-ms { margin-left: 4px; }
+
+/* 「执行过程与思考」是回答卡最上面的一道折子：和正文同一个框，入口在回答上方。
+   以前它是卡外的一条尾巴（上分隔线），现在改到底边，收起时正好把入口和「回答」隔开。 */
+.blk-run { margin: 0 0 8px; border-bottom: 1px solid var(--line); padding-bottom: 6px; }
+.blk-run > summary { display: flex; align-items: center; list-style: none; cursor: pointer;
+                     font-size: .75rem; color: var(--ink-2); font-weight: 600; }
+.blk-run > summary::-webkit-details-marker { display: none; }
+.blk-run > summary .bt-sum-t::before { content: "▸ "; }
+.blk-run[open] > summary .bt-sum-t::before { content: "▾ "; }
+.blk-run-body { margin-top: 4px; }
+.blk-run .blk-tools:first-child, .blk-run .think:first-child { margin-top: 0; }
+/* 折子里「执行过程」自己那条底边会和折子的底边叠成两条（尤其只有工具、没有思考时），
+   在折子内不再画第二条；层级靠缩进和间距区分 */
+.blk-run-body .blk-tools { border-bottom: 0; padding-bottom: 0; }
+
+/* 系统开了「减少动态效果」就别再做滑入、回弹和无限转圈 */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: .01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

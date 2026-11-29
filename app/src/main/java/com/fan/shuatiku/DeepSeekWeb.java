@@ -473,6 +473,11 @@ public final class DeepSeekWeb {
         return mobile.isEmpty() ? null : mobile;
     }
 
+    /** 诊断用：users/current 的原始响应体（看 biz_code / 是否回显 token）。 */
+    public String currentRaw() throws Exception {
+        return getJson(USER_PATH);
+    }
+
     /**
      * 建会话，返回 chat_session_id。
      *

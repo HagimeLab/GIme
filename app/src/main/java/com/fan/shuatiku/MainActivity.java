@@ -7,7 +7,6 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.net.HttpURLConnection;
 import java.net.URL;
 import java.net.URLConnection;
 import java.util.ArrayDeque;
@@ -39,6 +38,7 @@ import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.provider.MediaStore;
@@ -72,18 +72,30 @@ public class MainActivity extends Activity {
     private static final int PICK_IMAGES = 4714;
     /** 绑定哔哩哔哩：网页登录页回来只告诉我们成功或取消。 */
     private static final int REQ_BILI = 4715;
+    /** 绑定抖音：网页登录页回来只告诉我们成功或取消。 */
+    private static final int REQ_DY = 4716;
+    /** 本地视频导入：系统文件选择器多选视频，复制进私有视频库。 */
+    private static final int REQ_LV_PICK = 4717;
     /** 上一次从相册选的图：上传拿 file id 时要回来读原图（页面只有缩略图）。 */
     private final java.util.ArrayList<Uri> pickedImageUris = new java.util.ArrayList<Uri>();
     /** 导入格式举例：assets 里那一份是唯一来源，页面看的和下载的都是它。 */
     private static final String SAMPLE_ASSET = "import-sample.md";
     private static final String SAMPLE_NAME = "GIme导入格式举例.md";
     private WebView web;
+    /** 识别期自动停渲染：熄屏/后台挂起 WebView + 空闲伪熄屏（见 RenderGuard）。 */
+    private RenderGuard renderGuard;
+    /** 抖音收藏的页内 fetch 传输层（惰性创建，没看抖音的人不会多这一个 WebView）。 */
+    private DouyinWorker dyWorker;
+    /** 补账号信息（uid/昵称/头像）是否有一单在飞，避免 dyStatus 被连点刷屏时重复请求。 */
+    private volatile boolean dyProfileAsking;
     private File bankDir;
     private Updater updater;
+    /** files 目录的静态引用：Bridge 里的静态缓存（抖音播放地址）写盘时要用。 */
+    private static File filesRoot;
 
-    /** 一条待处理文件：直接导入 / 交给大肥鱼当附件 / 外部打开（由页面先问用户走哪条）。 */
+    /** 一条待处理文件：直接导入 / 交给大肥鱼当附件 / 外部打开（由页面先问用户走哪条）/ 本地视频。 */
     private static final class PendingFile {
-        static final int KIND_IMPORT = 0, KIND_CHAT = 1, KIND_ASK = 2;
+        static final int KIND_IMPORT = 0, KIND_CHAT = 1, KIND_ASK = 2, KIND_VIDEO = 3;
         final Uri uri;
         final int kind;
         PendingFile(Uri uri, int kind) { this.uri = uri; this.kind = kind; }
@@ -116,12 +128,37 @@ public class MainActivity extends Activity {
     private long mcpSeq;
     private final java.util.concurrent.ConcurrentHashMap<String, McpWait> mcpWait =
             new java.util.concurrent.ConcurrentHashMap<String, McpWait>();
+    /* MCP 操作账本（全部受 mcpOpLock 保护）：
+       - mcpOps：操作键 → 正在跑的那一个 wait（同一操作重入挂同一个 wait，不重复执行）；
+       - mcpOpOf：请求 id → 操作键（回包晚到时仍能把结果落缓存）；
+       - mcpDone：操作键 → 已经完成的结果（客户端超时重试可直接拿，不再写第二遍）。 */
+    private final Object mcpOpLock = new Object();
+    private final java.util.Map<String, String> mcpOpOf = new java.util.HashMap<String, String>();
+    private final java.util.Map<String, McpWait> mcpOps = new java.util.HashMap<String, McpWait>();
+    private final java.util.Map<String, Boolean> mcpOpFlag = new java.util.HashMap<String, Boolean>();
+    private final java.util.LinkedHashMap<String, String[]> mcpDone =
+            new java.util.LinkedHashMap<String, String[]>();
+    private static final int MCP_DONE_MAX = 24;
+    private static final long MCP_DONE_TTL_MS = 10 * 60 * 1000L;
+    /** 会落盘 / 发通知的 MCP 工具：只有它们的重试需要幂等缓存（读操作不缓存，免得看旧数据）。 */
+    private static final java.util.Set<String> MCP_MUTATING = new java.util.HashSet<String>(
+            java.util.Arrays.asList(com.fan.shuatiku.agent.AgentLoop.MUTATING_TOOLS));
 
     /** 大肥鱼的后端：走 App 内置的 DeepSeek 反代，不需要 API Key。 */
     private DeepSeekBridge dsBridge;
 
     /** 流式增量的合并出口；一次性回调不走它，仍然直接 js()。 */
     private ChatEmitter chatEmit;
+
+    /**
+     * 外部 API 正在跑的请求：页面 id → 中止器。
+     *
+     * <p>用户点「停止」时必须真断 socket。只停事件分发的话，界面显示已停止，
+     * 后台 thread 仍在读流、照花流量与模型额度，迟到的 onChatApi 还可能把
+     * 半截回答补进会话。
+     */
+    private final java.util.concurrent.ConcurrentHashMap<String, OpenAiStream.Cancel> chatCancels =
+            new java.util.concurrent.ConcurrentHashMap<String, OpenAiStream.Cancel>();
 
     /** 方案库。提醒、MCP 计划工具、页面方案页读的都是这一份。 */
     private com.fan.shuatiku.agent.PlanStore planStore;
@@ -132,6 +169,14 @@ public class MainActivity extends Activity {
     private static final class McpWait {
         final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
         volatile String response;
+        /** 真正把请求交给页面的那个 id；别名请求共用这个 wait，但不重复下发。 */
+        String ownerId = "";
+        /** 操作键（方法 + 工具名 + 规范化参数）；写操作的幂等缓存按它索引。 */
+        String opKey = "";
+        /** 只有会落盘的工具才缓存结果。 */
+        boolean cacheable;
+        /** 创建时刻：超时后账本项先留 5 分钟等迟到回包/撤回信号，之后清掉免得攒爆。 */
+        long created = System.currentTimeMillis();
     }
 
     /**
@@ -146,10 +191,25 @@ public class MainActivity extends Activity {
         }
     }
 
+    /**
+     * 关掉整棵子树的原生焦点环。触屏点一下 WebView 就会拿到焦点，框架随即贴着它的
+     * 边界画一圈琥珀色 defaultFocusHighlight（API 26 起默认开启）。页面侧 style.css
+     * 只管得住 HTML 元素的 outline，这一层是原生 View 画的，必须在这里关。
+     * 和触摸反馈一样，Chrome 的内部视图是延迟挂上来的，onCreate 之后还要再 post 一次。
+     */
+    private static void killFocusHighlight(View v) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) v.setDefaultFocusHighlightEnabled(false);
+        if (v instanceof ViewGroup) {
+            ViewGroup g = (ViewGroup) v;
+            for (int i = 0; i < g.getChildCount(); i++) killFocusHighlight(g.getChildAt(i));
+        }
+    }
+
     @Override
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         LIVE = new java.lang.ref.WeakReference<>(this);
+        filesRoot = getFilesDir();
         /* 整页固定竖屏：全屏视频的横屏由页面把播放器层旋转实现，Activity 不再跟着转 */
         setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
         CronetNet.install(this);
@@ -179,6 +239,14 @@ public class MainActivity extends Activity {
         /* 回环流代理随时要 cookie；这个口子只读本机存的那一份，页面碰不到。 */
         BiliStream.setCookieSource(new BiliStream.CookieSource() {
             @Override public String cookie() { return biliCookie(); }
+        });
+        /* 抖音整串 cookie 同样是凭据：历史明文一次性升级成密文。 */
+        SecurePrefs.migrate(getSharedPreferences(DouyinLoginActivity.PREFS, MODE_PRIVATE),
+                new String[]{DouyinLoginActivity.PREF_COOKIE,
+                        DouyinLoginActivity.PREF_NICK, DouyinLoginActivity.PREF_AVATAR});
+        /* 抖音播放票的上游请求头按 host 带 cookie；这个口子只读本机存的那一份。 */
+        BiliStream.setDyCookieSource(new BiliStream.CookieSource() {
+            @Override public String cookie() { return dyCookie(); }
         });
         /* Agent trace 同时进 logcat（GImeAgent）与私有环形缓冲；导出入口在「我的」。 */
         com.fan.shuatiku.agent.RunTrace.setSink(new com.fan.shuatiku.agent.RunTrace.Sink() {
@@ -215,6 +283,12 @@ public class MainActivity extends Activity {
         web.post(new Runnable() {
             @Override public void run() { killTouchHaptics(web); }
         });
+        /* 点哪都冒出来的那圈橙框是框架的焦点环：页面侧只关了 HTML 的 outline，
+           WebView 自己拿到焦点时原生 View 还会再描一圈，见 killFocusHighlight。 */
+        killFocusHighlight(web);
+        web.post(new Runnable() {
+            @Override public void run() { killFocusHighlight(web); }
+        });
         web.addJavascriptInterface(new Bridge(), "Android");
         chatEmit = new ChatEmitter();
         /* 这台 ROM 的 WebView 在没挂 WebViewClient 时，页面内导航会退化成
@@ -242,6 +316,8 @@ public class MainActivity extends Activity {
         web.loadUrl(lsMigrated ? ASSET_BASE + "index.html" : "file:///android_asset/index.html");
         setContentView(web);
         edgeToEdge();
+        renderGuard = new RenderGuard(this, web);
+        renderGuard.attach();
 
         /* 冷启动就带着文件时不能马上读：WebView 还没把 index.html 跑起来，
            evaluateJavascript 会落在 document 上，onImportText 根本不存在，文件就丢了。
@@ -342,7 +418,14 @@ public class MainActivity extends Activity {
     private void takeIn(final Intent intent) {
         Uri uri = intentOf(intent);
         if (uri == null) return;
-        enqueueImport(uri);
+        /* 视频（微信 / QQ 分享或「用其他应用打开」）直接进本地视频库，不走题库问询；
+           MIME 是 octet-stream 时由 startImport 按扩展名兜底分流。 */
+        String type = intent.getType();
+        if (type != null && type.toLowerCase(java.util.Locale.ROOT).startsWith("video/")) {
+            enqueueFile(uri, PendingFile.KIND_VIDEO);
+        } else {
+            enqueueImport(uri);
+        }
         /* 同一条 intent 只处理一次：旋转屏幕会重新走到这里，重复读会把同一个题库导两遍 */
         intent.setAction(null);
         setIntent(intent);
@@ -395,8 +478,34 @@ public class MainActivity extends Activity {
             }
             return;
         }
+        if (req == REQ_DY) {
+            if (res == RESULT_OK) {
+                /* 登录成功后让传输层带上会话态重载（cookie 已在 CookieManager 里）。 */
+                if (dyWorker != null) dyWorker.reload();
+                prewarmDyWorker();
+                js("window.onDyLogin&&window.onDyLogin(true," + quote("绑定成功") + ")");
+            } else {
+                js("window.onDyLogin&&window.onDyLogin(false," + quote("已取消") + ")");
+            }
+            return;
+        }
         if (req == PICK_IMAGES) {
             if (res == RESULT_OK && data != null) collectPickedImages(data);
+            return;
+        }
+        if (req == REQ_LV_PICK) {
+            if (res == RESULT_OK && data != null) {
+                java.util.ArrayList<Uri> uris = new java.util.ArrayList<Uri>();
+                android.content.ClipData clip = data.getClipData();
+                if (clip != null) {
+                    for (int i = 0; i < clip.getItemCount(); i++) uris.add(clip.getItemAt(i).getUri());
+                } else if (data.getData() != null) {
+                    uris.add(data.getData());
+                }
+                /* 多选逐条排队：importing 标志串行化，大文件不会并发抢 IO。
+                   不申请持久授权——复制进私有库后原 URI 就不再需要。 */
+                for (Uri u : uris) enqueueFile(u, PendingFile.KIND_VIDEO);
+            }
             return;
         }
         if ((req != PICK && req != PICK_CHAT) || res != RESULT_OK || data == null) return;
@@ -420,7 +529,19 @@ public class MainActivity extends Activity {
             @Override
             public void run() {
                 String name = displayName(uri);
+                String mime = null;
+                try { mime = getContentResolver().getType(uri); } catch (Exception ignored) { }
+                /* 视频分流：自家选择器来的恒为视频；外部打开 / 库内导入按 MIME + 扩展名认。
+                   大肥鱼附件（KIND_CHAT）不分流——视频当附件没有意义，仍走原文抽取报错。 */
+                final boolean video = kind == PendingFile.KIND_VIDEO
+                        || (kind != PendingFile.KIND_CHAT && LocalVideoStore.looksVideo(name, mime));
                 try {
+                    if (video) {
+                        js("window.toast&&window.toast(\"正在导入视频…\")");
+                        JSONObject meta = LocalVideoStore.importVideo(MainActivity.this, uri, name);
+                        js("window.onLvImported&&window.onLvImported(" + quote(meta.toString()) + ")");
+                        return;   /* finally 里复位 importing 并续跑队列 */
+                    }
                     /* 只有库内导入有进度卡（读文件/抽文字/存盘）。附件与外部打开都只提示一下，
                        因为这时面板还没打开，硬调 importStage 会去改看不见的元素。 */
                     if (kind == PendingFile.KIND_IMPORT) {
@@ -456,7 +577,8 @@ public class MainActivity extends Activity {
                         js("window.onImportText&&window.onImportText(" + quote(name) + "," + quote(text) + ")");
                     }
                 } catch (final Exception e) {
-                    if (kind == PendingFile.KIND_CHAT) js("window.onChatFileError&&window.onChatFileError(" + quote(readable(e)) + ")");
+                    if (video) js("window.onLvImportError&&window.onLvImportError(" + quote(readable(e)) + ")");
+                    else if (kind == PendingFile.KIND_CHAT) js("window.onChatFileError&&window.onChatFileError(" + quote(readable(e)) + ")");
                     else js("window.onImportError&&window.onImportError(" + quote(readable(e)) + ")");
                 } finally {
                     runOnUiThread(new Runnable() {
@@ -707,12 +829,16 @@ public class MainActivity extends Activity {
         /* 同一个 (id, kind) 合并成一段：正文和思维链分开攒，别混在一起 */
         private final java.util.LinkedHashMap<String, StringBuilder> bufs =
                 new java.util.LinkedHashMap<String, StringBuilder>();
+        /* 被用户停止的 id：之后任何增量、收尾回包都不再往页面推（id 一次一用，不必撤销） */
+        private final java.util.LinkedHashSet<String> muted = new java.util.LinkedHashSet<String>();
         private boolean scheduled;
 
         void push(final String id, final String kind, final String delta) {
             if (delta == null || delta.isEmpty()) return;
             String key = id + "\u0000" + kind;
             synchronized (bufs) {
+                /* 已经点过停止：缓冲里不该再进新字，否则收尾 flush 会把后半句补上屏 */
+                if (muted.contains(id)) return;
                 StringBuilder b = bufs.get(key);
                 if (b == null) { b = new StringBuilder(); bufs.put(key, b); }
                 b.append(delta);
@@ -721,6 +847,22 @@ public class MainActivity extends Activity {
                 scheduled = true;
                 h.postDelayed(this, EMIT_MS);
             }
+        }
+
+        /** 静音一个 id：丢弃未发出的增量，并挡住之后所有 push / flush。 */
+        void mute(final String id) {
+            synchronized (bufs) {
+                muted.add(id);
+                if (muted.size() > 256) {
+                    java.util.Iterator<String> it = muted.iterator();
+                    for (int i = 0; i < 128 && it.hasNext(); i++) { it.next(); it.remove(); }
+                }
+            }
+            drop(id);
+        }
+
+        boolean isMuted(final String id) {
+            synchronized (bufs) { return muted.contains(id); }
         }
 
         /** 丢掉这个 id 还没发出去的增量（取消时用：别让半句话挂在屏幕上）。 */
@@ -746,9 +888,10 @@ public class MainActivity extends Activity {
             for (java.util.Map.Entry<String, StringBuilder> e : copy.entrySet()) {
                 String key = e.getKey();
                 int cut = key.indexOf('\u0000');
+                String id = key.substring(0, cut);
                 String chunk = e.getValue().toString();
-                if (chunk.isEmpty()) continue;
-                js("window.onChatStream(" + quote(key.substring(0, cut)) + ","
+                if (chunk.isEmpty() || isMuted(id)) continue;
+                js("window.onChatStream(" + quote(id) + ","
                         + quote(key.substring(cut + 1)) + "," + quote(chunk) + ")");
             }
         }
@@ -839,28 +982,143 @@ public class MainActivity extends Activity {
         if (web == null || !pageReady) {
             return "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32002,\"message\":\"page not ready\"}}";
         }
-        final String id;
-        synchronized (this) { id = "mcp" + (++mcpSeq); }
-        McpWait w = new McpWait();
-        mcpWait.put(id, w);
-        js("window.__mcpHandle(" + quote(id) + "," + quote(json) + ")");
+        String opKey = mcpOpKey(json);
+        boolean cacheable = mcpCacheable(json);
+
+        String cached;
+        McpWait w;
+        String id;
+        boolean owner;
+        synchronized (mcpOpLock) {
+            cached = cacheable ? mcpDoneGet(opKey, System.currentTimeMillis()) : null;
+            if (cached != null) return mcpRewriteId(cached, json);
+            mcpPrune(System.currentTimeMillis());
+            id = "mcp" + (++mcpSeq);
+            w = mcpOps.get(opKey);
+            owner = w == null;
+            if (owner) {
+                w = new McpWait();
+                w.ownerId = id;
+                w.opKey = opKey;
+                w.cacheable = cacheable;
+                mcpOps.put(opKey, w);
+            }
+            /* 别名请求挂同一个 wait：页面上只跑一次，客户端两次调用拿同一份结果。 */
+            mcpWait.put(id, w);
+            mcpOpOf.put(id, opKey);
+            mcpOpFlag.put(id, cacheable);
+            if (mcpOpOf.size() > 256) {
+                java.util.Iterator<String> it = mcpOpOf.keySet().iterator();
+                for (int i = 0; i < 128 && it.hasNext(); i++) { it.next(); it.remove(); }
+            }
+        }
+
+        if (owner) {
+            js("window.__mcpHandle(" + quote(id) + "," + quote(json) + ")");
+        }
+        boolean done = false;
         try {
-            w.latch.await(20, java.util.concurrent.TimeUnit.SECONDS);
+            /* 等 20s 就返回：不能把 HTTP 线程永远占着（McpServer 的连接线程是有限的）。 */
+            done = w.latch.await(20, java.util.concurrent.TimeUnit.SECONDS);
         } catch (InterruptedException ignored) {
         }
+        /* 超时就撤回：页面执行前会调 Android.mcpAlive，发现没人等了就调 mcpSkip，
+           不再落盘。这样「超时后晚到的写」不会发生，客户端重试也就不会写第二遍。
+           账本项先不删：万一页面已经在执行，晚到的回包还能落进幂等缓存，
+           同一操作的重试直接拿结果；页面明确说「没跑」时由 mcpSkip 立刻清账。 */
         mcpWait.remove(id);
-        return w.response == null
-                ? "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"no response within 20s\"}}"
-                : w.response;
+        String resp = done ? w.response : null;
+        if (resp == null) return mcpErrId(json, -32603, "no response within 20s");
+        return mcpRewriteId(resp, json);
+    }
+
+    /** 清理超时后 5 分钟还没回音/没撤回的账本项（正常路径由 mcpReply / mcpSkip 清）。 */
+    private void mcpPrune(long now) {
+        java.util.Iterator<java.util.Map.Entry<String, McpWait>> it = mcpOps.entrySet().iterator();
+        while (it.hasNext()) {
+            McpWait w = it.next().getValue();
+            if (now - w.created > 5 * 60 * 1000L && w.response == null) it.remove();
+        }
+    }
+
+    /* 操作键：方法 + 工具名 + 规范化参数 + MRTR 状态/用户答案（实现在 McpIdem，桌面可测）。
+       「请选择题库」的首轮和带答案的续跑必须算两个操作，否则续跑会拿到首轮的中间态缓存。 */
+    private static String mcpOpKey(String json) {
+        return McpIdem.opKey(json);
+    }
+
+    /** 只有真成功的写结果才进缓存：input_required、isError、非 complete 都不算。 */
+    private static boolean mcpReplyCacheable(String json) {
+        return McpIdem.replyCacheable(json);
+    }
+
+    /** 只有「会落盘的工具调用」才需要结果缓存；读工具重试应该看最新数据。 */
+    private static boolean mcpCacheable(String json) {
+        try {
+            JSONObject q = new JSONObject(json);
+            if (!"tools/call".equals(q.optString("method", ""))) return false;
+            JSONObject p = q.optJSONObject("params");
+            return p != null && MCP_MUTATING.contains(p.optString("name", ""));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** 已完成结果（10 分钟内有效）；调用方已持有 mcpOpLock。 */
+    private String mcpDoneGet(String key, long now) {
+        String[] e = mcpDone.get(key);
+        if (e == null) return null;
+        if (now - Long.parseLong(e[1]) > MCP_DONE_TTL_MS) { mcpDone.remove(key); return null; }
+        return e[0];
+    }
+
+    /** 记下已完成的写操作结果（有界，防长跑进程攒爆）。调用方已持有 mcpOpLock。 */
+    private void mcpDonePut(String key, String resp, long now) {
+        if (key == null || resp == null || resp.isEmpty()) return;
+        mcpDone.put(key, new String[]{resp, String.valueOf(now)});
+        while (mcpDone.size() > MCP_DONE_MAX) {
+            java.util.Iterator<String> it = mcpDone.keySet().iterator();
+            if (it.hasNext()) { it.next(); it.remove(); } else break;
+        }
+    }
+
+    /** 把回包里的 JSON-RPC id 换成这次请求自己的 id（别名请求复用同一份结果时用）。 */
+    private static String mcpRewriteId(String resp, String reqJson) {
+        if (resp == null || resp.isEmpty()) return resp;
+        try {
+            JSONObject r = new JSONObject(resp);
+            JSONObject q = new JSONObject(reqJson);
+            if (q.has("id")) r.put("id", q.opt("id"));
+            return r.toString();
+        } catch (Exception e) {
+            return resp;
+        }
+    }
+
+    /** 错误回包也要带请求自己的 id（-32603 之类的方法级错误）。 */
+    private static String mcpErrId(String reqJson, int code, String msg) {
+        String idText = "null";
+        try {
+            JSONObject q = new JSONObject(reqJson);
+            if (q.has("id")) {
+                Object v = q.opt("id");
+                idText = (v instanceof Number || v instanceof Boolean) ? String.valueOf(v) : quote(String.valueOf(v));
+            }
+        } catch (Exception ignored) { }
+        return "{\"jsonrpc\":\"2.0\",\"id\":" + idText + ",\"error\":{\"code\":" + code
+                + ",\"message\":" + quote(msg) + "}}";
     }
 
     @Override
     protected void onPause() {
         super.onPause();
+        if (renderGuard != null) renderGuard.onActivityPause();
         // 退到后台（HOME / 锁屏 / 切到别的 App）：让正在播放的视频默认暂停，回来继续
         if (pageReady) {
             try { js("window.gimeHostPause&&window.gimeHostPause();"); } catch (Exception ignored) {}
         }
+        /* 签名通道跟着宿主睡：退后台不再渲染/预取，回来也只睡到下一次 fetch。 */
+        if (dyWorker != null) dyWorker.hostPause();
     }
 
     /** 字幕后台生成前申请一次省电豁免：Freeme 等 ROM 熄屏后会直接 force-stop 进程，
@@ -892,6 +1150,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (renderGuard != null) renderGuard.onActivityResume();
         /* 进程被杀会留下 running/queued 记录，回前台时把字幕队列接上，进度才不会停住 */
         try { SubsJobService.resumeIfPending(getApplicationContext()); } catch (Throwable ignored) { }
         /* 上次退 APP 时还在下的更新包：系统下载器没停，这里把进度和「去安装」接回来 */
@@ -900,6 +1159,7 @@ public class MainActivity extends Activity {
             remindCheckPending = false;
             js("window.onRemindPerm&&window.onRemindPerm();");
         }
+        if (dyWorker != null) dyWorker.hostResume();
     }
 
     @Override
@@ -912,13 +1172,40 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        if (renderGuard != null) renderGuard.onActivityStart();
+    }
+
+    @Override
+    protected void onStop() {
+        if (renderGuard != null) renderGuard.onActivityStop();
+        super.onStop();
+    }
+
+    /** 极速页盖住时第一下触摸只唤醒不透传（整段手势吞掉），其余时候只记空闲时间。 */
+    @Override
+    public boolean dispatchTouchEvent(android.view.MotionEvent ev) {
+        if (renderGuard != null && renderGuard.onTouch(ev)) return true;
+        return super.dispatchTouchEvent(ev);
+    }
+
+    @Override
+    public boolean dispatchKeyEvent(android.view.KeyEvent ev) {
+        if (renderGuard != null) renderGuard.onKey(ev);
+        return super.dispatchKeyEvent(ev);
+    }
+
+    @Override
     protected void onDestroy() {
+        if (renderGuard != null) { renderGuard.detach(); renderGuard = null; }
         synchronized (this) {
             if (mcp != null) { mcp.stop(); mcp = null; }
         }
         /* 页面马上就没了，缓冲里的增量再攒着也没人收；先推完再拆桥。 */
         if (chatEmit != null) chatEmit.flush();
         if (dsBridge != null) { dsBridge.shutdown(); dsBridge = null; }
+        if (dyWorker != null) { dyWorker.destroy(); dyWorker = null; }
         /* 收藏流是回环服务：页面一走就没有观众了，先回收发出去的编号再停服务。 */
         BiliStream.revokeAll();
         BiliStream.stop();
@@ -945,6 +1232,51 @@ public class MainActivity extends Activity {
     private long biliMid() {
         return getSharedPreferences(BiliLoginActivity.PREFS, MODE_PRIVATE)
                 .getLong(BiliLoginActivity.PREF_MID, 0L);
+    }
+
+    /** 读本机存的抖音整串 cookie；没绑定时是空串。 */
+    private String dyCookie() {
+        SharedPreferences p = getSharedPreferences(DouyinLoginActivity.PREFS, MODE_PRIVATE);
+        try {
+            return SecurePrefs.dec(p.getString(DouyinLoginActivity.PREF_COOKIE, ""));
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private long dyUid() {
+        return getSharedPreferences(DouyinLoginActivity.PREFS, MODE_PRIVATE)
+                .getLong(DouyinLoginActivity.PREF_UID, 0L);
+    }
+
+    private void prewarmDyWorker() {
+        if (web == null || isFinishing() || isDestroyed() || dyWorker != null || dyCookie().isEmpty()) return;
+        web.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (isDestroyed() || isFinishing() || dyCookie().isEmpty()) return;
+                try { dyWorker().ensure(); } catch (Throwable ignored) { }
+            }
+        }, 1500L);
+    }
+
+    /** 惰性建传输层；把本机存的会话 cookie 注回 CookieManager（重启后 WebView 可能丢了）。 */
+    private DouyinWorker dyWorker() {
+        if (dyWorker == null) {
+            dyWorker = new DouyinWorker(this);
+            String c = dyCookie();
+            if (!c.isEmpty()) {
+                try {
+                    android.webkit.CookieManager cm = android.webkit.CookieManager.getInstance();
+                    cm.setAcceptCookie(true);
+                    for (String part : c.split(";")) {
+                        String s = part.trim();
+                        if (!s.isEmpty()) cm.setCookie(DouyinWeb.SITE, s);
+                    }
+                    cm.flush();
+                } catch (Exception ignored) { }
+            }
+        }
+        return dyWorker;
     }
 
     /** 桥上的失败统一成一句话，页面直接展示。 */
@@ -993,6 +1325,53 @@ public class MainActivity extends Activity {
             }
             return null;
         }
+    }
+
+    /** 字幕服务取抖音播放地址：读列表/详情落下的短缓存（直链只留在原生侧）。 */
+    public static JSONObject dySubsPlay(String id) {
+        JSONObject hit = Bridge.dyPlayGet(id);
+        if (hit != null && !hit.optString("url", "").isEmpty()) return hit;
+        /* 队列里排久了短缓存早就过期了（TTL 10 分钟），这里同步补一次详情：
+           否则「排队两小时后开始跑」的抖音任务会在取址这一步直接判失败，
+           表现就是字幕一直 0%、然后变红，看不出是地址过期。 */
+        MainActivity a = LIVE.get();
+        if (a == null) return null;
+        return a.dyPlayBlocking(id, 25000L);
+    }
+
+    /** 服务线程调用：主线程重取一次详情拿 play，最多等 waitMs。拿不到返回 null。 */
+    JSONObject dyPlayBlocking(final String id, long waitMs) {
+        final JSONObject[] box = new JSONObject[] { null };
+        final java.util.concurrent.CountDownLatch gate = new java.util.concurrent.CountDownLatch(1);
+        runOnUiThread(new Runnable() {
+            @Override public void run() {
+                try {
+                    dyWorker().fetch("SUBS-" + id, DouyinWeb.detailUrl(id), "GET", null,
+                            new DouyinWorker.Callback() {
+                        @Override public void onResult(String tok, String raw) {
+                            try {
+                                JSONObject aweme = DouyinWeb.awemeOfDetail(DouyinWeb.dataOf(raw));
+                                JSONObject play = aweme == null ? null : DouyinWeb.playOf(aweme);
+                                if (play != null && !play.optString("url", "").isEmpty()) {
+                                    Bridge.dyPlayPut(id, play);
+                                    box[0] = play;
+                                }
+                            } catch (Throwable e) {
+                                android.util.Log.w("GIME_SUBS", "dy-play refresh: " + e);
+                            } finally {
+                                gate.countDown();
+                            }
+                        }
+                    });
+                } catch (Throwable e) {
+                    android.util.Log.w("GIME_SUBS", "dy-play refresh: " + e);
+                    gate.countDown();
+                }
+            }
+        });
+        try { gate.await(waitMs, java.util.concurrent.TimeUnit.MILLISECONDS); }
+        catch (InterruptedException ignored) { }
+        return box[0];
     }
 
     private class Bridge {
@@ -1135,6 +1514,8 @@ public class MainActivity extends Activity {
                     pushInsets();          /* 页面（含重载后的）刚把 __insets 挂上，补灌一次安全区 */
                     pumpImports();
                     mcpStart();
+                    /* 抖音传输层不再无条件预热：只有上次用抖音渠道的人（页面调 dyPrewarm）
+                       或刚绑定成功才预热，B 站用户不白背一个抖音首页。 */
                     /* 页面这次才真的能收 JS：把上次没下完的更新包状态推过去 */
                     try { updater.resumePending(); } catch (Throwable ignored) { }
                 }
@@ -1202,13 +1583,81 @@ public class MainActivity extends Activity {
                 android.util.Log.w("GImeBridge", "mcpReply 拒绝：" + bad + " id=" + id);
                 return;
             }
+            String resp = json == null ? "" : json;
             McpWait w = mcpWait.get(id);
             if (w == null) {
-                android.util.Log.w("GImeBridge", "mcpReply 丢弃：没有这个在等的请求 id=" + id);
+                /* 等的人已经超时走了：结果仍要收口——唤醒还挂在同一操作上的别名请求，
+                   写成功才留幂等缓存（失败/input_required 不缓存，客户端能重试）。
+                   以前这里只写缓存、不清 mcpOps、不 countDown：读工具重试会一直挂到
+                   旧 wait 上再等 20s，直到 5 分钟后被 mcpPrune 清掉。 */
+                String key = null;
+                Boolean cacheable = null;
+                McpWait byKey = null;
+                synchronized (mcpOpLock) {
+                    key = mcpOpOf.remove(id);
+                    cacheable = mcpOpFlag.remove(id);
+                    byKey = key == null ? null : mcpOps.get(key);
+                    if (byKey != null) {
+                        byKey.response = resp;
+                        mcpOps.remove(key);
+                    }
+                    if (key != null && Boolean.TRUE.equals(cacheable) && mcpReplyCacheable(resp)) {
+                        mcpDonePut(key, resp, System.currentTimeMillis());
+                    }
+                }
+                if (byKey != null) byKey.latch.countDown();
+                android.util.Log.w("GImeBridge", "mcpReply 迟到：请求已超时，已收口"
+                        + (byKey != null ? "并唤醒别名" : "") + " id=" + id);
                 return;
             }
-            w.response = json == null ? "" : json;
+            w.response = resp;
+            synchronized (mcpOpLock) {
+                String key = mcpOpOf.remove(id);
+                mcpOpFlag.remove(id);
+                if (key != null && mcpOps.get(key) == w) mcpOps.remove(key);
+                if (key != null && Boolean.TRUE.equals(w.cacheable) && mcpReplyCacheable(w.response)) {
+                    mcpDonePut(key, w.response, System.currentTimeMillis());
+                }
+            }
             w.latch.countDown();
+        }
+
+        /**
+         * 页面执行 MCP 操作前问一句「还有人等吗」。
+         *
+         * <p>超时已经从 mcpWait 摘掉的请求，不该在 WebView 排到它时再落盘：客户端
+         * 收到 20s 超时后重试，就会出现两次写入。返回 false 时页面直接丢弃这次调用。
+         */
+        @JavascriptInterface
+        public boolean mcpAlive(String id) {
+            if (id == null || !BridgeGuard.okId(id)) return false;
+            return mcpWait.containsKey(id);
+        }
+
+        /**
+         * 页面确认「这次不执行」（原生已经超时撤回）。
+         *
+         * <p>立刻清账：否则操作键一直占着一个永远不会回包的 wait，客户端重试只会
+         * 干等 20s 再报错。清掉之后下一次重试就能正常执行一次。
+         */
+        @JavascriptInterface
+        public void mcpSkip(String id) {
+            if (id == null || !BridgeGuard.okId(id)) return;
+            /* 超时已经把这个 id 从 mcpWait 摘掉了，但它对应的操作账本还在 mcpOps 里：
+               必须按 id→操作键找到那一项，否则重试会一直挂在一个永远不会回包的 wait 上。 */
+            McpWait direct = mcpWait.remove(id);
+            McpWait w = direct;
+            synchronized (mcpOpLock) {
+                String key = mcpOpOf.remove(id);
+                mcpOpFlag.remove(id);
+                if (key != null) {
+                    McpWait byKey = mcpOps.get(key);
+                    if (byKey != null && byKey == w) mcpOps.remove(key);
+                    else if (byKey != null && w == null) { mcpOps.remove(key); w = byKey; }
+                }
+            }
+            /* 唤醒挂在这个操作上的别名请求：它们拿不到结果，让客户端重试。 */
+            if (w != null) w.latch.countDown();
         }
 
         /** 设置页复制地址 / 口令。 */
@@ -1268,7 +1717,6 @@ public class MainActivity extends Activity {
                 @Override public void run() {
                     int code = 0;
                     String text = "";
-                    HttpURLConnection c = null;
                     try {
                         if (url == null || !(url.startsWith("https://") || url.startsWith("http://"))) {
                             throw new IllegalArgumentException("接口地址要以 http(s):// 开头");
@@ -1278,6 +1726,9 @@ public class MainActivity extends Activity {
                         final String[] finish = {"stop"};
                         final StringBuilder content = new StringBuilder();
                         final StringBuilder reasoning = new StringBuilder();
+                        /* 真实用量（prompt / completion tokens）：上游带回来就透传给页面，
+                           否则预算、费用与诊断只能按字符数估。 */
+                        final JSONObject[] usage = {null};
                         /* 工具调用按 index 合并：上游把 arguments 拆成一截一截发，
                            不收口的话页面拿不到完整参数，只能看到「模型没回答」。 */
                         final OpenAiStream.ToolCalls calls = new OpenAiStream.ToolCalls();
@@ -1294,7 +1745,15 @@ public class MainActivity extends Activity {
                                 @Override public void onToolCall(int index, String cid, String name, String argsChunk) {
                                     calls.add(index, cid, name, argsChunk);
                                 }
+                                @Override public void onUsage(JSONObject u) { usage[0] = u; }
                                 @Override public void onFinish(String reason) { finish[0] = reason; }
+                            }, new OpenAiStream.ConnBinder() {
+                                @Override public void bind(java.net.HttpURLConnection conn, OpenAiStream.Cancel cancel) {
+                                    /* 连接一建好就登记：dsCancel 拿得到中止器才能真断输入流。
+                                       用户可能在建连之前就点了停止，那就立刻中止。 */
+                                    chatCancels.put(id, cancel);
+                                    if (chatEmit.isMuted(id)) abortChat(id);
+                                }
                             });
                         } catch (OpenAiStream.ApiException ae) {
                             /* 上游明确报错：按它的状态码回，页面能显示可读原因。
@@ -1302,8 +1761,10 @@ public class MainActivity extends Activity {
                             chatEmit.flush();
                             code = ae.code > 0 ? ae.code : 502;
                             text = ae.getMessage();
-                            js("window.onChatApi(" + quote(id) + "," + code + "," + quote(
-                                    "{\"error\":{\"message\":" + quote(text) + "}}") + ")");
+                            if (!chatEmit.isMuted(id)) {
+                                js("window.onChatApi(" + quote(id) + "," + code + "," + quote(
+                                        "{\"error\":{\"message\":" + quote(text) + "}}") + ")");
+                            }
                             return;
                         }
 
@@ -1323,22 +1784,34 @@ public class MainActivity extends Activity {
                         resp.put("created", System.currentTimeMillis() / 1000);
                         resp.put("model", "external");
                         resp.put("choices", new JSONArray().put(choice));
+                        if (usage[0] != null) resp.put("usage", usage[0]);
                         text = resp.toString();
                         code = 200;
                     } catch (Exception e) {
                         code = 0;
                         text = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
                     } finally {
-                        if (c != null) c.disconnect();
+                        chatCancels.remove(id);
                         /* 必须在 onChatApi 之前把这批增量推完：页面收到「结束」
                             就不会再往气泡里追加了，留在缓冲里等于丢字。 */
                         chatEmit.flush();
                     }
                     final int fc = code;
                     final String ft = text;
-                    js("window.onChatApi(" + quote(id) + "," + fc + "," + quote(ft) + ")");
+                    /* 已经点过停止：迟到的回包不能再写回会话（页面也已丢掉 chatWait） */
+                    if (!chatEmit.isMuted(id)) {
+                        js("window.onChatApi(" + quote(id) + "," + fc + "," + quote(ft) + ")");
+                    }
                 }
             }, "gime-chat").start();
+        }
+
+        /** 掐断一个还在跑的外部 API 请求：关掉输入流让阻塞读立刻抛异常收场。 */
+        private void abortChat(String id) {
+            OpenAiStream.Cancel c = chatCancels.remove(id);
+            if (c != null) {
+                try { c.cancel(); } catch (Throwable ignored) { }
+            }
         }
 
         /** 大肥鱼的登录态：页面据此决定显示「登录」还是「已登录」。 */
@@ -1373,9 +1846,16 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void dsLogout() {
             DeepSeekBridge.clear(MainActivity.this);
+            if (dsBridge != null) dsBridge.clearTurns();
         }
 
-        /** 取消一个还在跑的大肥鱼请求（掐断连接，不用等到超时）。 */
+        /**
+         * 取消一个还在跑的大肥鱼请求（真正掐断连接，不用等到超时）。
+         *
+         * <p>两条接入都要停：内置通道由 dsBridge.cancel 掐它自己的连接；API Key
+         * 模式走 ExternalChat 的 HttpURLConnection，必须由这里 abort。只停页面分发
+         * 的老实现会让后台继续读到结束，流量和额度照花。
+         */
         @JavascriptInterface
         public void dsCancel(String id) {
             /* id 必须是页面自己发出去的那种形状；乱填的 id 只会在
@@ -1385,9 +1865,11 @@ public class MainActivity extends Activity {
                 android.util.Log.w("GImeBridge", "dsCancel 拒绝：" + bad + " id=" + id);
                 return;
             }
-            /* 先把还没发出去的增量丢掉：用户点了停止，屏幕上不该再多冒半句。
-               顺序不能反——先 cancel 的话，收尾的 flush 可能把缓冲又推上去。 */
+            /* 先静音：用户点了停止，屏幕上不该再多冒半句（之后迟到的回包也不发）。 */
+            chatEmit.mute(id);
+            /* 顺序不能反——先 cancel 的话，收尾的 flush 可能把缓冲又推上去。 */
             chatEmit.drop(id);
+            abortChat(id);
             if (dsBridge != null) dsBridge.cancel(id);
         }
 
@@ -1616,6 +2098,9 @@ public class MainActivity extends Activity {
                     e.put("s", st);
                     e.put("c", pct);
                     e.put("g", o.optString("stage", ""));
+                    /* 这一轮进度的起点：cache=音频已在本地（没有下载这一段）/ resume=接着断点跑。
+                       页面据此在运行卡上标一句，解释百分比为什么不是从 0 起。 */
+                    e.put("f", o.optString("src", ""));
                     items.put(e);
                 }
                 out.put("running", running).put("queued", queued).put("ready", ready);
@@ -1653,6 +2138,52 @@ public class MainActivity extends Activity {
                     JSONObject e = new JSONObject();
                     e.put("p", p).put("s", "ready").put("c", 100);
                     out.put(e);
+                }
+            } catch (Throwable ignored) { }
+            return out.toString();
+        }
+
+        /** 全库队列快照（一次桥调用）：[{b,p,s,c}]，页面自己按行建 map。
+            原来心跳每 0.4 秒按行调 subsQueue：30 行 = 30 次磁盘读 + 30 次目录扫描，
+            还和识别线程的写盘抢锁，播放/字幕/滑动全被拖住。这里一次取全量，
+            语义与 subsQueue 对齐：有轨文件但队列没记录的集也算 ready。 */
+        @JavascriptInterface
+        public String subsQueueSnap() {
+            JSONArray out = new JSONArray();
+            try {
+                java.util.HashSet<String> seen = new java.util.HashSet<>();
+                JSONArray q = SubsStore.queue(MainActivity.this);
+                for (int i = 0; i < q.length(); i++) {
+                    JSONObject o = q.optJSONObject(i);
+                    if (o == null) continue;
+                    String b = o.optString("bvid");
+                    int pg = o.optInt("page");
+                    int done = o.optInt("done"), total = o.optInt("total");
+                    String st0 = o.optString("status");
+                    double pct = "ready".equals(st0) ? 100.0
+                            : (total > 0 ? Math.min(99.99, 100.0 * done / total) : 0);
+                    JSONObject e = new JSONObject();
+                    e.put("b", b).put("p", pg).put("s", st0).put("c", pct);
+                    out.put(e);
+                    seen.add(b + "-" + pg);
+                }
+                File[] fs = SubsStore.dir(MainActivity.this).listFiles();
+                if (fs != null) {
+                    for (File f : fs) {
+                        String n = f.getName();
+                        if (!n.endsWith(".json") || n.endsWith(".part.json") || n.endsWith("-official.json")) continue;
+                        String key = n.substring(0, n.length() - ".json".length());
+                        if (seen.contains(key)) continue;
+                        int dash = key.lastIndexOf('-');
+                        if (dash <= 0) continue;
+                        try {
+                            JSONObject e = new JSONObject();
+                            e.put("b", key.substring(0, dash)).put("p", Integer.parseInt(key.substring(dash + 1)))
+                             .put("s", "ready").put("c", 100);
+                            out.put(e);
+                            seen.add(key);
+                        } catch (Throwable ignored) { }
+                    }
                 }
             } catch (Throwable ignored) { }
             return out.toString();
@@ -1732,7 +2263,7 @@ public class MainActivity extends Activity {
         public void biliLogin() {
             runOnUiThread(new Runnable() {
                 @Override public void run() {
-                    startActivityForResult(new Intent(MainActivity.this, BiliLoginActivity.class), REQ_BILI);
+                    startActivityForResult(new Intent(MainActivity.this, BiliLoginSheetActivity.class), REQ_BILI);
                 }
             });
         }
@@ -1767,6 +2298,40 @@ public class MainActivity extends Activity {
             }
         }
 
+        /** 异步版 biliFolders：网络在后台线程跑，结果用 biliFoldersCb 回给页面。
+            同步版会让 JS 线程在进收藏页时整整阻塞一个网络往返，骨架屏冻住、返回键按不动。 */
+        @JavascriptInterface
+        public void biliFoldersAsync(String token) {
+            final String t0 = token == null ? "" : token.trim();
+            if (t0.isEmpty() || t0.length() > 40) return;
+            final String cookie = biliCookie();
+            if (cookie.isEmpty()) { sendFolders(t0, biliErr("还没绑定哔哩哔哩")); return; }
+            final long mid = biliMid();
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    String out;
+                    try {
+                        JSONArray arr = BiliWeb.folders(cookie, mid);
+                        out = new JSONObject().put("ok", true).put("folders", arr).toString();
+                    } catch (BiliWeb.ApiError e) {
+                        out = biliErr(e.getMessage());
+                    } catch (Exception e) {
+                        out = biliErr(readable(e));
+                    } catch (Throwable e) {
+                        out = biliErr(e.toString());
+                    }
+                    sendFolders(t0, out);
+                }
+            }, "bili-folders").start();
+        }
+
+        private void sendFolders(String token, String json) {
+            try {
+                MainActivity.pushJs("window.biliFoldersCb&&biliFoldersCb("
+                        + JSONObject.quote(token) + "," + JSONObject.quote(json) + ")");
+            } catch (Throwable ignored) { }
+        }
+
         /** 列某个收藏夹里的视频（只读分页）。 */
         @JavascriptInterface
         public String biliItems(String fid, String pn) {
@@ -1794,6 +2359,775 @@ public class MainActivity extends Activity {
             }
         }
 
+        /** 异步版 biliItems：网络在后台线程跑，结果用 evaluateJavascript 回调给页面。
+            同步桥会让 WebView 的 JS 线程在「打开收藏夹」「下拉加载更多」时整整阻塞
+            一个网络往返，表现就是点进去没反应、要等一下列表才出来。 */
+        @JavascriptInterface
+        public void biliItemsAsync(String fid, String pn, String token) {
+            final String f0 = fid == null ? "" : fid.trim();
+            final String p0 = pn == null ? "" : pn.trim();
+            final String t0 = token == null ? "" : token.trim();
+            if (t0.isEmpty() || t0.length() > 40) return;
+            if (BridgeGuard.biliFid(f0) != null) { sendItems(t0, biliErr("收藏夹参数不对")); return; }
+            final int page;
+            try {
+                page = Integer.parseInt(p0);
+            } catch (Exception e) {
+                sendItems(t0, biliErr("页码不是数字"));
+                return;
+            }
+            if (BridgeGuard.biliPn(page) != null) { sendItems(t0, biliErr("页码超出范围")); return; }
+            final String cookie = biliCookie();
+            if (cookie.isEmpty()) { sendItems(t0, biliErr("还没绑定哔哩哔哩")); return; }
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    String out;
+                    try {
+                        JSONObject r = BiliWeb.items(cookie, Long.parseLong(f0), page);
+                        out = new JSONObject().put("ok", true)
+                                .put("list", r.getJSONArray("list"))
+                                .put("hasMore", r.getBoolean("hasMore")).toString();
+                    } catch (BiliWeb.ApiError e) {
+                        out = biliErr(e.getMessage());
+                    } catch (Exception e) {
+                        out = biliErr(readable(e));
+                    } catch (Throwable e) {
+                        out = biliErr(e.toString());
+                    }
+                    sendItems(t0, out);
+                }
+            }, "bili-items").start();
+        }
+
+        private void sendItems(String token, String json) {
+            try {
+                MainActivity.pushJs("window.biliItemsCb&&biliItemsCb("
+                        + JSONObject.quote(token) + "," + JSONObject.quote(json) + ")");
+            } catch (Throwable ignored) { }
+        }
+
+        /* ==================== 抖音收藏（页内 fetch 传输） ==================== */
+
+        @JavascriptInterface
+        public String dyStatus() {
+            try {
+                SharedPreferences p = getSharedPreferences(DouyinLoginActivity.PREFS, MODE_PRIVATE);
+                String cookie = dyCookie();
+                long uid = dyUid();
+                /* 绑定只认会话：收藏请求要的是 sessionid，uid/昵称只用于展示。
+                   以前要求 uid>0，profile 接口一抖动就会「明明登录了却显示未绑定」。 */
+                if (!cookie.isEmpty() && uid <= 0) dyFillProfile();
+                return new JSONObject().put("ok", true)
+                        .put("bound", !cookie.isEmpty())
+                        .put("uid", uid)
+                        .put("nick", SecurePrefs.dec(p.getString(DouyinLoginActivity.PREF_NICK, "")))
+                        .put("avatar", SecurePrefs.dec(p.getString(DouyinLoginActivity.PREF_AVATAR, "")))
+                        .put("loginAt", p.getLong(DouyinLoginActivity.PREF_LOGIN_AT, 0L)).toString();
+            } catch (Exception e) {
+                return biliErr(readable(e));
+            }
+        }
+
+        /** 页面按上次来源（gime.video.src==="dy"）主动要预热才预热，见 app-chat.js 末尾。 */
+        @JavascriptInterface
+        public void dyPrewarm() {
+            runOnUiThread(new Runnable() {
+                @Override public void run() { prewarmDyWorker(); }
+            });
+        }
+
+        /**
+         * 绑定后账号信息缺失时补一次：uid 为 0 / 昵称空时用 Worker（签名齐全）问 profile/self。
+         *
+         * <p>为什么要在原生补：登录浮层里的 {@code probe()} 跑在 passport 登录页上下文中，
+         * profile 请求偶尔拿不到回执（2026-11-27 真机：登录成功但 uid=0，卡片显示成「抖音账号」）。
+         * Worker 停在 douyin.com 首页，签名链完整，同一个 cookie 问一次基本必成。
+         * 补到之后推 {@code onDyLogin} 让页面重读 dyStatus，昵称头像就位。
+         */
+        private void dyFillProfile() {
+            if (dyProfileAsking) return;
+            dyProfileAsking = true;
+            String tok = "PF" + SystemClock.uptimeMillis();
+            dyWorker().fetch(tok, DouyinWeb.profileUrl(), "GET", null, new DouyinWorker.Callback() {
+                @Override public void onResult(String t, String raw) {
+                    dyProfileAsking = false;
+                    try {
+                        JSONObject prof = DouyinWeb.profileOf(DouyinWeb.dataOf(raw));
+                        long uid = prof.optLong("uid");
+                        String nick = prof.optString("nickname");
+                        String av = prof.optString("avatar");
+                        SharedPreferences.Editor e =
+                                getSharedPreferences(DouyinLoginActivity.PREFS, MODE_PRIVATE).edit();
+                        if (uid > 0) e.putLong("uid", uid);
+                        if (nick != null && !nick.isEmpty()) {
+                            e.putString(DouyinLoginActivity.PREF_NICK, SecurePrefs.enc(nick));
+                        }
+                        if (av != null && !av.isEmpty()) {
+                            e.putString(DouyinLoginActivity.PREF_AVATAR, SecurePrefs.enc(av));
+                        }
+                        e.apply();
+                        android.util.Log.i("DyWorker", "profile filled uid=" + uid + " nick=" + nick);
+                        js("window.onDyLogin&&window.onDyLogin(true," + quote("已绑定") + ")");
+                    } catch (Throwable ignored) { }
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void dyLogin() {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    startActivityForResult(new Intent(MainActivity.this, DouyinLoginActivity.class), REQ_DY);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void dyLogout() {
+            getSharedPreferences(DouyinLoginActivity.PREFS, MODE_PRIVATE).edit().clear().apply();
+            if (dyWorker != null) { dyWorker.destroy(); dyWorker = null; }
+            BiliStream.revokeDy();
+            clearDyWebCookies();
+            js("window.onDyLogout&&window.onDyLogout()");
+        }
+
+        /** 退绑只清「登录态」，保留「设备指纹」。
+         *
+         * <p>为什么不能全清（2026-11-27 真机反馈）：之前这里把所有 douyin cookie 逐名过期，
+         * 结果每次解绑后重登，抖音都当成一台全新设备，必然再走一遍人机验证。设备识别靠的
+         * 是 ttwid / s_v_web_id / UIFID / msToken / __ac_nonce / odin_tt 这一组，它们与账号
+         * 无关、跨会话沿用才是「这台手机登录过」的证据；清掉它们等于自废设备信任。
+         *
+         * <p>但登录态必须真清：留着 sessionid 的话，登录浮层会把 cookie 轮换误判成
+         * 「新登录」自动绑回旧账号，登录页根本摆不出来。所以白名单保留设备指纹，
+         * 其余（sessionid / sid_* / uid_tt* / passport_* / sso_* 等）一律过期，
+         * host-only 与 .douyin.com 域两种都覆盖；不动 B 站的 cookie。名单见
+         * {@link DyCookiePolicy}（纯 Java，桌面侧有单测）。 */
+        private void clearDyWebCookies() {
+            try {
+                android.webkit.CookieManager cm = android.webkit.CookieManager.getInstance();
+                String c = cm.getCookie(DouyinWeb.SITE);
+                if (c != null) {
+                    for (String part : c.split(";")) {
+                        String s = part.trim();
+                        int eq = s.indexOf('=');
+                        String name = eq > 0 ? s.substring(0, eq) : s;
+                        if (name.isEmpty() || DyCookiePolicy.keep(name)) continue;
+                        String dead = name + "=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/";
+                        cm.setCookie("https://www.douyin.com", dead);
+                        cm.setCookie("https://douyin.com", dead);
+                        cm.setCookie("https://www.douyin.com", dead + "; Domain=.douyin.com");
+                        cm.setCookie("https://passport.douyin.com", dead);
+                    }
+                }
+                cm.flush();
+                android.util.Log.i("DyWorker", "logout: 清登录态，保留设备指纹");
+            } catch (Throwable ignored) { }
+        }
+
+        /** 收藏夹列表（异步）。 */
+        @JavascriptInterface
+        public void dyCollectsAsync(String cursorStr, String token) {
+            final String t0 = token == null ? "" : token.trim();
+            if (!BridgeGuard.okId(t0)) return;
+            final long cursor = parseCursor(cursorStr);
+            if (BridgeGuard.dyCursor(cursor) != null) { dySend(t0, "dyCollectsCb", biliErr("游标不对")); return; }
+            if (dyCookie().isEmpty()) { dySend(t0, "dyCollectsCb", biliErr("还没绑定抖音")); return; }
+            dyFetchSwap(t0, DouyinWeb.collectsUrl(cursor, DouyinWeb.COUNT), "GET", "dyCollectsCb", new DyParse() {
+                @Override public String parse(String raw) throws Exception {
+                    JSONObject r = DouyinWeb.collectsOf(DouyinWeb.dataOf(raw));
+                    android.util.Log.i("DyWorker", "folders=" + r.optJSONArray("folders"));
+                    return new JSONObject().put("ok", true)
+                            .put("folders", r.getJSONArray("folders"))
+                            .put("hasMore", r.getBoolean("hasMore"))
+                            .put("cursor", r.getLong("cursor")).toString();
+                }
+            });
+        }
+
+        /** 收藏条目（异步）。folderId="all" 走全部收藏，否则走指定收藏夹。 */
+        @JavascriptInterface
+        public void dyItemsAsync(String folderId, String cursorStr, String token) {            final String t0 = token == null ? "" : token.trim();
+            if (!BridgeGuard.okId(t0)) return;
+            final String f0 = folderId == null ? "" : folderId.trim();
+            final long cursor = parseCursor(cursorStr);
+            if (BridgeGuard.dyCursor(cursor) != null) { dySend(t0, "dyItemsCb", biliErr("游标不对")); return; }
+            String url, method;
+            if ("all".equals(f0) || f0.isEmpty()) {
+                url = DouyinWeb.collectionUrl(cursor, DouyinWeb.COUNT);
+                method = "POST";
+            } else {
+                if (BridgeGuard.dyId(f0) != null) { dySend(t0, "dyItemsCb", biliErr("收藏夹参数不对")); return; }
+                url = DouyinWeb.collectsVideoUrl(f0, cursor, DouyinWeb.COUNT);
+                /* 收藏夹内容只认 GET：POST 会被网关回 "Unsupported path(Janus)"。 */
+                method = "GET";
+            }
+            if (dyCookie().isEmpty()) { dySend(t0, "dyItemsCb", biliErr("还没绑定抖音")); return; }
+            dyFetchSwap(t0, url, method, "dyItemsCb", new DyParse() {
+                @Override public String parse(String raw) throws Exception {
+                    JSONObject root = DouyinWeb.dataOf(raw);
+                    JSONObject r = DouyinWeb.itemsOf(root);
+                    /* 列表返回里本来就带每条的 play_addr：顺手存进原生短缓存，
+                       点这条作品时就不用再发一次详情接口（省 0.7~2.4 秒）。
+                       直链只留在原生侧，页面拿到的还是只有回环编号。 */
+                    JSONArray arr = root.optJSONArray("aweme_list");
+                    if (arr != null) {
+                        for (int i = 0; i < arr.length(); i++) {
+                            JSONObject a = arr.optJSONObject(i);
+                            if (a == null) continue;
+                            String id = a.optString("aweme_id");
+                            if (id.isEmpty()) continue;
+                            JSONObject play = DouyinWeb.playOf(a);
+                            if (!play.optString("url", "").isEmpty()) dyPlayPut(id, play);
+                        }
+                    }
+                    return new JSONObject().put("ok", true)
+                            .put("list", r.getJSONArray("list"))
+                            .put("hasMore", r.getBoolean("hasMore"))
+                            .put("cursor", r.getLong("cursor")).toString();
+                }
+            });
+        }
+
+        /** 我收藏的合集（异步）。 */
+        @JavascriptInterface
+        public void dyMixesAsync(String cursorStr, String token) {
+            final String t0 = token == null ? "" : token.trim();
+            if (!BridgeGuard.okId(t0)) return;
+            final long cursor = parseCursor(cursorStr);
+            if (BridgeGuard.dyCursor(cursor) != null) { dySend(t0, "dyMixesCb", biliErr("游标不对")); return; }
+            if (dyCookie().isEmpty()) { dySend(t0, "dyMixesCb", biliErr("还没绑定抖音")); return; }
+            dyFetchEither(t0, DouyinWeb.mixListUrl(cursor, DouyinWeb.COUNT), "dyMixesCb", new DyParse() {
+                @Override public String parse(String raw) throws Exception {
+                    JSONObject r = DouyinWeb.mixesOf(DouyinWeb.dataOf(raw));
+                    return new JSONObject().put("ok", true)
+                            .put("mixes", r.getJSONArray("mixes"))
+                            .put("hasMore", r.getBoolean("hasMore"))
+                            .put("cursor", r.getLong("cursor")).toString();
+                }
+            });
+        }
+
+        /** 页面离开合集 / 换来源：把 Worker 里还没回来的取页请求取消掉（一页 1.4MB，走了就别再下）。 */
+        @JavascriptInterface
+        public void dyCancelMix() {
+            DouyinWorker w = dyWorker;
+            if (w != null) w.abortAll();
+        }
+
+        /** 合集里的作品（异步）：形状与收藏条目一致，页面复用同一套列表与连播。 */
+        @JavascriptInterface
+        public void dyMixItemsAsync(String mixId, String cursorStr, String token) {
+            final String t0 = token == null ? "" : token.trim();
+            if (!BridgeGuard.okId(t0)) return;
+            final String id0 = mixId == null ? "" : mixId.trim();
+            if (BridgeGuard.mixId(id0) != null) { dySend(t0, "dyMixItemsCb", biliErr("合集参数不对")); return; }
+            final long cursor = parseCursor(cursorStr);
+            if (BridgeGuard.dyCursor(cursor) != null) { dySend(t0, "dyMixItemsCb", biliErr("游标不对")); return; }
+            if (dyCookie().isEmpty()) { dySend(t0, "dyMixItemsCb", biliErr("还没绑定抖音")); return; }
+            dyFetchEither(t0, DouyinWeb.mixAwemeUrl(id0, cursor, DouyinWeb.MIX_PAGE), "dyMixItemsCb", new DyParse() {
+                @Override public String parse(String raw) throws Exception {
+                    JSONObject root = DouyinWeb.dataOf(raw);
+                    JSONObject r = DouyinWeb.itemsOf(root);
+                    /* 合集返回里也带 play_addr：顺手入短缓存，点开即可秒播 */
+                    JSONArray arr = root.optJSONArray("aweme_list");
+                    if (arr != null) {
+                        for (int i = 0; i < arr.length(); i++) {
+                            JSONObject a = arr.optJSONObject(i);
+                            if (a == null) continue;
+                            String id = a.optString("aweme_id");
+                            if (id.isEmpty()) continue;
+                            JSONObject play = DouyinWeb.playOf(a);
+                            if (!play.optString("url", "").isEmpty()) dyPlayPut(id, play);
+                        }
+                    }
+                    return new JSONObject().put("ok", true)
+                            .put("list", r.getJSONArray("list"))
+                            .put("hasMore", r.getBoolean("hasMore"))
+                            .put("cursor", r.getLong("cursor")).toString();
+                }
+            });
+        }
+
+        /**
+         * 先用 GET 发，失败时换 POST 再试一次。
+         *
+         * <p>两类失败都值得换：① 方法不对——{@code listcollection} 这一族路由的方法在抖音不同
+         * 版本上不一致（全部收藏是 POST，收藏的合集按 GET），上游会回「Unsupported path」/405；
+         * ② 签名不够——「合集内作品」{@code mix/aweme} 的校验比列表更严，GET 不带 secsdk 的
+         * csrf 头会直接回 {@code Blocked by ArgusSecurityPlugin Sign Invalid}（2026-11-27 真机实测），
+         * 而 POST 会带上 {@code x-secsdk-csrf-token}（见 {@link DyFetchScript}）。
+         *
+         * <p>只在第一次失败时换一次，不做无限重试：连续被风控时继续补发只会让触发率更高。
+         */
+        private void dyFetchEither(final String token, final String url, final String cbName,
+                                   final DyParse parser) {
+            dyFetchAs(token, url, "GET", cbName, parser, 0);
+        }
+
+        /** 已知首选方法的接口（全部收藏走 POST、收藏夹内容走 GET）：失败后按同一套阶梯重试。 */
+        private void dyFetchSwap(final String token, final String url, final String method,
+                                 final String cbName, final DyParse parser) {
+            dyFetchAs(token, url, method, cbName, parser, 0);
+        }
+
+        /**
+         * 发一次请求；失败按 {@code stage} 阶梯重试，最多三次。
+         *
+         * <p>阶梯的由来（2026-11-27 真机连测）：风控签名是<b>偶发</b>的，不是方法不对——
+         * 同一请求失败后立刻换方法也照样被拒，隔 1 秒原方法重发却直接成功。所以顺序是：
+         * <ol>
+         *   <li>stage 0 失败（方法类 / 签名类错误）→ 等 1.2 秒，<b>同一方法</b>再发一次
+         *       （页内钩子会重新算 a_bogus / csrf）；</li>
+         *   <li>stage 1 仍失败 → 换另一个方法发一次（POST 带 {@code x-secsdk-csrf-token}）；</li>
+         *   <li>stage 2 仍失败 → 老实把错误交给页面，不再补发。连续被拒时继续硬刷只会抬高触发率。</li>
+         * </ol>
+         */
+        private void dyFetchAs(final String token, final String url, final String method,
+                               final String cbName, final DyParse parser, final int stage) {
+            dyFetchStage(token, url, method, null, cbName, parser, stage);
+        }
+
+        /** 失败判据：这一单是「方法/签名」类还是「网络抖了一下」类。 */
+        private static boolean dyMethodish(String msg) {
+            return msg.contains("Unsupported path") || msg.contains("Method Not Allowed")
+                    || msg.contains("405") || msg.contains("Sign Invalid")
+                    || msg.contains("Signature");
+        }
+
+        /** 超时（25s 看门狗）、空回包、连接被掐：都是「重发一次就好了」的偶发。 */
+        private static boolean dyTransientErr(String raw, String msg) {
+            String r = raw == null ? "" : raw;
+            if (r.isEmpty()) return true;
+            if (r.contains("\"status_code\":-1") || r.contains("fetch timeout")) return true;
+            return msg.contains("timeout") || msg.contains("Timeout")
+                    || msg.contains("网络") || msg.contains("连接")
+                    || msg.contains("End of input") || msg.contains("空");
+        }
+
+        /**
+         * 抖音链路失败留证。这一档必须有：偶发报错如果只进了一次 toast，
+         * 用户复现不出来、我们也永远查不到是哪一次、被谁拦的。
+         * 追加到 {@code files/dy-err.txt}（只留最近 12KB），含时间、接口、方法、
+         * 阶梯、错误原文、目标（去掉 query 只留路径，直链参数可能含签名不外泄）。
+         */
+        private void dyDiag(String cb, String method, int stage, String msg, String url) {
+            try {
+                String p = url == null ? "" : url;
+                int q = p.indexOf('?');
+                p = q > 0 ? p.substring(0, q) : p;
+                if (p.length() > 100) p = p.substring(0, 100);
+                String line = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss",
+                        java.util.Locale.US).format(new java.util.Date())
+                        + " cb=" + cb + " m=" + method + " st=" + stage
+                        + " err=" + (msg == null ? "(null)" : msg.replace('\n', ' '))
+                        + " url=" + p + "\n";
+                final String text = line;
+                dyIo.execute(new Runnable() {
+                    @Override public void run() {
+                        try {
+                            File f = new File(getFilesDir(), "dy-err.txt");
+                            long sz = f.length();
+                            if (sz > 12 * 1024) {   /* 超了就从尾巴重建，别让它无限长 */
+                                String all = new String(dyReadAll(f), "UTF-8");
+                                int cut = all.length() > 2048 ? all.length() - 2048 : 0;
+                                int nl = all.indexOf('\n', cut);
+                                all = nl >= 0 ? all.substring(nl + 1) : all;
+                                FileOutputStream fo = new FileOutputStream(f, false);
+                                fo.write(all.getBytes("UTF-8"));
+                                fo.close();
+                            }
+                            FileOutputStream fo = new FileOutputStream(f, true);
+                            fo.write(text.getBytes("UTF-8"));
+                            fo.close();
+                        } catch (Throwable ignored) { }
+                    }
+                });
+            } catch (Throwable ignored) { }
+        }
+
+        /**
+         * 抖音请求的最终入口。阶梯与判据：
+         * <ol>
+         *   <li>方法/签名类（Sign Invalid、405、Unsupported path）→ 等 1.2s 原方法重发
+         *       （页内钩子会重算 a_bogus）；仍失败换另一个方法（POST 带 csrf）；</li>
+         *   <li><b>网络类</b>（25s 看门狗超时、空回包、连接被掐）以前<b>一次都不重试</b>，
+         *       直接把「读取失败」甩给页面 —— 这就是「偶尔报一次错」的最大来源。
+         *       现在同样按 1.2s → 2.4s 退避原方法重发，最多两轮；</li>
+         *   <li>三次都失败才把错误交给页面，并留证。</li>
+         * </ol>
+         */
+        private void dyFetchStage(final String token, final String url, final String method,
+                                  final String body, final String cbName,
+                                  final DyParse parser, final int stage) {
+            android.util.Log.i("DyWorker", "req " + cbName + " " + method + " stage=" + stage + " " + url);
+            dyWorker().fetch(token, url, method, body, new DouyinWorker.Callback() {
+                @Override public void onResult(String tok, String raw) {
+                    String out = null;
+                    Exception err = null;
+                    try { out = parser.parse(raw); } catch (Exception e) { err = e; }
+                    String msg = err == null || err.getMessage() == null ? "" : err.getMessage();
+                    if (err != null) {
+                        boolean meth = dyMethodish(msg);
+                        boolean trans = dyTransientErr(raw, msg);
+                        if (stage < 2 && (meth || trans)) {
+                            /* 方法类第二轮才换方法；网络类重发同一方法就够（换方法解决不了断连） */
+                            final String nextMethod = (stage == 1 && meth)
+                                    ? ("GET".equals(method) ? "POST" : "GET") : method;
+                            final long delay = stage == 0 ? 1200L : 2400L;
+                            dyDiag(cbName, method, stage, msg, url);
+                            android.util.Log.i("DyWorker", "retry " + nextMethod + " " + cbName
+                                    + " stage=" + (stage + 1) + " after=" + delay + "ms: " + msg);
+                            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(
+                                    new Runnable() {
+                                        @Override public void run() {
+                                            dyFetchStage(tok, url, nextMethod, body, cbName, parser, stage + 1);
+                                        }
+                                    }, delay);
+                            return;
+                        }
+                    }
+                    if (out == null) {
+                        dyDiag(cbName, method, stage, msg.isEmpty() ? "final-fail" : msg, url);
+                        if (err instanceof DouyinWeb.ApiError) {
+                            out = biliErr(dyReadable(err));
+                        } else if (err != null) {
+                            android.util.Log.e("DyWorker", "parse-fail " + cbName + " ex=" + err
+                                    + " raw=" + (raw == null ? "null"
+                                    : raw.length() > 240 ? raw.substring(0, 240) : raw));
+                            out = biliErr(dyReadable(err));
+                        } else {
+                            out = biliErr("抖音没给出数据");
+                        }
+                    }
+                    dySend(tok, cbName, out);
+                }
+            });
+        }
+
+        /**
+         * 把抖音这一路的原始异常翻成人话。原来直接 {@link #readable} 兜底，
+         * 页面上就会出现「TypeError: Failed to fetch (-1)」这种谁也不想看的字。
+         */
+        private static String dyReadable(Exception e) {
+            String m = e == null ? "" : String.valueOf(e.getMessage());
+            if (m.contains("Failed to fetch") || m.contains("net::") || m.contains("Network")
+                    || m.contains("ECONN")) {
+                return "连不上抖音（网络断了或请求被掐断）";
+            }
+            if (m.contains("fetch timeout")) return "抖音 25 秒没回应";
+            if (m.contains("End of input") || m.contains("Unexpected end")) {
+                return "抖音返回了空数据";
+            }
+            if (m.contains("Failed to fetch") || m.contains("Unable to resolve host")) {
+                return "连不上抖音，检查一下网络";
+            }
+            return readable(e);
+        }
+
+        private static byte[] dyReadAll(File f) throws IOException {
+            FileInputStream in = new FileInputStream(f);
+            try {
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+                return bos.toByteArray();
+            } finally {
+                try { in.close(); } catch (IOException ignored) { }
+            }
+        }
+
+        /* —— 抖音播放地址短缓存（对齐 B 站 PREPARE_CACHE 的思路）——
+           列表页刚取回的 play_addr 最新鲜；TTL 收在 10 分钟，远小于直链自身的
+           有效期，过期就回落详情接口，不会拿旧地址硬播。
+           落一份到 files/dy-play.json：进程被系统杀掉重开后，10 分钟内的片子
+           仍然秒开，不用再走一遍签名 + 详情的 300~500ms。 */
+        private static final int DY_PLAY_MAX = 32;
+        private static final long DY_PLAY_TTL_MS = 10 * 60 * 1000L;
+        private static final String DY_PLAY_FILE = "dy-play.json";
+        private static volatile boolean dyPlayLoaded = false;
+        /** 抖音失败留证与播放地址落盘共用的单线程：不占主线程，也不跟识别线程抢盘。 */
+        private static final ExecutorService dyIo = Executors.newSingleThreadExecutor();
+        private static final LinkedHashMap<String, String[]> DY_PLAY =
+                new LinkedHashMap<String, String[]>(16, 0.75f, true) {
+                    @Override protected boolean removeEldestEntry(Map.Entry<String, String[]> e) {
+                        return size() > DY_PLAY_MAX;
+                    }
+                };
+
+        /** 首次用到缓存时把上次进程留下的那份读进来（只读一次，损坏就整份丢弃）。 */
+        private static void dyPlayLoadOnce() {
+            if (dyPlayLoaded) return;
+            synchronized (DY_PLAY) {
+                if (dyPlayLoaded) return;
+                dyPlayLoaded = true;
+            }
+            File dir = filesRoot;
+            if (dir == null) return;
+            try {
+                File f = new File(dir, DY_PLAY_FILE);
+                if (!f.isFile() || f.length() <= 0 || f.length() > 256 * 1024) return;
+                String text = new String(dyReadAll(f), "UTF-8");
+                JSONArray arr = new JSONArray(text);
+                long now = System.currentTimeMillis();
+                synchronized (DY_PLAY) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject o = arr.optJSONObject(i);
+                        if (o == null) continue;
+                        String id = o.optString("id", "");
+                        String play = o.optString("play", "");
+                        long ts = o.optLong("ts", 0);
+                        if (id.isEmpty() || play.isEmpty()) continue;
+                        if (now - ts > DY_PLAY_TTL_MS || ts > now) continue;
+                        DY_PLAY.put(id, new String[]{ play, String.valueOf(ts) });
+                    }
+                }
+            } catch (Throwable ignored) { }
+        }
+
+        /** 整表覆盖写（表最多 32 条，一次几 KB，摊到单线程写盘没压力）。 */
+        private static void dyPlayFlush() {
+            final File dir = filesRoot;
+            if (dir == null) return;
+            final String text;
+            synchronized (DY_PLAY) {
+                JSONArray arr = new JSONArray();
+                for (Map.Entry<String, String[]> e : DY_PLAY.entrySet()) {
+                    try {
+                        JSONObject o = new JSONObject();
+                        o.put("id", e.getKey());
+                        o.put("ts", Long.parseLong(e.getValue()[1]));
+                        o.put("play", e.getValue()[0]);
+                        arr.put(o);
+                    } catch (Throwable ignored) { }
+                }
+                text = arr.toString();
+            }
+            dyIo.execute(new Runnable() {
+                @Override public void run() {
+                    File tmp = new File(dir, DY_PLAY_FILE + ".tmp");
+                    File dst = new File(dir, DY_PLAY_FILE);
+                    try {
+                        FileOutputStream fo = new FileOutputStream(tmp, false);
+                        try { fo.write(text.getBytes("UTF-8")); } finally { fo.close(); }
+                        if (!tmp.renameTo(dst)) {
+                            /* 少数机型 rename 覆盖会失败：退回删旧再改名 */
+                            dst.delete();
+                            tmp.renameTo(dst);
+                        }
+                    } catch (Throwable ignored) {
+                        try { tmp.delete(); } catch (Throwable ignored2) { }
+                    }
+                }
+            });
+        }
+
+        private static void dyPlayPut(String id, JSONObject play) {
+            if (id == null || id.isEmpty() || play == null) return;
+            dyPlayLoadOnce();
+            synchronized (DY_PLAY) {
+                DY_PLAY.put(id, new String[]{ play.toString(), String.valueOf(System.currentTimeMillis()) });
+            }
+            dyPlayFlush();
+        }
+
+        private static JSONObject dyPlayGet(String id) {
+            dyPlayLoadOnce();
+            synchronized (DY_PLAY) {
+                String[] v = DY_PLAY.get(id);
+                if (v == null) return null;
+                try {
+                    if (System.currentTimeMillis() - Long.parseLong(v[1]) > DY_PLAY_TTL_MS) {
+                        DY_PLAY.remove(id);
+                        return null;
+                    }
+                    return new JSONObject(v[0]);
+                } catch (Exception e) {
+                    DY_PLAY.remove(id);
+                    return null;
+                }
+            }
+        }
+
+        /** play 里的备用 CDN 列表（url_list 全量），交给回环代理做节点退避。 */
+        private static String[] dyAlts(JSONObject play) {
+            if (play == null) return null;
+            JSONArray arr = play.optJSONArray("urls");
+            if (arr == null || arr.length() == 0) return null;
+            String[] out = new String[arr.length()];
+            for (int i = 0; i < arr.length(); i++) out[i] = arr.optString(i, "");
+            return out;
+        }
+
+        /** 准备播放（异步）：详情 → play_addr → 回环编号。页面只拿到 src。 */
+        @JavascriptInterface
+        public void dyPrepareAsync(String awemeId, String token) {
+            dyPrepare(awemeId, token, false);
+        }
+
+        /**
+         * 强制重新取址：跳过 list 短缓存。
+         *
+         * <p>暂停久了再播、或拖回旧位置时，短缓存里那个直链可能已经到期（CDN 回 403），
+         * 页面重试如果还走 {@link #dyPrepareAsync} 就会一直拿到同一个失效地址 ——
+         * 表现就是「点了重试还是转圈 / 播放失败」。这条口子只给失败重试用。
+         */
+        @JavascriptInterface
+        public void dyPrepareAsyncForce(String awemeId, String token) {
+            dyPrepare(awemeId, token, true);
+        }
+
+        private void dyPrepare(String awemeId, String token, boolean force) {
+            final String t0 = token == null ? "" : token.trim();
+            if (!BridgeGuard.okId(t0)) return;
+            final String id0 = awemeId == null ? "" : awemeId.trim();
+            if (BridgeGuard.dyId(id0) != null) { dySend(t0, "dyPrepareCb", biliErr("作品 id 不对")); return; }
+            if (dyCookie().isEmpty()) { dySend(t0, "dyPrepareCb", biliErr("还没绑定抖音")); return; }
+            /* 列表短缓存命中：直接换回环票，免一次详情接口（点作品秒开）。
+               force（失败重试）时跳过：缓存里那份很可能就是刚失败的那个过期直链。 */
+            JSONObject hit = force ? null : dyPlayGet(id0);
+            if (hit != null && !hit.optString("url", "").isEmpty()) {
+                try {
+                    String src = BiliStream.issue(hit.optString("url"), "dy", dyAlts(hit));
+                    android.util.Log.i("DyWorker", "prep-hit " + id0);
+                    dySend(t0, "dyPrepareCb", new JSONObject().put("ok", true)
+                            .put("src", src)
+                            .put("id", id0)
+                            .put("title", hit.optString("title"))
+                            .put("duration", hit.optLong("duration"))
+                            .put("width", hit.optInt("width"))
+                            .put("height", hit.optInt("height"))
+                            .put("cover", hit.optString("cover"))
+                            .put("upper", hit.optString("upper")).toString());
+                    return;
+                } catch (Exception ignored) { /* 换票失败就回落详情接口 */ }
+            }
+            if (force) android.util.Log.i("DyWorker", "prep-force " + id0);
+            dyFetch(t0, DouyinWeb.detailUrl(id0), "GET", null, "dyPrepareCb", new DyParse() {
+                @Override public String parse(String raw) throws Exception {
+                    JSONObject aweme = DouyinWeb.awemeOfDetail(DouyinWeb.dataOf(raw));
+                    if (aweme == null) throw new DouyinWeb.ApiError(-1, "没拿到这条作品的详情");
+                    JSONObject play = DouyinWeb.playOf(aweme);
+                    String url = play.optString("url", "");
+                    if (url.isEmpty()) throw new DouyinWeb.ApiError(-1, "这条没有可播地址（可能是图文 / 付费 / 地区限制）");
+                    dyPlayPut(id0, play);
+                    String src = BiliStream.issue(url, "dy", dyAlts(play));
+                    return new JSONObject().put("ok", true)
+                            .put("src", src)
+                            .put("id", aweme.optString("aweme_id"))
+                            .put("title", play.optString("title"))
+                            .put("duration", play.optLong("duration"))
+                            .put("width", play.optInt("width"))
+                            .put("height", play.optInt("height"))
+                            .put("cover", play.optString("cover"))
+                            .put("upper", play.optString("upper")).toString();
+                }
+            });
+        }
+
+        private long parseCursor(String s) {
+            try { return Long.parseLong(s == null || s.trim().isEmpty() ? "0" : s.trim()); }
+            catch (Exception e) { return -1; }
+        }
+
+        private interface DyParse { String parse(String raw) throws Exception; }
+
+        private void dyFetch(final String token, final String url, String method, String body,
+                             final String cbName, final DyParse parser) {
+            /* 播放取址、详情这类「一次只发一单」的请求以前完全没有重试：
+               25s 看门狗超时或连接被掐 → 直接把错误甩到页面上，用户看到的就是
+               「偶尔一次取播放地址失败」。走同一套阶梯，失败同样留证。 */
+            dyFetchStage(token, url, method, body, cbName, parser, 0);
+        }
+
+        private void dySend(String token, String cbName, String json) {
+            try {
+                MainActivity.pushJs("window." + cbName + "&&" + cbName + "("
+                        + JSONObject.quote(token) + "," + JSONObject.quote(json) + ")");
+            } catch (Throwable ignored) { }
+        }
+
+
+        /* ==================== 本地视频库（独立于 B 站 / 抖音） ==================== */
+
+        /** 列表（同步）：私有目录小 JSON + 缩略图，读盘即回，不必异步。 */
+        @JavascriptInterface
+        public String lvList() {
+            try {
+                return new JSONObject().put("ok", true)
+                        .put("list", LocalVideoStore.list(MainActivity.this)).toString();
+            } catch (Exception e) {
+                return biliErr(readable(e));
+            }
+        }
+
+        /** 打开系统文件选择器多选视频；结果经 onActivityResult → 逐条复制入库。 */
+        @JavascriptInterface
+        public void lvPick() {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    i.addCategory(Intent.CATEGORY_OPENABLE);
+                    i.setType("video/*");
+                    i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+                    i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    try {
+                        startActivityForResult(i, REQ_LV_PICK);
+                    } catch (Exception e) {
+                        js("window.toast&&window.toast(" + quote("打不开文件选择器") + ")");
+                    }
+                }
+            });
+        }
+
+        /** 删除一条（同步）：媒体 + 缩略图 + 索引，并撤掉指向它的播放票。 */
+        @JavascriptInterface
+        public String lvDelete(String id) {
+            final String id0 = id == null ? "" : id.trim();
+            if (BridgeGuard.lvId(id0) != null) return biliErr("视频 id 不对");
+            try {
+                String path = LocalVideoStore.delete(MainActivity.this, id0);
+                if (path == null) return biliErr("这条视频已经不在了");
+                BiliStream.revokeLocalPath(path);
+                return new JSONObject().put("ok", true).toString();
+            } catch (Exception e) {
+                return biliErr(readable(e));
+            }
+        }
+
+        /** 准备播放（异步）：私有文件 → 回环编号。页面只拿到 src，与 B 站 / 抖音同纪律。 */
+        @JavascriptInterface
+        public void lvPrepareAsync(String id, String token) {
+            final String t0 = token == null ? "" : token.trim();
+            if (!BridgeGuard.okId(t0)) return;
+            final String id0 = id == null ? "" : id.trim();
+            if (BridgeGuard.lvId(id0) != null) { dySend(t0, "lvPrepareCb", biliErr("视频 id 不对")); return; }
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    String out;
+                    try {
+                        java.io.File f = LocalVideoStore.fileOf(MainActivity.this, id0);
+                        if (f == null) throw new Exception("这条视频已经不在了");
+                        JSONObject meta = LocalVideoStore.metaOf(MainActivity.this, id0);
+                        String src = BiliStream.issueLocal(f.getAbsolutePath());
+                        out = new JSONObject().put("ok", true)
+                                .put("src", src)
+                                .put("id", id0)
+                                .put("title", meta == null ? "本地视频" : meta.optString("title", "本地视频"))
+                                .put("duration", meta == null ? 0 : meta.optLong("duration", 0))
+                                .put("cover", LocalVideoStore.thumbOf(MainActivity.this, id0))
+                                .put("upper", "本地视频").toString();
+                    } catch (Exception e) {
+                        out = biliErr(readable(e));
+                    } catch (Throwable e) {
+                        out = biliErr(e.toString());
+                    }
+                    dySend(t0, "lvPrepareCb", out);
+                }
+            }).start();
+        }
+
         /**
          * 准备播放：取分 P 的 cid → 取 playurl 直链 → 立刻换成回环编号。
          *
@@ -1802,10 +3136,11 @@ public class MainActivity extends Activity {
          * 拖进度条的 Range 由 BiliStream 透传。
          */
         /* —— 播放准备结果的短缓存：切集与相邻集预取共用 ——
-           同一个 bvid|page 在 5 分钟内再问，直接回上次的 JSON，省掉 view+playurl 两次 API。
-           票本身 2 小时，所以缓存过期只影响「要不要重新取地址」，不影响已在播的流。 */
-        private static final int PREPARE_CACHE_MAX = 6;
-        private static final long PREPARE_CACHE_TTL_MS = 5 * 60 * 1000L;
+           同一个 bvid|page 在 10 分钟内再问，直接回上次的 JSON，省掉 view+playurl 两次 API。
+           票本身 2 小时，所以缓存过期只影响「要不要重新取地址」，不影响已在播的流。
+           容量 24：覆盖「列表预热前几条 + 最近播过的几条 + 相邻集预取」，互不挤掉。 */
+        private static final int PREPARE_CACHE_MAX = 24;
+        private static final long PREPARE_CACHE_TTL_MS = 10 * 60 * 1000L;
         private static final LinkedHashMap<String, String[]> PREPARE_CACHE =
                 new LinkedHashMap<String, String[]>(PREPARE_CACHE_MAX, 0.75f, true) {
                     @Override protected boolean removeEldestEntry(Map.Entry<String, String[]> e) {
@@ -1910,6 +3245,64 @@ public class MainActivity extends Activity {
             return prepareJson(bvid, page, cookie, key, true);
         }
 
+        /** 异步版 biliPrepare：缓存命中立刻回执；未命中把 view+playurl 挪去后台线程，
+            JS 线程不再被取地址冻住。同一集若正在预取，等它的结果（最多 5 秒），不重复发请求。 */
+        @JavascriptInterface
+        public void biliPrepareAsync(String bvid, String pageStr, String token) {
+            final String t0 = token == null ? "" : token.trim();
+            if (t0.isEmpty() || t0.length() > 40) return;
+            String bad = BridgeGuard.biliBvid(bvid);
+            if (bad != null) { sendPrepare(t0, biliErr(bad)); return; }
+            final String bv0 = bvid == null ? "" : bvid.trim();
+            final int page;
+            try {
+                page = Integer.parseInt(pageStr == null || pageStr.trim().isEmpty() ? "1" : pageStr.trim());
+            } catch (Exception e) {
+                sendPrepare(t0, biliErr("分 P 不是数字"));
+                return;
+            }
+            bad = BridgeGuard.biliPage(page);
+            if (bad != null) { sendPrepare(t0, biliErr(bad)); return; }
+            final String key = prepareKey(bv0, page);
+            String hit = cacheGet(key);
+            if (hit != null) {
+                android.util.Log.d("BILI_PREP", "prep-hit " + bv0 + " P" + page);
+                prefetchNext(bv0, page);
+                sendPrepare(t0, hit);
+                return;
+            }
+            new Thread(new Runnable() {
+                @Override public void run() {
+                    String out = null;
+                    boolean waiting;
+                    synchronized (PREPARE_CACHE) { waiting = PREPARING.contains(key); }
+                    long deadline = System.currentTimeMillis() + 5000L;
+                    while (waiting && System.currentTimeMillis() < deadline) {
+                        try { Thread.sleep(60L); } catch (InterruptedException ie) { break; }
+                        out = cacheGet(key);
+                        if (out != null) break;
+                        synchronized (PREPARE_CACHE) { waiting = PREPARING.contains(key); }
+                    }
+                    if (out != null) {
+                        android.util.Log.d("BILI_PREP", "prep-hit(wait) " + bv0 + " P" + page);
+                        prefetchNext(bv0, page);
+                    } else {
+                        String cookie = biliCookie();
+                        if (cookie.isEmpty()) out = biliErr("还没绑定哔哩哔哩");
+                        else out = prepareJson(bv0, page, cookie, key, true);
+                    }
+                    sendPrepare(t0, out);
+                }
+            }, "bili-prepare").start();
+        }
+
+        private void sendPrepare(String token, String json) {
+            try {
+                MainActivity.pushJs("window.biliPrepareCb&&biliPrepareCb("
+                        + JSONObject.quote(token) + "," + JSONObject.quote(json) + ")");
+            } catch (Throwable ignored) { }
+        }
+
         /** 页面显式请求预取（进入播放器后调用）；不阻塞 JS，失败静默。 */
         @JavascriptInterface
         public void biliPrefetch(String bvid, String pageStr) {
@@ -1944,7 +3337,9 @@ public class MainActivity extends Activity {
 
         private String prepareJson(String bvid, int page, String cookie, String key, boolean chain) {
             try {
+                long tView0 = System.currentTimeMillis();
                 JSONObject v = BiliWeb.view(cookie, bvid);
+                long tView1 = System.currentTimeMillis();
                 JSONArray pages = v.optJSONArray("pages");
                 if (pages == null || pages.length() == 0) return biliErr("这条视频没有可播的分 P");
                 if (page > pages.length()) return biliErr("没有第 " + page + " P");
@@ -1953,9 +3348,27 @@ public class MainActivity extends Activity {
                 /* 先按 720P 要（qn=64），拿不到上游会自动降到账号/接口允许的最高档；
                    html5 直链通常封顶 480P 以下，这个值是「尽量好」，不是保证。 */
                 JSONObject play = BiliWeb.play(cookie, bvid, cid, 64);
+                long tPlay1 = System.currentTimeMillis();
+                android.util.Log.d("BILI_PREP", "bvid=" + bvid + " P" + page
+                        + " view=" + (tView1 - tView0) + "ms play=" + (tPlay1 - tView1) + "ms");
                 String url = play.optString("url", "");
                 if (url.isEmpty()) return biliErr("这条视频没有可播地址（可能是付费 / 番剧 / 地区限制）");
                 String src = BiliStream.issue(url);
+                /* 多段 durl：每段各签一张票，页面按顺序连播。只签第 1 段的话，
+                   长视频播到第一段末尾就停了，用户会以为片子坏了。 */
+                JSONArray segs = new JSONArray();
+                JSONArray urls = play.optJSONArray("urls");
+                JSONArray segSizes = play.optJSONArray("segSizes");
+                if (urls != null && urls.length() > 1) {
+                    for (int i = 0; i < urls.length() && i < 12; i++) {
+                        String u = urls.optString(i, "");
+                        if (u.isEmpty()) continue;
+                        JSONObject s = new JSONObject();
+                        s.put("src", BiliStream.issue(u));
+                        s.put("size", segSizes == null ? 0L : segSizes.optLong(i));
+                        segs.put(s);
+                    }
+                }
                 /* 分P标题清单：选集列表要显示每集题目（长条选集用），一次带回去省一次网络请求 */
                 JSONArray parts = new JSONArray();
                 for (int i = 0; i < pages.length(); i++) {
@@ -1977,6 +3390,7 @@ public class MainActivity extends Activity {
                         .put("qualityName", play.optString("qualityName", ""))
                         .put("size", play.optLong("size", 0L))
                         .put("duration", pg.optLong("duration", 0L))
+                        .put("segs", segs)
                         .put("src", src).toString();
                 cachePut(key, json);
                 if (chain) prefetchNext(bvid, page);
@@ -2153,7 +3567,7 @@ public class MainActivity extends Activity {
             }
         }
 
-        /** 10 个工具的 schema（Java ToolRegistry 唯一真源）；MCP 与 AgentLoop 共用。 */
+        /** 12 个工具的 schema（Java ToolRegistry 唯一真源）；MCP 与 AgentLoop 共用。 */
         @JavascriptInterface
         public String toolSchemas() {
             return com.fan.shuatiku.agent.ToolRegistry.schemasJson();
@@ -2713,3 +4127,4 @@ public class MainActivity extends Activity {
         }
     }
 }
+

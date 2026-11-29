@@ -30,7 +30,7 @@ var CHAT_LOCAL_TOOLS = [
         }, required: ["type", "stem"], additionalProperties: false } }
     }, required: ["questions"], additionalProperties: false } } }
 ];
-/* 页面用的 tools 参数：10 个注册工具（Java ToolRegistry 的 schema）+ 两个页面本地工具。
+/* 页面用的 tools 参数：12 个注册工具（Java ToolRegistry 的 schema）+ 两个页面本地工具。
    注册工具的顺序由 Registry 固定；本地工具排在后面，避免和 MCP 的名字撞车。 */
 function chatTools() {
   var out = [], reg = typeof mcpRegistryTools === "function" ? mcpRegistryTools() : [], i;
@@ -48,11 +48,18 @@ function chatTools() {
 var chatMsgs = [], chatBusy = false, chatUnread = false, chatSeq = 0;
 /* T2：HITL 待确认 / AgentLoop 本地兜底（没有原生桥时，至少写操作仍要预览） */
 var chatPendingTool = null, chatHitlSeq = 0, chatHitlPaused = false, chatLastRun = null;
+/* 询问用户：模型调 ask_user 时挂起这一轮，底部升起弹窗等选择。
+   chatAskReq 就是那次等待的 promise 句柄；关弹窗/停止/新 ask 都以「跳过」收口。 */
+var chatAskReq = null, chatAskSeq = 0;
 var chatInterrupt = "";
 /* 截断的工具调用不在原地硬续：另起一条隐藏续跑，让新一轮带着工具定义执行 */
 var chatToolResume = "", chatToolResumeLeft = 0;
 var localApproved = {};
-var HITL_TOOLS = { write_answers: 1, write_explanations: 1, delete_plan: 1 };
+var HITL_TOOLS = { write_answers: 1, write_explanations: 1, delete_plan: 1, edit_questions: 1 };
+/* 会改状态的工具（与 Java AgentLoop.MUTATING_TOOLS 对齐）：同一组参数重放按幂等拒。
+   读工具（list_* / get_current_question / ask_user）不在此列——写完题库再查一遍是正常收尾。 */
+var MUTATING_TOOLS = { import_bank: 1, import_attachment: 1, write_answers: 1, write_explanations: 1,
+  edit_questions: 1, create_plan: 1, update_plan: 1, delete_plan: 1, notify_phone: 1 };
 var chatWait = {};
 var chatLastId = "", chatGuard = 0;
 /* 每次 run 递增；chatStop 也递增。run 内的所有 await 断点比对自身 epoch，
@@ -65,16 +72,61 @@ var chatRunEpoch = 0;
    这样升级上来的人不会丢掉之前的聊天记录。 */
 var chatConvs = [], chatCurId = "";
 var LS_CV = "stk.convs.v1";
+/* 存档预算：整份会话存档的字符上限（localStorage 按 UTF-16 计，留足余量）。
+   超了先缩旧消息的过程明细，再缩每个会话保留的条数，最后才丢最旧的会话——
+   以前只有 60→30→12 砍会话这一档，长会话带满 loopTrace 时会直接掉整段历史。 */
+var CHAT_SAVE_BUDGET = 1600000;
+var CHAT_SAVE_MSG_MAX = 200;
+var CHAT_SAVE_FULL_RECENT = 20;
+var CHAT_SAVE_KEYS = ["id", "t", "role", "text", "hidden", "file", "fileChars"];
+function chatSaveMsg(m, full) {
+  var o = {}, i, k;
+  for (i = 0; i < CHAT_SAVE_KEYS.length; i++) {
+    k = CHAT_SAVE_KEYS[i];
+    if (m[k] !== undefined) o[k] = m[k];
+  }
+  if (Array.isArray(m.tools) && m.tools.length) {
+    o.tools = full ? m.tools.slice(0, 20)
+      : m.tools.slice(-8).map(function (t) { return String(t).slice(0, 200); });
+  }
+  if (full) {
+    if (m.reasoning) o.reasoning = m.reasoning;
+    if (m.loopTrace) o.loopTrace = m.loopTrace;
+    if (m.fileText) o.fileText = m.fileText;
+    if (m.ctx !== undefined) o.ctx = m.ctx;
+    if (m.imgs !== undefined) o.imgs = m.imgs;
+  }
+  return o;
+}
+/* 老消息只留「正文 + 工具摘要」：loopTrace / 思考 / 附件全文 / 图片都只在最近 20 条里保真 */
+function chatSavePayload(convs, msgKeep, fullRecent) {
+  return { cur: chatCurId, list: convs.map(function (c) {
+    var msgs = c.msgs.slice(-msgKeep);
+    return { id: c.id, title: c.title, at: c.at, mode: c.mode || "",
+             msgs: msgs.map(function (m, i) {
+               return chatSaveMsg(m, i >= msgs.length - fullRecent);
+             }) };
+  }) };
+}
 function chatConvSave() {
-  /* 写满配额不是静默失败的借口：先按 60→30→12 逐级砍最旧的会话重试，
-     还写不进才算真失败，交给 storeWarnFull 提示用户。以前的写法吞异常，
-     用户看不到任何反馈，重启就回滚到上一次成功的存档（最近对话全丢）。 */
+  /* 逐级降档：先保全部会话、缩过程明细；再缩会话条数；最后才丢最旧的会话。
+     写满配额仍失败才交给 storeWarnFull 提示用户。 */
   var tiers = [60, 30, 12];
   for (var t = 0; t < tiers.length; t++) {
-    var keep = chatConvs.slice(0, tiers[t]);   /* 最多留 N 个会话，再多就砍最旧的 */
-    var ok = store.write(LS_CV, { cur: chatCurId, list: keep.map(function (c) {
-      return { id: c.id, title: c.title, at: c.at, mode: c.mode || "", msgs: c.msgs.slice(-200) };
-    }) });
+    var keep = chatConvs.slice(0, tiers[t]);
+    var pack = chatSavePayload(keep, CHAT_SAVE_MSG_MAX, CHAT_SAVE_FULL_RECENT);
+    if (JSON.stringify(pack).length > CHAT_SAVE_BUDGET) {
+      pack = chatSavePayload(keep, 60, 10);
+    }
+    if (JSON.stringify(pack).length > CHAT_SAVE_BUDGET) {
+      pack = chatSavePayload(keep, 20, 0);
+    }
+    /* 还超预算：从最旧的会话开始丢，直到装得下（至少留一个） */
+    while (keep.length > 1 && JSON.stringify(pack).length > CHAT_SAVE_BUDGET) {
+      keep = keep.slice(0, keep.length - 1);
+      pack = chatSavePayload(keep, 20, 0);
+    }
+    var ok = store.write(LS_CV, pack);
     if (ok) {
       chatConvs = keep;
       /* 旧版单会话存档（LS.c）已全部并入 LS_CV，留着只是白占一半配额：成功后删掉 */
@@ -82,6 +134,17 @@ function chatConvSave() {
       if (storeWarned) storeWarned = false;
       return true;
     }
+  }
+  /* 预算按字符估，实际配额可能更低：最后一招只留正文摘要，必要时才从最旧会话开始丢，
+     好过整份写不进去、重启回滚到很久以前（用户会以为最近对话全丢了）。 */
+  var last = chatConvs.slice(0, 12);
+  while (last.length) {
+    if (store.write(LS_CV, chatSavePayload(last, 20, 0))) {
+      chatConvs = last;
+      if (storeWarned) storeWarned = false;
+      return true;
+    }
+    last = last.slice(0, last.length - 1);
   }
   storeWarnFull();
   return false;
@@ -590,36 +653,115 @@ function chatDrop(m) {
   var i = chatMsgs.indexOf(m);
   if (i >= 0) chatMsgs.splice(i, 1);
 }
-/* 工具循环 / 对话循环的进度只在这里显示一句话：聊天界面上除用户发言之外，
-   只应该有这一个「正在做什么」的转圈提示。 */
-var chatWork = { title: "", steps: [], count: 0 };
-function chatWorkText() { return chatWork.title || "正在想…"; }
-/* 开源 agent（Cline / LobeChat）的做法：工作时把调用列成一串步骤，
-   当前这步在跑、跑完打勾、失败打叉。这里最多留 8 行，旧的滚掉。 */
+/* 工具循环 / 对话循环的进度与完整轨迹：
+   steps / count / title 保持原有字段供页面与测试复用；rounds 记录每一轮思考与工具调用，
+   供卡片堆叠与时间线弹窗实时渲染，并在收口时挂到回答消息的 loopTrace 上。 */
+var chatWork = { title: "", act: "", actState: "", steps: [], count: 0, round: 0, maxRounds: 0, startedAt: 0, rounds: [] };
+function chatWorkReset() {
+  chatWork = { title: "", act: "", actState: "", steps: [], count: 0, round: 0, maxRounds: 0, startedAt: Date.now(), rounds: [] };
+}
+function chatWorkEnsure(maxRounds) {
+  if (!chatWork || typeof chatWork !== "object") chatWorkReset();
+  if (!Array.isArray(chatWork.steps)) chatWork.steps = [];
+  if (!Array.isArray(chatWork.rounds)) chatWork.rounds = [];
+  if (typeof chatWork.act !== "string") chatWork.act = "";
+  if (typeof chatWork.actState !== "string") chatWork.actState = "";
+  if (typeof chatWork.count !== "number") chatWork.count = chatWork.steps.length;
+  if (typeof chatWork.round !== "number") chatWork.round = 0;
+  if (maxRounds) chatWork.maxRounds = maxRounds;
+  if (!chatWork.startedAt) chatWork.startedAt = Date.now();
+  return chatWork;
+}
+function chatWorkText() { return (chatWork && chatWork.title) || "正在想…"; }
+/* 进行中占位精简为一颗打字气泡：标题 + 当前动作 + 旋转点。思考与工具步的
+   过程细节全部内联到回答消息里（见 chatTraceBlocksHtml），不再有独立轨迹面板。
+   当前动作只留一行：用户在等的时候能立刻看到「正在查哪个库」和「哪一步失败」，
+   失败后也保留到下一次动作，不会被下一轮的「正在想」立刻盖掉。 */
 function chatWorkHtml() {
-  var h = esc(chatWorkText());
-  if (chatWork.steps.length) {
-    h += '<span class="wlist">' + chatWork.steps.map(function (s) {
-      return '<i class="' + (s.ok ? "ok" : "err") + '">' + (s.ok ? "✓" : "×") + "</i>" + esc(s.t);
-    }).join("<br>") + "</span>";
-  }
-  return h;
+  var act = (chatWork && chatWork.act) || "";
+  var st = (chatWork && chatWork.actState) || "";
+  var dot = st === "err" ? "✕ " : (st === "ok" ? "✓ " : "");
+  return '<span class="lw-ttl">' + esc(chatWorkText()) + "</span>" +
+    (act ? '<span class="lw-act' + (st === "err" ? " bad" : "") + '">' +
+      dot + esc(act) + "</span>" : "");
 }
 function chatWorkRepaint() {
   var el = document.getElementById("chatWork");
   var box = el && el.querySelector ? el.querySelector(".wtxt") : null;
   if (box) box.innerHTML = chatWorkHtml();   /* 只重画这一块，不碰整个列表 */
 }
-function chatWorkTitle(t) { chatWork.title = t; chatWorkRepaint(); }
-function chatWorkStep(text, ok, asNew) {
+function chatWorkTitle(t) { chatWorkEnsure(); chatWork.title = t; chatWorkRepaint(); }
+/* state: "run" 进行中 / "ok" 已完成 / "err" 失败（打叉并标红）。 */
+function chatWorkAction(text, state) {
+  var w = chatWorkEnsure();
+  w.act = String(text || "").slice(0, 90);
+  w.actState = state || "run";
+  chatWorkRepaint();
+}
+function chatWorkStep(text, ok, asNew, meta) {
+  var w = chatWorkEnsure();
+  var item = { t: text, ok: ok !== false };
+  if (meta && typeof meta === "object") {
+    if (meta.round) item.round = meta.round;
+    if (typeof meta.ms === "number") item.ms = meta.ms;
+    if (meta.tool) item.tool = meta.tool;
+  }
   if (asNew) {
-    chatWork.steps.push({ t: text, ok: ok !== false });
-    if (chatWork.steps.length > 8) chatWork.steps.shift();
-    chatWork.count++;
-  } else if (chatWork.steps.length) {
-    chatWork.steps[chatWork.steps.length - 1] = { t: text, ok: ok !== false };
+    w.steps.push(item);
+    if (w.steps.length > 8) w.steps.shift();
+    w.count++;
+  } else if (w.steps.length) {
+    w.steps[w.steps.length - 1] = item;
   }
   chatWorkRepaint();
+}
+function chatLoopFmtMs(ms) {
+  if (typeof ms !== "number" || ms < 0) return "";
+  return ms >= 1000 ? (ms / 1000).toFixed(1) + "s" : Math.round(ms) + "ms";
+}
+function chatLoopArgsText(name, args) {
+  if (!args || typeof args !== "object") return "";
+  var keys = Object.keys(args), parts = [];
+  for (var i = 0; i < keys.length && parts.length < 4; i++) {
+    var k = keys[i], v = args[k];
+    if (v === undefined || v === null || v === "") continue;
+    var sv;
+    if (Array.isArray(v)) sv = v.length + " 项";
+    else if (typeof v === "object") sv = "{…}";
+    else sv = String(v).replace(/\s+/g, " ").trim().slice(0, 28);
+    parts.push(k + ": " + sv);
+  }
+  return parts.join(" · ").slice(0, 140);
+}
+function chatLoopCapTrace(rounds) {
+  var list = Array.isArray(rounds) ? rounds.slice(-10) : [];
+  var out = [];
+  for (var i = 0; i < list.length; i++) {
+    var r = list[i] || {};
+    var calls = Array.isArray(r.calls) ? r.calls.slice(0, 10).map(function (c) {
+      return {
+        name: String(c.name || ""),
+        label: String(c.label || c.name || ""),
+        argsSummary: String(c.argsSummary || "").slice(0, 160),
+        resultSummary: String(c.resultSummary || "").slice(0, 200),
+        ok: c.ok !== false && c.status !== "err",
+        status: String(c.status || (c.ok === false ? "err" : "ok")),
+        ms: typeof c.ms === "number" ? c.ms : 0
+      };
+    }) : [];
+    var th = String(r.thinking || "");
+    if (th.length > 4000) th = th.slice(0, 4000) + "\n…（已截断，完整正文共 " + r.thinking.length + " 字）";
+    if (!th && !calls.length) continue;
+    out.push({
+      round: r.round || (i + 1),
+      status: String(r.status || "done"),
+      thinking: th,
+      thinkingChars: String(r.thinking || "").length,
+      ms: typeof r.ms === "number" ? r.ms : 0,
+      calls: calls
+    });
+  }
+  return out;
 }
 function chatHasLive() {
   for (var i = chatMsgs.length - 1; i >= 0; i--) if (chatMsgs[i].live) return true;
@@ -704,6 +846,9 @@ function mdToHtml(src) {
   }
   while (i < lines.length) {
     var line = lines[i];
+    /* 组件原位标记：独立成块，别被当成段落文字包进 <p>（mdInline 会转义掉注释） */
+    var mk = line.match(/^\s*<!--oui:(\d+)-->\s*$/);
+    if (mk) { flushP(); out.push(mk[0].trim()); i++; continue; }
     var fence = line.match(/^\s*```([A-Za-z0-9_+-]*)\s*$/);
     if (fence) {
       flushP();
@@ -769,9 +914,12 @@ function mdToHtml(src) {
   flushP();
   return out.join("");
 }
-/* ---- OpenUI 卡片：正文里的 ```openui-lang 围栏画成可点组件 ----
-   围栏交给 ui/openui-ui.js（window.renderOpenUI）画，余下的正文照旧走 Markdown；
-   解析不出来就把源码原样回填到槽位里（不静默丢内容），绝不留给用户一块空框。
+/* ---- OpenUI 组件：正文里的 ```openui-lang 围栏就地画成组件 ----
+   组件不再单独占一个卡框、也不再统一堆在回答下面：围栏在正文的哪个位置，
+   组件就长在那个位置，和文字交替排（字形结合表达）。
+   做法是 mdFor 把每段围栏换成一个占位标记（HTML 注释），正文照旧走 Markdown，
+   落地后再把真组件挂进标记所在的槽位（renderOpenUI 返回 DOM，拼不进字符串）。
+   解析不出来就把源码原样回填（不静默丢内容），绝不留一块空框。
    缓存按「消息 id + 原文」失效，和 MD_CACHE 一个路子。 */
 /* 闭合围栏必须是「独立的 ```」——后面只跟空白/换行或到结尾，才算结束。
    以前的 `([\s\S]*?)``` 会撞上卡片正文里字面出现的 ``` （比如 Code("```js")），
@@ -824,54 +972,54 @@ function ouiBareFence(text) {
   return null;
 }
 var OUI_CACHE = {};
+/* 正文里的占位标记：mdToHtml 会原样放过 HTML 注释，落地后 chatOuiMount 按它认槽位。
+   用注释而不是 <div>：注释不会把 Markdown 的段落/列表切开，插在列表项中间也不断结构。 */
+var OUI_MARK_RE = /<!--oui:(\d+)-->/g;
+function ouiMarkHtml(i) { return '<!--oui:' + i + '-->'; }
+function ouiSlotDiv(id, i) {
+  return '<div class="oui-slot" data-oui="' + esc(id + "#" + i) + '"></div>';
+}
 function ouiSplit(m) {
   var id = (m && m.id) || "";
   var text = String((m && m.text) || "");
   var c = OUI_CACHE[id];
   if (c && c.t === text) return c;
-  /* srcs 收**全部**围栏：一条回答画两张卡是正常写法（先总览再明细）。
-     以前只 match 第一段，第二段会留在正文里被 mdToHtml 当代码块渲染成源码。 */
+  /* srcs 收**全部**围栏，且**保留它们在正文里的位置**：一条回答里
+     「文字 → 表 → 文字 → 图」是正常写法，组件要跟着文字走，不是全摘到末尾。 */
   var out = { t: text, text: text, src: "", srcs: [] };
-  var re = new RegExp(UI_FENCE.source, "gi"), mm, raws = [];
+  var re = new RegExp(UI_FENCE.source, "gi"), mm, n = 0, marked = text, hit = false;
   while ((mm = re.exec(text))) {
     var body = String(mm[1] || "").trim();
     if (!body) continue;
     out.srcs.push(body);
-    raws.push(mm[0]);
+    hit = true;
+    /* 围栏两侧留空行：组件是一个独立块，别和上一段的句子挤在同一个段落里 */
+    marked = marked.replace(mm[0], "\n\n" + ouiMarkHtml(n) + "\n\n");
+    n++;
+  }
+  if (!hit) {
+    /* 模型漏了语言标签的裸围栏：只认第一条（和以前一样），后面的照旧当代码块 */
+    var loose = ouiBareFence(text);
+    if (loose) {
+      out.srcs = [loose.src];
+      marked = text.replace(loose.raw, "\n\n" + ouiMarkHtml(0) + "\n\n");
+    }
   }
   if (out.srcs.length) {
     out.src = out.srcs[0];
-    var rest = text;
-    for (var i = 0; i < raws.length; i++) rest = rest.replace(raws[i], "");
-    /* 剩下的那段里再出现 ```openui 一定是没闭合的（闭合的上面已被整段摘掉）：
-       中途「停止」留下的半截源码不是给用户读的东西，和流式期间一样藏掉 */
-    out.text = stripUIFence(rest).replace(/\n{3,}/g, "\n\n").trim();
+    /* 没闭合的围栏（中途「停止」留下的半截源码）：只藏围栏之后那一段，
+       已经画好的组件和前面的文字都留着，不像以前那样一刀切到第一个围栏就没了 */
+    out.text = stripUIFence(marked).replace(/\n{3,}/g, "\n\n").trim();
   } else {
-    var loose = ouiBareFence(text);
-    if (loose) {
-      out.src = loose.src;
-      out.srcs = [loose.src];
-      out.text = stripUIFence(text.replace(loose.raw, "")).replace(/\n{3,}/g, "\n\n").trim();
-    } else {
-      var cut = stripUIFence(text);
-      if (cut !== text) out.text = cut;
-    }
+    var cut = stripUIFence(text);
+    if (cut !== text) out.text = cut;
   }
   if (Object.keys(OUI_CACHE).length > 60) OUI_CACHE = {};
   OUI_CACHE[id] = out;
   return out;
 }
-/* 每条围栏一个槽位，键是「消息 id#序号」：挂载、悬浮窗、重画都按这个键认卡片。
-   一条消息只挂一张卡时键是 id#0，与旧的 data-oui="id" 不再兼容——两边都改了。 */
-function ouiSlotHtml(m) {
-  var parts = (ouiSplit(m).srcs) || [];
-  var id = (m && m.id) || "";
-  var h = "";
-  for (var i = 0; i < parts.length; i++) {
-    h += '<div class="oui-slot" data-oui="' + esc(id + "#" + i) + '"></div>';
-  }
-  return h;
-}
+/* 兼容旧调用：正文里的围栏都已在原位留了标记，这里不再另起一排卡框。 */
+function ouiSlotHtml() { return ""; }
 /* 模型常把 OpenUI 写成 Card { Text(...) ... } 这种块语法，官方解析器只认 root = ...。
    这里做一个窄归一：只处理单层 Card 块，组件参数里的 name= 值转成位置参数；
    认不出的行直接跳过，归一失败就原样交给 renderOpenUI（它会安全失败，不留空框）。 */
@@ -1299,11 +1447,15 @@ function chatOuiFallbackAll(root) {
     if (src) ouiFallbackInto(slot, src);
   }
 }
-/* 气泡的 innerHTML 落地后再把围栏里的界面挂成真组件：
-   renderOpenUI 返回的是 DOM 元素，拼不进字符串，只能后挂。 */
+/* 正文的 innerHTML 落地后再把围栏里的界面挂成真组件：
+   renderOpenUI 返回的是 DOM 元素，拼不进字符串，只能后挂。
+   槽位在正文原位（mdFor 换进去的），所以组件天然和文字交替排。 */
 function chatOuiMount(root) {
   if (!root || !root.querySelectorAll) return;
   ouiBindScrollDismiss();
+  var slots = root.querySelectorAll("[data-oui]");
+  /* 一个槽都没有就不必碰 core：这一轮没出组件，别为它付一次 533KB 的解析 */
+  if (!slots.length) return;
   if (!window.OpenUI) {
     /* 卡片源码已经在屏幕上了，core 还在路上：拉一次再回来挂（同一份 root 复用）。
        __ouiWaiting 防重入，否则两次渲染会把同一张卡挂两遍。 */
@@ -1315,7 +1467,6 @@ function chatOuiMount(root) {
     });
     return;
   }
-  var slots = root.querySelectorAll("[data-oui]");
   for (var i = 0; i < slots.length; i++) {
     var slot = slots[i];
     /* 键是「消息 id#序号」：同一条消息可能挂多张卡，序号取这条消息的第几段围栏 */
@@ -1393,130 +1544,47 @@ function ouiWinSlot(mid) {
   }
   return null;
 }
-/* 点卡片本体就展开。不能用 openui-ui 的 bindTap：它 preventDefault，会把从卡片上
-   起手的滚动手势一起吃掉（卡片很高，用户正是从卡片上往下滑）。这里按「按下到抬起
-   位移小且快」判点，滚动和长按都不算；卡里的交互件（按钮/输入/下拉/折叠行）另算。
-   阈值取渲染层的 OUI_TAP_MOVE / OUI_TAP_MS（同一个数写在两处，迟早不同步）：
-   整张卡都是这一击的命中区，「卡里点不动、卡外却展开了」这种不一致一定会被看出来。 */
+/* 组件是回答正文的一部分，不再点一下就整块浮成独立窗口：
+   点击只交给组件内部的交互件（按钮/输入/下拉/折叠行），
+   宽表格、长图表就在原位横滑（ouiMarkScrollX 给提示）。 */
 var OUI_INNER = "button,input,textarea,select,label,summary,a,.md-link,.oui-empty,.oui-tap,.oui-seg-tap,.oui-row-tap";
-function bindOuiOpen(node, mid) {
-  var sx = 0, sy = 0, st = 0, lastTouch = 0;
-  function down(x, y) { sx = x; sy = y; st = Date.now(); }
-  function up(x, y) {
-    if (!st) return;
-    var moved = Math.abs(x - sx) + Math.abs(y - sy), dt = Date.now() - st;
-    st = 0;
-    if (moved < OUI_TAP_MOVE && dt < OUI_TAP_MS) chatOuiExpand(mid);
-  }
-  node.addEventListener("touchstart", function (e) {
-    lastTouch = Date.now();
-    var p = e.touches && e.touches[0];
-    if (!p) return;
-    /* 按在交互件上就不算开卡的一击（事件照旧传给控件，这里只不记按下点）。
-       卡里的按钮/下拉自己会 stopPropagation，走不到这条。 */
-    if (e.target && e.target.closest && e.target.closest(OUI_INNER)) { st = 0; return; }
-    down(p.clientX, p.clientY);
-  }, { passive: true });
-  node.addEventListener("touchend", function (e) {
-    var p = e.changedTouches && e.changedTouches[0];
-    if (p) up(p.clientX, p.clientY);
-  }, { passive: true });
-  node.addEventListener("mousedown", function (e) { down(e.clientX, e.clientY); }, { passive: true });
-  node.addEventListener("click", function (e) {
-    /* 触屏已经走过一遍 touch*，这里只兜鼠标（桌面调试页） */
-    if (Date.now() - lastTouch < 700) return;
-    if (e.target && e.target.closest && e.target.closest(OUI_INNER)) return;
-    up(e.clientX, e.clientY);
-  });
+function bindOuiOpen(node) {
+  /* 只打一个标记：这张组件是内联在正文里的（CSS 按它去掉「可点开」的暗示） */
+  if (node && node.classList) node.classList.add("oui-inline");
 }
-/* 悬浮窗背后的拦截层：点窗口外任意处收回。
-   选择面板压在窗口上时，这一击先还给面板，不能隔着面板把卡收走。
-   ---- 点「另一张卡」要能一次换过去 ----
-   拦截层铺满整屏，用户想展开下一张卡时，这一击其实打在拦截层上：
-   只把手上这张收回，屏幕上那张（他刚点的）并不会打开；更糟的是空槽一收一放
-   会把列表整体位移，第二下就落到别的卡上——「点下一个却开了上一个」。
-   所以这里先把卡收回，再按手指坐标看下面是不是另一张卡的槽位，是就直接展开它。 */
-function chatOuiScrimTap(e) {
+/* 浮窗只留给「需要用户拍板的确认卡」（chatOuiAction 里的 approve 预览）：
+   讲解用的组件一律内联，不走这里。拦截层点击=收回，不再顺手展开别的组件。 */
+function chatOuiScrimTap() {
   var top = openLayers.length ? openLayers[openLayers.length - 1] : null;
   if (top && top.id !== "chat") { closeTop(); return; }
-  var x = e && typeof e.clientX === "number" ? e.clientX : -1;
-  var y = e && typeof e.clientY === "number" ? e.clientY : -1;
-  /* 要展开哪张卡，必须在收起之前量。
-     收起会把窗口里的卡塞回列表，列表整体高度变化、滚动位置也跟着变；
-     拿旧坐标去命中，摸到的往往已经是隔壁那张卡——「点这张，展开的却是上/下一张」
-     就是这么来的。elementsFromPoint 会穿透窗口和拦截层给整摞元素，
-     跳过浮窗/拦截层自身，第一个带 data-oui 的就是指尖底下真正那张卡。
-     注意不能用 elementFromPoint + 临时隐藏：拦截层有过渡，藏不掉。 */
-  var key = "";
-  if (x >= 0 && y >= 0) {
-    try {
-      var stack = document.elementsFromPoint ? document.elementsFromPoint(x, y) : [];
-      for (var i = 0; i < stack.length; i++) {
-        var el = stack[i];
-        if (el.closest && (el.closest("#ouiWin") || el.closest("#ouiScrim"))) continue;
-        var sl = el.closest ? el.closest("[data-oui]") : null;
-        if (sl) { key = sl.getAttribute("data-oui") || ""; break; }
-      }
-    } catch (err) { key = ""; }
-  }
-  var was = _ouiWinMid;
   chatOuiCollapse();
-  /* 点的是已经浮着的那张：收起来就够。点的是别的卡：一次点击直接换过去。 */
-  if (key && key !== was) chatOuiExpand(key);
 }
-/* 列表一滚动就把浮窗收起。
-   浮窗是贴底的，正好压住下面半屏的卡片：不收的话用户点「下一张」其实点在浮窗上，
-   屏幕当然还是上一张的内容——这也是「点下一个、显示上一个」的成因之一。
-   滚动本来就是要换视野，顺手收起浮窗既符合直觉，也让被压住的卡能点到。 */
-/* 手指一碰「浮窗以外」的地方就先把浮窗收起。
-   浮窗是贴底的，还压着一层拦截层：不先收，用户既滚不动列表，也点不到被压住的那张卡——
-   「点下一个、显示上一个」就是这么来的。监听放在捕获阶段、先于卡片自己的点击判定；
-   收完之后在 touchend 里按落点补一次命中（见下），点到别的卡＝直接换过去，点到空白＝就是收起。
-   不能监听 scroll：聊天页在流式重绘/打开对话后会自动贴底，那些是程序化滚动，
-   会把刚展开的卡自己收掉。 */
+/* 手指一碰「浮窗以外」的地方就先把浮窗收起（确认卡浮着时，用户想滚列表）。
+   监听在捕获阶段，先于卡片自己的点击判定；不能监听 scroll：聊天页在流式重绘/
+   打开对话后会自动贴底，那些是程序化滚动，会把刚展开的确认卡自己收掉。 */
 function ouiBindScrollDismiss() {
   if (window.__ouiDismissBound) return;
   window.__ouiDismissBound = true;
-  var t0 = null;
   document.addEventListener("touchstart", function (e) {
-    t0 = null;
     if (!_ouiWinMid) return;
     var t = e.target;
     if (t && t.closest && t.closest("#ouiWin")) return;   /* 窗口里的按钮/内容照常交互 */
-    var p = e.touches && e.touches[0];
-    t0 = { x: p ? p.clientX : 0, y: p ? p.clientY : 0, time: Date.now() };
     chatOuiCollapse();
-  }, { passive: true, capture: true });
-  /* 收起时卡片是被 appendChild 塞回槽里的（DOM 先移出再插入），这次触摸的 touchend 目标
-     会跟着丢掉，卡片自己的点击判定就收不到了——所以按落点自己补一次命中：
-     手指基本没动（<10px、<600ms）才算点击，指尖底下有卡就直接打开它（点到另一张＝换过去）。 */
-  document.addEventListener("touchend", function (e) {
-    if (!t0) return;
-    var p = e.changedTouches && e.changedTouches[0];
-    var dx = p ? p.clientX - t0.x : 999;
-    var dy = p ? p.clientY - t0.y : 999;
-    var dt = Date.now() - t0.time;
-    var pt = { x: t0.x, y: t0.y };
-    t0 = null;
-    if (Math.abs(dx) > 10 || Math.abs(dy) > 10 || dt > 600) return;   /* 滑动/长按：只当作收起 */
-    var el = document.elementFromPoint ? document.elementFromPoint(pt.x, pt.y) : null;
-    var slot = el && el.closest ? el.closest("[data-oui]") : null;
-    if (slot && !(slot.closest && slot.closest("#ouiWin"))) {
-      var k = slot.getAttribute("data-oui");
-      if (k) chatOuiExpand(k);
-    }
   }, { passive: true, capture: true });
   /* 桌面/调试用鼠标滚轮：也是「要看别处」 */
   document.addEventListener("wheel", function () {
     if (_ouiWinMid) chatOuiCollapse();
   }, { passive: true, capture: true });
 }
-/* 一次只浮一张：展开新的之前先把手上这张收回原位 */
+/* 一次只浮一张：展开新的之前先把手上这张收回原位（仅确认卡走这条路） */
 function chatOuiExpand(mid) {
   if (_ouiWinMid && _ouiWinMid !== mid) chatOuiCollapse();
   var win = document.getElementById("ouiWin");
   var body = document.getElementById("ouiWinBody");
   var slot = ouiWinSlot(mid);
+  /* 讲解组件现在都内联在正文里（.bubble 内），不浮窗；
+     只有仍挂在卡框那一层的槽（确认预览卡）才走浮窗。 */
+  if (!slot || (slot.closest && slot.closest(".bubble"))) return;
   /* 优先拿「自己带着这把钥匙」的那张卡，槽里混进来的别家卡一律不认 */
   var card = slot && (slot.querySelector('.oui[data-oui-key="' + mid + '"]') || slot.querySelector(".oui"));
   if (!win || !body || !card) return;
@@ -1606,6 +1674,11 @@ function mdFor(m) {
   var c = MD_CACHE[id];
   if (c && c.t === text) return c.h;
   var h = mdToHtml(ouiSplit(m).text);
+  /* 把原位标记换成真槽位（空 div，挂载时才画）。放在 Markdown 之后换，
+     免得被当成普通段落包进 <p>；键仍是「消息 id#第几段围栏」。 */
+  if (h.indexOf("<!--oui:") >= 0) {
+    h = h.replace(OUI_MARK_RE, function (_, i) { return ouiSlotDiv(id, parseInt(i, 10) || 0); });
+  }
   if (Object.keys(MD_CACHE).length > 300) MD_CACHE = {};
   MD_CACHE[id] = { t: text, h: h };
   return h;
@@ -1707,6 +1780,52 @@ function chatLiveSettle(m) {
 }
 /* 流式期间只画思考链最后这一截：整段（几千字）每帧重新转义 + 重排，
    手机上就是持续掉帧；答完再一次性渲染全文（默认收起，不占屏）。 */
+function chatLiveLoopSig(m) {
+  if (!m || !m.live || !chatBusy || !chatWork) return "";
+  var steps = Array.isArray(chatWork.steps) ? chatWork.steps : [];
+  var rounds = Array.isArray(chatWork.rounds) ? chatWork.rounds : [];
+  if (!steps.length && rounds.length <= 1) return "";
+  var r = chatWork.round || rounds.length || 1;
+  var last = steps.length ? steps[steps.length - 1].t : "";
+  return r + "|" + (chatWork.count || steps.length) + "|" + steps.length + "|" + last;
+}
+/* 过程内联渲染（图二形态）：把每一轮的思考与工具调用按时间顺序折进消息流。
+   rounds 元素：{ round, thinking, calls:[{label/name, resultSummary, ok, status, ms}] }。
+   skipLastThink：末轮思考通常就是消息正文里的 reasoning 折叠，跳过避免重复；
+   但消息自身没带 reasoning 时（如工具确认卡）不跳，过程一个字都不丢。 */
+function chatTraceBlocksHtml(rounds, skipLastThink) {
+  var list = Array.isArray(rounds) ? rounds : [];
+  var out = "";
+  for (var ri = 0; ri < list.length; ri++) {
+    var r = list[ri] || {};
+    var tag = r.round || (ri + 1);
+    var calls = Array.isArray(r.calls) ? r.calls : [];
+    var think = String(r.thinking || "");
+    if (think.trim() && !(skipLastThink && ri === list.length - 1)) {
+      out += '<details class="think rt"><summary>思考过程 · ' + think.length + " 字 · R" + tag + "</summary>" +
+             '<div class="rt-body">' + esc(think) + "</div></details>";
+    }
+    if (calls.length) {
+      var rows = "";
+      for (var ci = 0; ci < calls.length; ci++) {
+        var c = calls[ci] || {};
+        var err = c.ok === false || c.status === "err";
+        var num = ("0" + (ci + 1)).slice(-2);
+        var meta = '<span class="bt-tag">R' + tag + "</span>" +
+          (typeof c.ms === "number" && c.ms >= 0 ? '<span class="bt-ms">' + chatLoopFmtMs(c.ms) + "</span>" : "");
+        rows += '<div class="blk-tool' + (err ? " err" : "") + '">' +
+          '<span class="bt-idx">' + num + "</span>" +
+          '<i class="' + (err ? "err" : "ok") + '">' + (err ? "×" : "✓") + "</i>" +
+          '<span class="bt-txt">' + esc(c.resultSummary || c.label || c.name || "") + "</span>" +
+          '<span class="bt-meta">' + meta + "</span></div>";
+      }
+      out += '<details class="blk-tools"><summary><span class="bt-sum-t">执行过程 · ' + calls.length +
+             " 步 · R" + tag + "</span></summary>" +
+             '<div class="blk-tool-list">' + rows + "</div></details>";
+    }
+  }
+  return out;
+}
 function chatLiveParts(m) {
   var think = String((m && m.reasoning) || "");
   var thinkView = liveThink(m);
@@ -1715,13 +1834,16 @@ function chatLiveParts(m) {
      这一轮的气泡最后会被丢掉，但流式期间不能闪一串 JSON。 */
   var tooling = /^\s*<tool_call/.test(text);
   if (tooling) text = "";
-  /* OpenUI 围栏还没收完就先藏起来：半截源码在气泡里闪一下再变成卡片很扎眼。
-     藏起来的那一段就是「正在生成组件」，用一颗和等待气泡同样式的气泡补上反馈 */
+  /* OpenUI 围栏：已收完的立刻在原位画成组件（ouiSplit 留标记、mdFor 换槽位），
+     只有**还没收完**的那一段才藏起来，并挂一颗「生成中」气泡补反馈。
+     以前是见到第一个围栏就一刀切，组件全部等整条答完才出现。 */
   var uiGen = false;
-  if (m.live) {
-    var cut = stripUIFence(text);
-    uiGen = cut !== text;
-    text = cut;
+  if (m.live && !tooling) {
+    /* 「还在流组件源码」= 摘掉所有已闭合围栏后仍剩下开围栏。
+       ouiSplit 已经把未闭合尾巴裁掉，所以不能拿它的结果判断，要看原文。 */
+    var opened = text.replace(new RegExp(UI_FENCE.source, "gi"), "");
+    uiGen = /```(?:openui-lang|openui)/i.test(opened) || /```[ \t]*\r?\n\s*root\s*=/.test(opened);
+    text = ouiSplit(m).text;   /* 正文用带标记的版本：已收完的组件在流式期间就可见 */
   }
   /* 默认展开（「把思考链显示出来」），用户点一下就收起，收起后记住不再自动弹开。
        .think-body 有 190px 上限 + 内部滚动，长思维链不会把回答挤到屏幕外。 */
@@ -1732,36 +1854,45 @@ function chatLiveParts(m) {
                      : "思考过程 · " + think.length + " 字";
   var wait = tooling ? "正在调用工具…"
                      : (chatBusy && chatWork && chatWork.title ? chatWork.title : "大肥鱼正在想…");
+  var loopSig = chatLiveLoopSig(m);
   return { think: thinkView, hasThink: !!thinkView, text: text, tooling: tooling,
-           uiGen: uiGen, open: open, label: label, wait: wait };
+           uiGen: uiGen, open: open, label: label, wait: wait, loopSig: loopSig };
 }
-function chatLiveHtml(m) {
-  var p = chatLiveParts(m);
+function chatThinkHtml(m, p) {
+  if (!p.hasThink) return "";
+  /* 用 click 而不是 ontoggle：details 插入时若带 open，浏览器也会派发 toggle，
+     那会把「用户没点过」误记成「用户点开了」，导致答完还是展开的。
+     click 时父节点的 open 还是点击前的值，取反就是点击后的状态。 */
+  return '<details class="think"' + (p.open ? " open" : "") + ">" +
+         '<summary onclick="chatThinkToggle(\'' + m.id + '\', !this.parentNode.open)">' +
+         p.label + "</summary>" +
+         '<div class="think-body">' + esc(p.think) + "</div></details>";
+}
+/* 流式期间也按 Markdown 画（带缓存），这样已经收完的组件围栏能立刻在原位出现，
+   不用等整条答完才从纯文本换成卡片。未收完的那段由 chatLiveParts 藏起来。 */
+function chatBodyHtml(m, p) {
   var out = "";
-  if (p.hasThink) {
-    /* 用 click 而不是 ontoggle：details 插入时若带 open，浏览器也会派发 toggle，
-       那会把「用户没点过」误记成「用户点开了」，导致答完还是展开的。
-       click 时父节点的 open 还是点击前的值，取反就是点击后的状态。 */
-    out += '<details class="think"' + (p.open ? " open" : "") + ">" +
-           '<summary onclick="chatThinkToggle(\'' + m.id + '\', !this.parentNode.open)">' +
-           p.label + "</summary>" +
-           '<div class="think-body">' + esc(p.think) + "</div></details>";
-  }
   if (p.text) {
-    /* 流式期间保持纯文本（每 40ms 重排一次 Markdown 又慢又闪）；
-       答完后一次性按 Markdown 渲染。思考链永远不解析。 */
-    var live = !!m.live;
-    out += '<div class="bubble' + (live ? "" : " md") + '">' +
-           (live ? esc(p.text).replace(/\n/g, "<br>") : mdFor(m)) + "</div>";
+    out += '<div class="bubble md">' + mdFor(m) + "</div>";
   }
   /* 组件源码还在流（被藏起来的那段）：挂一颗「大肥鱼生成中…」，
      等这条答完、卡片装上，它跟着整块重画一起消失 */
   if (p.uiGen) {
     out += '<div class="bubble typing oui-gen"><i class="spin"></i><span class="wtxt">大肥鱼生成中…</span></div>';
   }
+  return out;
+}
+function chatLiveHtml(m) {
+  var p = chatLiveParts(m);
+  var out = "";
+  /* 过程内联（图二形态）：已完成轮次的思考与工具调用按顺序折在消息流里；
+     当前轮的思考走下面的折叠块，工具执行期由 #chatWork 占位气泡反馈。 */
+  if (m.live) out += chatTraceBlocksHtml(
+    (chatWork && Array.isArray(chatWork.rounds)) ? chatWork.rounds.slice(0, -1) : [], false);
+  out += chatThinkHtml(m, p) + chatBodyHtml(m, p);
   if (!out) {
     /* 续段/续批时这里要显示「正在识别 · 第 2/2 段」，而不是笼统的「正在想」 */
-    out = '<div class="bubble typing">' + esc(p.wait) + "</div>";
+    out += '<div class="bubble typing">' + esc(p.wait) + "</div>";
   }
   return out;
 }
@@ -1771,10 +1902,12 @@ function chatLivePaint(m) {
   if (!m || !m.id || m._dead) return;
   var thinkFull = liveThink(m);          /* 铺开的视图，不是上游全量：全量一次画就是跳 */
   var textRaw = String((m && m.text) || "");
+  var curLoopSig = chatLiveLoopSig(m);
   /* 最热路径：只有思考在增长、正文没变。直接追加文本节点，
      不查 DOM、不读 list/think 布局、不算 parts。 */
   var hot = m._liveNodes;
   if (hot && hot.live && hot.live.parentNode && hot.tb && hot.tb.parentNode &&
+      (m._liveLoopSig || "") === curLoopSig &&
       m._liveTextRaw === textRaw && thinkFull !== m._liveThinkRaw) {
     var tbHot = hot.tb;
     var prev = m._liveThinkRaw;
@@ -1829,7 +1962,9 @@ function chatLivePaint(m) {
      结构变化（思考第一次出现、正文第一次出现、正文被工具轮清空、开始流 OpenUI 源码）才走整块重建。 */
   var uiGenFlip = (m._liveUiGen === true) !== p.uiGen;
   m._liveUiGen = p.uiGen;
-  var fast = !uiGenFlip && p.hasThink && tb && (p.text ? bubble : !bubble);
+  var loopFlip = (m._liveLoopSig || "") !== p.loopSig;
+  m._liveLoopSig = p.loopSig;
+  var fast = !uiGenFlip && p.hasThink && !loopFlip && tb && (p.text ? bubble : !bubble);
   if (fast) {
     if (sum && sum.textContent !== p.label) sum.textContent = p.label;
     if (m._liveThink !== p.think) {
@@ -1851,8 +1986,11 @@ function chatLivePaint(m) {
       }
     }
     if (p.text && bubble && m._liveText !== p.text) {
-      bubble.innerHTML = esc(p.text).replace(/\n/g, "<br>");
+      /* 走 mdFor：已收完的组件围栏在流式期间就换成原位槽位，
+         紧接着挂真组件；未收完的那段 chatLiveParts 已经藏掉。 */
+      bubble.innerHTML = mdFor(m);
       m._liveText = p.text;
+      chatOuiMount(bubble);
     }
     m._liveTextRaw = p.text === textRaw ? textRaw : null;
     m._html = "";                 /* DOM 已变，后续若需整块重建必须重算 */
@@ -1887,6 +2025,8 @@ function chatLivePaint(m) {
     bubble: live.querySelector(".bubble"),
     sum: live.querySelector(".think > summary")
   };
+  /* 正文里新出现的组件槽位就地挂上（内联在文字之间） */
+  chatOuiMount(live);
   var now2 = Date.now();
   if (near && now2 - _liveScrollAt > 120) {
     _liveScrollAt = now2;
@@ -1995,14 +2135,38 @@ function chatNeedToolResume() {
     chatToolResume = "继续执行刚才未完成的工具调用；如果已经完成，就直接给出最终回答。";
   }
 }
-/* 回答里的工具执行摘要单独成块；只读展示，默认收起 */
+/* 回答里的过程内联块（图二形态）：逐轮渲染思考折叠与工具步列表。
+   末轮思考通常就是消息的 reasoning 折叠（chatLiveHtml 里那个），跳过避免重复；
+   消息自身没带 reasoning 时（如工具确认卡）不跳，过程一个字都不丢。
+   旧消息没有 loopTrace 时退回 tools 摘要列表。 */
 function chatToolsHtml(m) {
+  var trace = (m && Array.isArray(m.loopTrace)) ? m.loopTrace : [];
+  if (trace.length) {
+    var skipLast = !!String((m && m.reasoning) || "").trim();
+    return chatTraceBlocksHtml(trace, skipLast);
+  }
   var list = (m && Array.isArray(m.tools)) ? m.tools : [];
   if (!list.length) return "";
-  return '<details class="blk-tools"><summary>执行过程 · ' + list.length + " 步</summary>" +
-    '<div class="blk-tool-list">' + list.map(function (t) {
-      return '<div class="blk-tool">' + esc(t) + "</div>";
-    }).join("") + "</div></details>";
+  var rows = "";
+  for (var i = 0; i < list.length; i++) {
+    var str = String(list[i] || "");
+    var ok = str.indexOf("× ") !== 0;
+    var num = ("0" + (i + 1)).slice(-2);
+    rows += '<div class="blk-tool' + (ok ? "" : " err") + '">' +
+      '<span class="bt-idx">' + num + "</span>" +
+      '<i class="' + (ok ? "ok" : "err") + '">' + (ok ? "✓" : "×") + "</i>" +
+      '<span class="bt-txt">' + esc(str.replace(/^[×✓] /, "")) + "</span></div>";
+  }
+  return '<details class="blk-tools"><summary><span class="bt-sum-t">执行过程 · ' + list.length +
+         " 步</span></summary><div class=\"blk-tool-list\">" + rows + "</div></details>";
+}
+function chatBlkHeadActs(m, hasBody) {
+  /* 「过程」入口撤掉：思考与工具步已内联在消息流里，不再跳独立面板 */
+  var h = "";
+  if (hasBody) {
+    h += '<button class="blk-copy" onclick="chatCopyMsg(\'' + esc((m && m.id) || "") + '\')">复制</button>';
+  }
+  return h ? '<span class="blk-acts">' + h + "</span>" : "";
 }
 function chatCopyMsg(id) {
   var m = null;
@@ -2010,7 +2174,7 @@ function chatCopyMsg(id) {
     if (chatMsgs[i] && chatMsgs[i].id === id) { m = chatMsgs[i]; break; }
   }
   if (!m) return;
-  var text = ouiSplit(m).text || String(m.text || "");
+  var text = (ouiSplit(m).text || String(m.text || "")).replace(OUI_MARK_RE, "").replace(/\n{3,}/g, "\n\n").trim();
   if (!String(text).trim()) { toast("这条没有可复制的正文"); return; }
   try {
     if (window.Android && Android.copyText) { Android.copyText(text); toast("已复制回答"); return; }
@@ -2066,18 +2230,19 @@ function chatRender() {
       /* 流式：一张回答卡，思考/正文都在里面 */
       inner = '<div class="blocks"><div class="live blk">' + chatLiveHtml(m) + "</div></div>";
     } else {
-      /* 分块卡片：回答正文一张卡，OpenUI 结果一张独立卡，不再互相套娃 */
+      /* 分块卡片：过程/思考收进回答卡最上面的一道折子里，和正文同一个框。
+         组件不再另起卡框：它们在正文原位（mdFor 换出来的槽位），和文字交替排。 */
+      var p = chatLiveParts(m);
       var hasBody = !!String(m.text || "").trim() || !!String(m.reasoning || "").trim();
-      var content = m.reasoning
-        ? chatLiveHtml(m)
-        : '<div class="bubble md">' + mdFor(m) + "</div>";
+      var content = chatBodyHtml(m, p);
+      var proc = chatToolsHtml(m) + chatThinkHtml(m, p);
       inner = '<div class="blocks">' +
                 '<div class="blk">' +
+                  (proc ? '<details class="blk-run"><summary><span class="bt-sum-t">执行过程与思考</span>' +
+                    "</summary><div class=\"blk-run-body\">" + proc + "</div></details>" : "") +
                   '<div class="blk-head"><span class="blk-tag">回答</span>' +
-                    (hasBody ? '<button class="blk-copy" onclick="chatCopyMsg(\'' +
-                      esc(m.id || "") + '\')">复制</button>' : "") +
-                  "</div>" + chatToolsHtml(m) + content + "</div>" +
-                ouiSlotHtml(m) +
+                    chatBlkHeadActs(m, hasBody) +
+                  "</div>" + content + "</div>" +
               "</div>";
     }
     h += '<div class="msg' + (me ? " me" : " ai") + '" data-mid="' + esc(m.id || "") + '">' +
@@ -2102,7 +2267,8 @@ function chatRender() {
   }
   if (chatBusy && !chatHasLive()) {
     h += '<div class="msg ai" id="chatWork">' + agentAvaHtml() +
-         '<div class="bubble typing"><i class="spin"></i><span class="wtxt">' +
+         '<div class="bubble typing">' +
+         '<i class="spin"></i><span class="wtxt">' +
          chatWorkHtml() + "</span></div></div>";
   }
   list.innerHTML = h;
@@ -2505,7 +2671,11 @@ function chatAttachScrimTap() {
   else chatAttachScrim(false);   /* 浮窗已经不在了：把这层擦干净就行 */
 }
 /* 面板无论从哪条路关掉（点项、返回键、点拦截层）都收到这里，拦截层不会单独留在屏上 */
-function sheet3Closed() { chatAttachScrim(false); }
+function sheet3Closed() {
+  chatAttachScrim(false);
+  /* 询问弹窗被关掉（返回键/下滑）：这一问按「跳过」收口，别让模型一直等着 */
+  if (typeof chatAskSheetClosed === "function") chatAskSheetClosed();
+}
 function chatAttachPick(kind) {
   closeTop();
   if (kind === "file") attachChatFile();
@@ -2949,7 +3119,12 @@ async function chatSend() {
   var el = document.getElementById("chatText");
   var text = String(el && el.value || "").trim();
   /* 只带图不写字也能发：图本身就在输入区摆着，用户点发送就是要发出去 */
-  if (!text && !chatImages.length) return;
+  if (!text && !chatImages.length) {
+    /* 暂存着的附件（外部导入挂上来的题库）不替用户说话：一句提示词都不写就发，
+       模型不知道要拿这份正文做什么，白跑一趟还烧额度。 */
+    if (chatFile) toast("先在输入框写一句要它做什么，再点发送");
+    return;
+  }
   el.value = "";
   chatAutoGrow(el);
   if (chatBusy) {       /* 新消息抢占当前 run：先掐断，再把这句话接上 */
@@ -3047,7 +3222,7 @@ async function chatSendText(text, silent) {
   chatRunImgs = null;
   chatRunImgIds = null;
   chatBusy = true;
-  if (!silent) chatWork = { title: "", steps: [], count: 0 };
+  if (!silent) chatWorkReset();
   chatRender();
   var ranOk = false;
   var runStatus = "ok";
@@ -3061,9 +3236,13 @@ async function chatSendText(text, silent) {
     chatMsgs = chatMsgs.filter(function (m) { return m.role !== "note"; });
     chatPush({ role: "error", text: em === "已停止" ? "已停止这次回答。" : "大肥鱼没答上来：" + em + chatFallbackHint(em) });
     if (chatPending) chatPending.parsing = false;   /* 停了也别把已收到的困在卡里 */
+    /* 凭证被上游作废（401/40003）：桥接层已清掉本地 token，这里直接把重新登录
+       送到面前，别让用户对着一行报错猜；关掉登录后下次发送也会自动再送。
+       延一拍：dsLoginNow 见 chatBusy 会拒，等本轮收口后再拉。 */
+    if (cfg.builtin && /401|invalid token|登录已失效|40003/i.test(em)) setTimeout(dsLoginNow, 0);
   }
   chatBusy = false;
-  if (chatHitlPaused) runStatus = "pending";
+  if (chatHitlPaused || chatAskReq) runStatus = "pending";
   chatLastRun = runStatus === "ok" ? agentCall("finish", {}) : agentCall("finish", { status: runStatus });
   chatRender();
   /* HITL 的预览卡已经把这一轮收口；不要再自动续轮去追模型 */
@@ -3144,7 +3323,9 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
   if (planMsg) messages.push({ role: "system", content: planMsg });
   var memMsg = typeof chatMemoryMsg === "function" ? chatMemoryMsg() : "";
   if (memMsg) messages.push({ role: "system", content: memMsg });
-  messages.push({ role: "system", content: chatAgentRules() });
+  /* 会变的只有这一句：放可变段最后，前面的固定规则仍逐字命中前缀缓存。 */
+  var webMsg = typeof chatWebRule === "function" ? chatWebRule() : "";
+  if (webMsg) messages.push({ role: "system", content: webMsg });
   /* 附件元信息排在题目之后：它随附件走，不参与那条稳定的前缀。 */
   if (attachMeta) messages.push({ role: "system", content: attachMeta });
   /* 图片说明单独一条：不能并进 attachMeta，那条一非空就进「导入文档」的结算口径。 */
@@ -3173,6 +3354,7 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
   var toolIntentNudges = 0;
   chatLastImported = 0;   /* 本轮真的新增了多少题：自动续轮靠它判断 */
   var dig = [];   /* 这一轮做过的工具动作，收口时挂到回答气泡上 */
+  chatWorkEnsure(rounds);
   /* 一条流式气泡 + 它的增量回调。收口那一轮也要用，所以抽出来。 */
   function liveBubble() {
     var m = chatPush({ role: "assistant", text: "", reasoning: "", live: true }, true);
@@ -3183,6 +3365,11 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
         m.text += chunk;
         pokeLive(m);
       }
+      if (kind === "think") {
+        var curR = chatWork && Array.isArray(chatWork.rounds) && chatWork.rounds.length
+          ? chatWork.rounds[chatWork.rounds.length - 1] : null;
+        if (curR) curR.thinking = m.reasoning;
+      }
     };
     return m;
   }
@@ -3191,6 +3378,9 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
     /* 最后一轮不再给工具定义：逼模型直接作答，省掉那几百 token 的 schema，
        也避免它没完没了地继续调工具。 */
     var lastRound = round === rounds - 1;
+    var rRec = { round: round + 1, thinking: "", status: "thinking", calls: [], startedAt: Date.now(), ms: 0 };
+    chatWork.rounds.push(rRec);
+    chatWork.round = round + 1;
     /* 两条接入都走流式：内置通道是原生拆私有方言，API Key 是原生拆标准 SSE，
        页面这边一视同仁——先摆一个空气泡，边收边往里填。 */
     var live = liveBubble();
@@ -3258,8 +3448,20 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
                                    firstTokenMs: firstTokenMs > 0 ? firstTokenMs : 0 });
     if (tick && tick.stopped) {
       budgetStop = tick.stopReason || "BUDGET";
-      chatDrop(live);
-      break;
+      /* 轮次预算的语义是「还能再发几次请求」：触顶这一轮的正文只要已经是回答，
+         它本身就是合法的最后一轮。以前这里无条件 chatDrop + break，于是第 10 轮
+         已经写好的正文被丢掉，再花一次全量请求去要「最终总结」——预算花了两遍，
+         用户还多等一轮。现在只有这一轮仍在调工具、或一个字都没有时才走收口轮。 */
+      var callsThisTurn = (msg.tool_calls || []).length;
+      var hasBody = String(msg.content || "").trim() || String(live.text || "").trim();
+      if (callsThisTurn || !hasBody) {
+        chatDrop(live);
+        break;
+      }
+      /* 不往消息流里再插一条 step：那会让「最后一条」变成过程行。
+         把事由挂在气泡上，诊断/回归能看见，界面与历史顺序都不受影响。 */
+      live.budgetStop = budgetStop;
+      rRec.budgetStop = budgetStop;
     }
     var calls = msg.tool_calls || [];
     var badToolBlock = false;
@@ -3294,6 +3496,8 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
          用户只看到一条报错；现在先在同一轮里让它按合法格式重发一次。 */
       if (!String(msg.content || "").trim() && badToolRetry < 2) {
         badToolRetry++;
+        if (live && live.reasoning && !rRec.thinking) rRec.thinking = String(live.reasoning);
+        rRec.status = "retry"; rRec.ms = Date.now() - rRec.startedAt;
         chatDrop(live);
         messages.push({ role: "system", content: "刚才那次工具调用不是合法 JSON，已丢弃。" +
           "请重新调用：只输出一个 <tool_call>{\"name\":\"工具名\",\"arguments\":{...}}</tool_call>，" +
@@ -3304,6 +3508,8 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
       }
       chatPush({ role: "step", hidden: true, text: "工具调用格式不完整，已忽略" }, true);
       if (!String(msg.content || "").trim()) {
+        if (live && live.reasoning && !rRec.thinking) rRec.thinking = String(live.reasoning);
+        rRec.status = "error"; rRec.ms = Date.now() - rRec.startedAt;
         chatDrop(live);
         chatPush({ role: "error", text: "这次工具调用格式没解析出来，已忽略；请再发一次，或把任务拆小一点。" });
         chatSave();
@@ -3316,6 +3522,8 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
     if (!calls.length && round < rounds - 1 && toolIntentNudges < 3 &&
         chatToolIntent(msg.content)) {
       toolIntentNudges++;
+      if (live && live.reasoning && !rRec.thinking) rRec.thinking = String(live.reasoning);
+      rRec.status = "nudge"; rRec.ms = Date.now() - rRec.startedAt;
       chatDrop(live);
       messages.push({ role: "assistant", content: String(msg.content || "") });
       messages.push({ role: "system", content: "你刚才只描述了要调用工具，并没有真正发出调用。" +
@@ -3325,7 +3533,16 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
       continue;
     }
     if (calls.length) {
-      /* 这一轮只是在调工具，不是给用户看的回答：把流式气泡收掉，别留一串工具 JSON。 */
+      if (budgetStop) {
+        /* 触顶后不能再发请求：即便这段调用是从正文里解析出来的，也执行不了后续轮，
+           收掉这半条气泡，交给下面的收口轮用已有信息作答。 */
+        chatDrop(live);
+        break;
+      }
+      /* 这一轮只是在调工具，不是给用户看的回答：思考链保留进 rRec，再把临时气泡收掉。 */
+      if (live && live.reasoning) rRec.thinking = String(live.reasoning);
+      if (!rRec.thinking && msg && msg.reasoning_content) rRec.thinking = String(msg.reasoning_content);
+      rRec.status = "tooling";
       chatDrop(live);
       messages.push({ role: "assistant", content: msg.content || "", tool_calls: calls });
       var blocked = false;
@@ -3337,13 +3554,61 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
           try { args = JSON.parse(fn.arguments); } catch (e) { args = {}; }
         }
         args = unwrapToolArgs(args);
+        var callRec = {
+          name: fn.name,
+          label: TOOL_LABELS[fn.name] || fn.name,
+          argsSummary: chatLoopArgsText(fn.name, args),
+          resultSummary: "",
+          ok: true,
+          ms: 0,
+          status: "running"
+        };
+        rRec.calls.push(callRec);
+        /* 当前动作要马上可见：工具可能跑几秒，等待区不能只说「第 N 步」。 */
+        chatWorkTitle("正在调用工具 · 第 " + (chatWork.count + 1) + " 步");
+        chatWorkAction("准备 " + callRec.label +
+          (callRec.argsSummary ? " · " + callRec.argsSummary : ""), "run");
+        /* 询问用户：不出任何副作用，底部升起弹窗等用户点/写，
+           拿到答案当这一次的工具结果，接着往下跑。 */
+        if (fn.name === "ask_user") {
+          chatWorkTitle("等你回答");
+          chatWorkAction("等你回答：" + String(args.question || "").slice(0, 50), "run");
+          chatPush({ role: "step", hidden: true,
+                     text: "问你：" + String(args.question || "").slice(0, 40) }, true);
+          var askRes = await chatAskSheet(args);
+          if (runEpoch !== chatRunEpoch) throw new Error("已停止");
+          callRec.ms = Date.now() - rRec.startedAt;
+          callRec.ok = !askRes.cancelled;
+          callRec.status = askRes.cancelled ? "skip" : "ok";
+          callRec.resultSummary = askRes.cancelled ? "用户跳过了这个问题"
+            : "回答：" + String(askRes.answer || "").slice(0, 40);
+          messages.push({ role: "tool", tool_call_id: call.id, content: JSON.stringify({
+            question: String(args.question || ""),
+            answer: String(askRes.answer || ""),
+            custom: !!askRes.custom,
+            skipped: !!askRes.cancelled
+          }) });
+          chatWorkStep(callRec.resultSummary, !askRes.cancelled, true, { round: round + 1, tool: "ask_user" });
+          chatWorkAction(askRes.cancelled ? "你跳过了这个问题"
+            : "已收到你的回答", "ok");
+          dig.push("问用户：" + String(args.question || "").slice(0, 40) + " → " +
+                   (askRes.cancelled ? "跳过" : String(askRes.answer || "").slice(0, 40)));
+          continue;
+        }
         var gate = agentGate(fn.name, args, seenCall);
         if (gate && gate.action === "stop") {
           budgetStop = gate.reason || "BUDGET";
+          callRec.ok = false; callRec.status = "err"; callRec.resultSummary = "达到预算上限";
+          chatWorkTitle("预算到顶，准备收口");
+          chatWorkAction("预算到顶，不再发起新请求", "err");
           blocked = true;
           break;
         }
         if (gate && gate.action === "deny") {
+          callRec.ok = false; callRec.status = "err";
+          callRec.resultSummary = gate.message || gate.reason || "调用被护栏拦截";
+          chatWorkTitle("这一步被护栏拦下");
+          chatWorkAction("被护栏拦下：" + (gate.message || gate.reason || "未知原因"), "err");
           messages.push({ role: "tool", tool_call_id: call.id,
             content: JSON.stringify({ error: gate.reason, message: gate.message || "这次调用被护栏拦下" }) });
           messages.push({ role: "system", content: "工具调用被拦下（" + gate.reason +
@@ -3358,6 +3623,9 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
           try { pv = chatToolPreview(fn.name, args); }
           catch (e) { pvErr = e && e.message ? e.message : String(e); }
           if (pvErr || !pv) {
+            callRec.ok = false; callRec.status = "err"; callRec.resultSummary = pvErr || "无法生成变更预览";
+            chatWorkTitle("变更预览失败");
+            chatWorkAction("变更预览失败：" + (pvErr || "未知原因"), "err");
             messages.push({ role: "tool", tool_call_id: call.id,
               content: JSON.stringify({ error: pvErr || "无法生成变更预览" }) });
             chatPush({ role: "step", hidden: true, text: "变更预览失败：" + (pvErr || "未知原因") }, true);
@@ -3368,7 +3636,13 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
           chatHitlSeq++;
           var pend = { id: "h" + chatHitlSeq, name: fn.name, args: args,
                        preview: pv, signature: gate.signature };
+          callRec.ok = true; callRec.status = "preview"; callRec.resultSummary = "待确认变更";
+          rRec.status = "preview"; rRec.ms = Date.now() - rRec.startedAt;
+          chatWorkTitle("等你确认变更");
+          chatWorkAction("待你确认：" + callRec.label +
+            (callRec.argsSummary ? " · " + callRec.argsSummary : ""), "run");
           var hm = chatPush({ role: "assistant",
+                     loopTrace: chatLoopCapTrace(chatWork.rounds),
                      text: "这次要改数据，先确认：\n\n```openui-lang\n" +
                            chatHitlCard(pend) + "\n```" }, true);
           pend.msgId = hm.id;
@@ -3378,14 +3652,23 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
                      text: "待确认：批准后才会执行，未批准不会落盘" }, true);
           chatSave();
           chatRender();
+          /* 卡片留作依据，拍板改成下方弹窗：选项 + 自己写一句改法。
+             「改一句」现在能把话交回模型重来，不必让用户重新打字发起。 */
+          chatHitlAskSheet(pend);
           return;
         }
         var toolT0 = Date.now();
+        /* 真正开跑就把「查哪个库 / 写哪道题」摊出来，别等结果回来才更新。 */
+        chatWorkAction("正在执行 " + callRec.label +
+          (callRec.argsSummary ? " · " + callRec.argsSummary : ""), "run");
         var out, errText = "";
         try { out = chatTool(fn.name, args); }
         catch (e) { errText = e && e.message ? e.message : String(e); out = { error: errText }; }
+        /* 有的工具不抛异常、用 {error} 回报；没识别出来会被当成成功记进幂等集合 */
+        if (!errText && out && out.error) errText = String(out.error.message || out.error);
+        var toolMs = Date.now() - toolT0;
         agentCall("toolResult", { tool: fn.name, signature: gate.signature,
-          ms: Date.now() - toolT0, ok: !errText, code: errText ? "ERROR" : "OK" });
+          ms: toolMs, ok: !errText, code: errText ? "ERROR" : "OK" });
         /* 工具结果会随后续每次请求重发。先按「少给几道题」缩，实在还超再硬截——
            直接切字符串会把 JSON 切坏，模型拿到半截括号更容易胡编。 */
         var payload = shrinkToolResult(out);
@@ -3395,11 +3678,17 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
         if (fr === "length") payload += "\n（上游这一轮被长度上限截断，参数可能不完整；需要时重新给一次调用）";
         messages.push({ role: "tool", tool_call_id: call.id, content: payload });
         var stepTxt = toolStepText(fn.name, out, errText);
+        callRec.ms = toolMs; callRec.ok = !errText; callRec.status = errText ? "err" : "ok"; callRec.resultSummary = stepTxt;
         chatPush({ role: "step", hidden: true, text: stepTxt }, true);
-        chatWorkTitle("正在调用工具 · 第 " + (chatWork.count + 1) + " 步");
-        chatWorkStep(stepTxt, !errText, true);
+        chatWorkTitle(errText ? "第 " + (chatWork.count + 1) + " 步没成功"
+          : "正在调用工具 · 第 " + (chatWork.count + 1) + " 步");
+        chatWorkAction(errText ? "执行失败：" + callRec.label + " · " + errText
+          : "已完成：" + callRec.label, errText ? "err" : "ok");
+        chatWorkStep(stepTxt, !errText, true, { round: round + 1, ms: toolMs, tool: fn.name });
         dig.push(toolDigestLine(fn.name, args, out, errText));
       }
+      rRec.status = blocked ? "error" : "done";
+      rRec.ms = Date.now() - rRec.startedAt;
       if (blocked) break;
       chatRender();
       continue;
@@ -3418,7 +3707,8 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
     /* 输出被单轮 4096 token 截断、或模型空返回：自动续写，别让用户手点「继续」。
        续写仍写进同一个气泡，最多两次；续完还是截断才如实提示。 */
     var contLeft = 2, toolResumeHit = false;
-    while (contLeft > 0 && (fr === "length" || (!answer && !String(live.text || "").trim()))) {
+    /* budgetStop 时不再发起续写请求：预算已用完，这一轮正文就按最终回答收口。 */
+    while (contLeft > 0 && !budgetStop && (fr === "length" || (!answer && !String(live.text || "").trim()))) {
       contLeft--;
       var beforeText = String(live.text || "");
       messages.push({ role: "assistant", content: beforeText });
@@ -3470,11 +3760,17 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
         ? "（这一轮只写了思考过程，已被长度上限截断；自动续写也没能接上。）"
         : "（大肥鱼没有返回文字）";
     }
-    if (fr === "length" && !toolResumeHit) {
+    if (fr === "length" && !toolResumeHit && !budgetStop) {
       chatPush({ role: "step", text: "回答过长，已自动续写 2 次仍被截断" }, true);
     }
     if (dig.length) live.tools = capDigest(dig);
     if (!live.reasoning) live.reasoning = String(msg.reasoning_content || "");
+    rRec.thinking = String(live.reasoning || rRec.thinking || "");
+    rRec.status = "done";
+    rRec.ms = Date.now() - rRec.startedAt;
+    if (chatWork.rounds.length > 1 || dig.length || live.reasoning) {
+      live.loopTrace = chatLoopCapTrace(chatWork.rounds);
+    }
     chatSave();
     /* live 先别关：等 shown / shownThink 都追上全量再切 Markdown，
        否则最后一大段会在收尾时一次性砸出来。 */
@@ -3497,6 +3793,9 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
     : "";
   chatPush({ role: "step", hidden: true, text: "Agent 停止：" + stopWhy + "，先按已经拿到的信息作答" + stopNote }, true);
   chatWorkTitle("正在整理答案（" + stopWhy + "）");
+  var finRec = { round: chatWork.rounds.length + 1, thinking: "", status: "answering", calls: [], startedAt: Date.now(), ms: 0 };
+  chatWork.rounds.push(finRec);
+  chatWork.round = finRec.round;
   var fin = liveBubble();
   var d2;
   try {
@@ -3535,6 +3834,10 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
   if (dig.length) fin.tools = capDigest(dig);
   if (stopUncounted) fin.uncountedFinal = true;   /* 诊断包可见：护栏统计未含这次收口请求 */
   if (!fin.reasoning) fin.reasoning = String((m2 && m2.reasoning_content) || "");
+  finRec.thinking = String(fin.reasoning || finRec.thinking || "");
+  finRec.status = "done";
+  finRec.ms = Date.now() - finRec.startedAt;
+  fin.loopTrace = chatLoopCapTrace(chatWork.rounds);
   chatSave();
   chatLiveSettle(fin);
 }
@@ -3546,10 +3849,14 @@ var CHAT_MAX_TOKENS = 4096;      /* 普通聊天/工具轮的单轮输出上限�
    120k 会在写日程前提前收口；放到 300k 仍由 8 轮硬上限兜底。 */
 var CHAT_TOKEN_BUDGET = 300000;   /* 可被 window.__agentTokenBudget 覆盖 */
 function chatSysBase() {
+  /* 稳定规则全部并进第一条 system：上游按前缀命中缓存，规则要是排在题目/方案/记忆
+     之后，用户一换题前缀就从规则处整段分叉，7k 多字符的组件签名永远命不中。
+     这里只放逐字不变的内容；联网开关这类会变的提示放后面的 chatWebRule。 */
   return "你是一只乐于助人的蓝色大肥鱼，用中文回答：先给结论，再讲依据；" +
          "简洁但把关键步骤说清，不要编造题库里没有的内容。" +
          "只有当用户的问题需要题库数据，或用户明确要求修改时，才调用工具；" +
-         "不要为了补充上下文自发调用任何工具，也不要主动改解析、参考答案或答案。";
+         "不要为了补充上下文自发调用任何工具，也不要主动改解析、参考答案或答案。" +
+         "\n" + chatAgentRules();
 }
 function chatCtxMsg(ctx) { return "当前题目上下文（JSON，仅在用户问题与本题相关时才参考；若用户在问与题目无关的内容，请正常回答，不要强行讲题或把话题拉回本题）：" + JSON.stringify(ctx); }
 /* Agent 执行规则：单独一段，固定段仍逐字可缓存。
@@ -3611,19 +3918,25 @@ function ouiSignatureLines() {
   return OUI_SIG_CACHE;
 }
 function chatAgentRules() {
-  return "【回答形态·图文优先】回答用户问题时（知识点讲解、错题分析、学习规划、数据统计等），可以用文字讲解，" +
-         "但要**主动**结合 OpenUI 组件做「图文并茂」的讲解：能用图表/表格/步骤/公式/示意图表达的，就主动用组件呈现，别只发一段纯文字。" +
-         "推荐结构：首行 root = Stack([...])；先给结论（Callout / Metric / Badge），再用 Rich 或 Text 展开文字说明，能上图就配图——" +
-         "对比用 Table，趋势/占比/分布用 Chart(bar/line/pie/stack)，步骤/流程用 Steps/Flow，并列多段用 Tab，" +
-         "提醒用 Callout(warn)，公式用 Math 或 Rich 里的 $…$，简单示意图用 Image(\"svg:<svg…>\")。" +
-         "涉及数据对比、流程、公式、结构关系时**至少配 1 个可视化组件**（Table / Chart / Steps / Flow / Grid / Metric / Progress），不要只堆 Rich 文字；纯文字就能讲清的小问题可以不配图。" +
-         "Callout / Text 是纯文本、不认 $…$ 公式（会原样显示美元符），公式一律用 Math(...) 或写进 Rich(...)。" +
-         "内容多就在 Stack 里放多张 Card（每张带标题），不要退回一大段纯文字；极短确认可以用一句话，也可以包一张 Callout。" +
+  return "【回答形态·文字为主，组件按需内嵌】默认用 Markdown 正文把问题讲清楚（结论在前，再展开理由、例子、易错点）。" +
+         "**不要每条回答都配组件，也不要为了「图文并茂」硬凑图表**：一段话能说明白的，就只用文字。" +
+         "只在「纯文字说不清、需要字形结合」的地方才用 OpenUI 组件，典型是：" +
+         "多组数值/选项要横向对比（Table）、趋势或占比要看形状（Chart）、多步流程要看顺序（Steps/Flow）、" +
+         "结构关系或示意图要看图（Image(\"svg:<svg…>\") / Grid）、关键指标要一眼读出（Metric/Progress）、" +
+         "需要用户点选/填写才能继续（RadioGroup/CheckboxGroup/Input/Button）。" +
+         "公式、行内代码、加粗、普通列表、两三行的简单对照，一律写在正文里（$…$ / $$…$$ / 反引号 / Markdown 表格），不要为它们开组件。" +
+         "**组件必须内嵌在正文中间、紧跟它解释的那句话**：先写一句引出（如「四种类型对比如下」），紧接着一个 ```openui-lang 围栏，" +
+         "围栏后面继续写文字解读。禁止把组件统一堆到回答末尾，禁止把整条回答塞进一个大组件（不要 root = Stack([Card(...)]) 包住全文）。" +
+         "一次回答通常 0～2 个组件；确实需要更多时，每个组件只承担一个小而明确的表达点，组件之间必须有文字过渡。" +
+         "组件里不要再复述正文已经说过的话，也不要放 Card 标题当小标题——小标题用 Markdown。" +
+         "Callout / Text 是纯文本、不认 $…$ 公式（会原样显示美元符），组件内公式一律用 Math(...) 或写进 Rich(...)。" +
          "Agent 执行规则：需要题库数据时先读（建计划只要 id 时用 compact:true）；" +
          "建计划先 create_plan，拿到返回的 plan.id 后再用 update_plan 填日程；" +
          "用户要求提醒或通知时，最后调用 notify_phone。write_answers / write_explanations / " +
          "delete_plan 会先弹预览卡，未批准不要重复调用。" +
-         "所有卡片都只用 ```openui-lang（这条是硬格式）：首行 root = Stack([...])，**参数一律按签名的位置写，不要写 key: value**——" +
+         "拿不准就先问：要动题库（删题、改答案、合并重复）而目标或口径不唯一时，先 ask_user 问一句，" +
+         "给 2-3 个具体选项，让用户拍板再动手；一次只问一个问题，别用它寒暄、也别连着追问。" +
+         "所有组件都只用 ```openui-lang（这条是硬格式）：首行 root = 组件(...)，**参数一律按签名的位置写，不要写 key: value**——" +
          "这个解析器会把一个具名参数多计一个，Text/Row 这类参数少的组件会直接报「takes N arg(s), got M」并把多出来的整条丢掉；" +
          "中间那几位用不上就写空值：Chart(\"bar\", 标签, 数值, [], \"\", \"题\")、Row(子组件, \"start\", \"sm\")；" +
          "组件签名（由官方 schema 生成）：\n" + ouiSignatureLines() + "\n" +
@@ -3642,15 +3955,21 @@ function chatAgentRules() {
          "同一块要看几份并列内容（题干/解析/笔记、多个题库）用 Tab(labels, panels)，别纵向堆成长页。" +
          "即时反馈用 toast:<文本>（不发消息），危险或要采用的一步用 confirm:<标题>|<说明>|<确认后的动作>，" +
          "确认后的动作可以就是 approve 或 send:<文本>。" +
-         "Card 第一个参数是标题字符串、第二个才是子组件数组；没有标题就直接用 Stack，不要写 Card([...])。" +
-         "示例：root = Stack([Card(\"标题\", [Text(\"正文\"), Progress(\"完成度\", 50), Button(\"继续\", \"send:继续\")])])。" +
-         "图文示范：root = Stack([Callout(\"结论\", \"勾股定理：a² + b² = c²\", \"info\"), Table([\"边\", \"长度\"], [[\"a\", \"3\"], [\"b\", \"4\"], [\"c\", \"5\"]]), Steps([\"先认直角边 a、b\", \"再算斜边 c = √(a² + b²)\"]), Button(\"出 3 道练习\", \"send:出三道勾股定理练习\")])。" +
-         "不要用 Card { ... } 块语法，也不要在正文重复卡片内容。" +
-         "再次强调：可以正常用文字讲解，但该配图/表格/步骤/公式的时候要主动用 ```openui-lang 组件，别全程纯文字。" +
-         (webSearchOn() ? "联网搜索已开启：用户问学习资料、最新信息或备考建议时，优先联网检索；" +
-           "推荐资料要给出可点击链接、来源和适用场景，不要编造链接。" : "");
+         "Card 第一个参数是标题字符串、第二个才是子组件数组；内嵌小组件优先直接用 Table/Chart/Steps/Metric 等本体，不要套 Card。" +
+         "内嵌示范（注意组件在两段文字之间）：\n" +
+         "「这题选 A：`int`。Python 里带小数点的字面量是 `float`，四种类型对比如下：」\n" +
+         "```openui-lang\nroot = Table([\"写法\", \"类型\"], [[\"3\", \"int\"], [\"2.0\", \"float\"], [\"\\\"3\\\"\", \"str\"]])\n```\n" +
+         "「所以 2.0 看着像整数，其实带了小数点就是 float。」" +
+         "需要用户点选时才给按钮：Button(\"出 3 道练习\", \"send:出三道类型判断练习\")，放在正文最后一句之后。" +
+         "不要用 Card { ... } 块语法，也不要在组件里重复正文内容。" +
+         "再次强调：文字能讲清就别开组件；要开就嵌在对应那句话后面，别堆到末尾、别包住全文。";
 }
-/* 合起来的一份仍保留：单测和「没人问题时」的旧调用点都用它。 */
+/* 会变的那一小段单独放后面：开关联网不该把前面 7k 多字符的固定规则踢出前缀缓存。 */
+function chatWebRule() {
+  return webSearchOn() ? "联网搜索已开启：用户问学习资料、最新信息或备考建议时，优先联网检索；" +
+    "推荐资料要给出可点击链接、来源和适用场景，不要编造链接。" : "";
+}
+
 function chatSystem(ctx) { return chatSysBase() + chatCtxMsg(ctx); }
 /* 单条工具结果最多带多少字符：它会随这一轮之后的每次请求重发。 */
 var TOOL_RESULT_MAX = 3000;
@@ -3855,9 +4174,11 @@ function splitDsmlBlocks(text) {
 var TOOL_BLOCK_OPEN = "<" + "tool_call" + ">";
 var TOOL_BLOCK_CLOSE = "<" + "/tool_call" + ">";
 var toolBlockSeq = 0;
+
 var TOOL_LABELS = { get_current_question: "读了当前题目", list_banks: "看了题库",
   import_bank: "导入了题库", list_questions: "查了题库",
-  write_explanations: "写回解析", write_answers: "改了答案",
+  write_explanations: "写回解析", write_answers: "改了答案", edit_questions: "增删了题目",
+  ask_user: "问了你",
   create_plan: "建了方案", update_plan: "调整了方案", delete_plan: "删了方案",
   list_plans: "看了方案", notify_phone: "发了通知", import_attachment: "认了附件里的题" };
 /* 给用户看的一行「这一步干了什么」。工具轮次以前是把气泡整个丢掉的，
@@ -3881,6 +4202,14 @@ function toolStepText(name, out, err) {
   if (name === "notify_phone") return label;
   if (name === "write_explanations") return label + " " + (out.updated || 0) + " 条";
   if (name === "write_answers") return label + " " + (out.updated || 0) + " 题";
+  if (name === "edit_questions") {
+    var eb = (out.bank && out.bank.name) || "?";
+    return label + "「" + eb + "」：" +
+      (out.action === "delete" ? "删掉 1 题，还剩 " + (out.count || 0) + " 题"
+                               : "加了 1 题，共 " + (out.count || 0) + " 题");
+  }
+  if (name === "ask_user")
+    return out.skipped ? label + "，先跳过了" : label + "：" + String(out.answer || "").slice(0, 24);
   if (name === "import_attachment")
     return label + "：认出 " + (out.matched || 0) + " 题，等你在卡片上确认";
   return label;
@@ -3920,6 +4249,14 @@ function toolDigestLine(name, args, out, errText) {
       " 条：" + digestIds(items, 10);
   }
   if (name === "get_current_question") return "读了当前题目：" + ((out && out.id) || "?");
+  if (name === "edit_questions") {
+    var eq = (out && (out.action === "delete" ? out.deleted : out.added)) || {};
+    return (out && out.action === "delete" ? "从题库删了 1 题：" : "往题库加了 1 题：") +
+      ((out && out.bank && out.bank.name) || "?") + " · " + (eq.id || "?") + "（剩 " + ((out && out.count) || 0) + " 题）";
+  }
+  if (name === "ask_user")
+    return "问用户：" + String((args && args.question) || "").slice(0, 40) + " → " +
+           (out && out.skipped ? "跳过" : String((out && out.answer) || "").slice(0, 40));
   if (name === "import_attachment")
     return "导入附件：待确认 " + ((out && out.matched) || 0) + " 题";
   return TOOL_LABELS[name] || name;
@@ -3969,11 +4306,17 @@ function chatTool(name, args) {
   }
   /* 附件导入不需要「当前题库」：它建的是新题库，所以放在下面那道 bank 守卫之前。 */
   if (name === "import_attachment") return chatImportAttachment(args);
+  /* ask_user 是异步等用户：只在 chatRun 的工具轮里拦下来弹窗。走到这里说明是
+     别的路径（批准卡/直接调用），没有界面可弹，先于 bank 守卫明确报错。 */
+  if (name === "ask_user") throw new Error("ask_user 要在对话里弹窗，这条路径不能执行");
   /* 不在答题页时没有「当前题库」：要么让用户说题库，要么用工具参数里给的 bank，
      不能拿 S 里上一组题悄悄顶替。 */
   var cur = quizOpen() && S && S.order && S.order.length ? q() : null;
   var bank = args.bank || (cur && cur.subject) || "";
   if (!bank) throw new Error("当前没有题库，请指定 bank");
+  if (name === "edit_questions") {
+    return mcpEditQuestions({ bank: bank, action: args.action, id: args.id, question: args.question });
+  }
   if (name === "list_questions") {
     /* 对话里默认只取 5 道：拿一堆题会全部塞进下一轮的输入，token 翻几倍。 */
     return mcpListQuestions({ bank: bank, ids: args.ids, offset: args.offset,
@@ -4008,12 +4351,14 @@ function agentSummaryLocal() {
   if (!s) return null;
   return { runId: s.runId, rounds: s.rounds, maxRounds: s.maxRounds, tokens: s.tokens,
            maxTokens: s.maxTokens, toolCalls: s.toolCalls, repeats: s.repeats,
-           previews: s.previews, stopped: s.stopped, stopReason: s.stopReason };
+           previews: s.previews, stateEpoch: s.stateEpoch,
+           stopped: s.stopped, stopReason: s.stopReason };
 }
 function agentBeginLocal(rounds, tokens) {
   chatAgentLocal = { runId: "local" + Date.now(), maxRounds: rounds || 8,
     maxTokens: tokens || 300000, rounds: 0, tokens: 0, stopped: false, stopReason: "",
-    seen: {}, approved: {}, denied: {}, toolCalls: 0, repeats: 0, previews: 0 };
+    seen: {}, approved: {}, denied: {}, readEpoch: {}, writeSeen: {}, stateEpoch: 0,
+    toolCalls: 0, repeats: 0, previews: 0 };
   return agentSummaryLocal();
 }
 function agentTickLocal(p, c) {
@@ -4032,16 +4377,21 @@ function agentCheckLocal(tool, args) {
   var sig = tool + ":" + stableJson(args || {});
   if (s.stopped) return { action: "stop", reason: s.stopReason, signature: sig };
   if (s.denied[sig]) return { action: "deny", reason: "DENIED", signature: sig };
-  if (s.seen[sig]) {
+  /* 写工具按参数永久幂等；读工具只在「状态没变」时拦重复 —— 写成功后 stateEpoch 前移，
+     旧的读签名一并失效，避免把「写完再确认一遍」误判成绕圈。 */
+  var again = MUTATING_TOOLS[tool] ? !!s.writeSeen[sig]
+    : (s.readEpoch[sig] !== undefined && s.readEpoch[sig] === s.stateEpoch);
+  if (again) {
     s.repeats++;
     return { action: "deny", reason: "REPEAT_CALL", signature: sig,
-             message: "同一个工具和参数已经执行过；请停止重试或换策略。" };
+             message: "同一个工具和参数刚执行过、数据也没有变化；请换策略或直接回答。" };
   }
   if (HITL_TOOLS[tool] && !s.approved[sig]) {
     s.previews++;
     return { action: "preview", reason: "NEEDS_APPROVAL", signature: sig };
   }
-  s.seen[sig] = 1;
+  /* 只放行，不记完成：HITL 批准后是页面直接执行（不再过 check），
+     只有 toolResult(ok) 才算落地；失败要允许原参数重试。 */
   s.toolCalls++;
   return { action: "allow", signature: sig };
 }
@@ -4057,6 +4407,20 @@ function agentCall(op, payload) {
   if (op === "begin") return agentBeginLocal(payload.maxRounds, payload.maxTokens);
   if (op === "tick") return agentTickLocal(payload.promptTokens, payload.completionTokens);
   if (op === "check") return agentCheckLocal(payload.tool, payload.args);
+  if (op === "toolResult") {
+    /* 与原生同一口径：成功才记完成（写成功同时推进 stateEpoch），失败释放签名允许重试 */
+    if (chatAgentLocal && payload.signature) {
+      var t = payload.tool, sg = payload.signature;
+      if (payload.ok !== false) {
+        if (MUTATING_TOOLS[t]) { chatAgentLocal.writeSeen[sg] = 1; chatAgentLocal.stateEpoch++; }
+        else chatAgentLocal.readEpoch[sg] = chatAgentLocal.stateEpoch;
+      } else {
+        delete chatAgentLocal.writeSeen[sg];
+        delete chatAgentLocal.readEpoch[sg];
+      }
+    }
+    return { ok: true };
+  }
   if (op === "approve") {
     if (chatAgentLocal) chatAgentLocal.approved[payload.signature] = 1;
     localApproved[payload.signature] = 1;
@@ -4115,10 +4479,24 @@ function chatToolPreview(name, args) {
   if (name === "write_answers") {
     return mcpWriteAnswers({ bank: bank, items: args.items, dryRun: true });
   }
+  if (name === "edit_questions") {
+    return mcpEditQuestions({ bank: bank, action: args.action, id: args.id,
+                             question: args.question, dryRun: true });
+  }
   return null;
 }
 function chatHitlText(name, pv) {
   if (name === "delete_plan") return "删除方案「" + ((pv.plan && pv.plan.title) || "") + "」及其执行记录";
+  if (name === "edit_questions") {
+    var bk = (pv && pv.bank && pv.bank.name) || "这个题库";
+    if (pv && pv.action === "delete") {
+      var dq = pv.deleted || {};
+      return "从「" + bk + "」删掉第 " + (dq.num || "?") + " 题" + (dq.stem ? "：" + dq.stem : "") +
+             "（做题记录、错题、收藏一起清掉）";
+    }
+    var aq = (pv && pv.added) || {};
+    return "往「" + bk + "」加一道题" + (aq.stem ? "：" + aq.stem : "");
+  }
   var n = pv && pv.updated !== undefined ? pv.updated : 0;
   var ids = pv && pv.changes ? pv.changes.slice(0, 4).map(function (c) { return c.id; }).join("、") : "";
   if (!n) return "没有可改的条目" + (pv && pv.missing && pv.missing.length ? "（找不到：" + pv.missing.join("、") + "）" : "");
@@ -4152,12 +4530,57 @@ function chatHitlSettle(pend, status) {
     }
   }
 }
+/* 危险操作拍板用的弹窗：与 ask_user 同一张面板，只是选项固定成「执行 / 先别执行」，
+   外加一个「自己写一句改法」。卡片在上当依据，这里只负责做决定。 */
+function chatHitlAskSheet(pend) {
+  var panel = document.getElementById("chat");
+  /* 面板没开（没人看着）就不弹：卡片上的按钮仍是老路径，别把确认散到看不见的地方 */
+  if (!pend || !panel || !panel.classList || !panel.classList.contains("on")) return;
+  chatAskSheet({
+    header: "执行这次修改吗？",
+    question: chatHitlText(pend.name, pend.preview),
+    options: ["按预览执行", "先别执行"],
+    hitlId: pend.id
+  }).then(function (res) {
+    /* 这一问已经被卡片按钮或新的变更处理掉了：弹窗这边不再动手 */
+    if (!chatPendingTool || chatPendingTool.id !== pend.id) return;
+    if (res.cancelled || res.custom || res.answer === "先别执行") {
+      if (res.custom) chatHitlRedo(pend, res.answer);
+      else chatHitlAction("no:" + pend.id);
+      return;
+    }
+    chatHitlAction("ok:" + pend.id);
+  });
+}
+/* 用户不按原方案来、而是写了一句话：不落盘，把这句话当成新的口径发回去，
+   让模型重新准备一次变更（下一轮还会再走一遍预览+确认）。 */
+function chatHitlRedo(pend, text) {
+  agentCall("deny", { signature: pend.signature });
+  chatPendingTool = null;
+  chatHitlPaused = false;
+  chatHitlSettle(pend, "没落盘，按你说的改");
+  chatPush({ role: "note", text: "这次没有落盘。按你说的改：" + text });
+  chatRender();
+  chatSendText("先不按刚才那个预览执行。请按这个要求重新准备一次变更：" + text);
+}
+/* 弹窗还挂着时又走了卡片按钮那条路：先把弹窗收口（按取消），免得二次触发 */
+function chatHitlClearSheet(pendId) {
+  var r = chatAskReq;
+  if (!r || !r.hitlId || r.hitlId !== pendId) return;
+  chatAskReq = null;
+  if (typeof chatAskKbFitStop === "function") chatAskKbFitStop();
+  var sh = document.getElementById("sheet3");
+  if (sh && sh.classList.contains("on") && openLayers[openLayers.length - 1] === sh) closeTop();
+  try { r.resolve({ cancelled: true, answer: "" }); } catch (e) { }
+}
 
 function chatHitlAction(arg) {
   var s = String(arg || ""), cut = s.indexOf(":");
   var verb = cut < 0 ? s : s.slice(0, cut), id = cut < 0 ? "" : s.slice(cut + 1);
   var p = chatPendingTool;
   if (!p || p.id !== id) { toast("这次变更已过期，重新让大肥鱼发起一次"); return; }
+  /* 点的是卡片上的按钮：把同一次变更的弹窗先收掉，免得它待会儿再触发一遍 */
+  chatHitlClearSheet(id);
   if (verb === "no") {
     agentCall("deny", { signature: p.signature });
     chatPendingTool = null;
@@ -4176,18 +4599,159 @@ function chatHitlAction(arg) {
   var out, err = "";
   try { out = chatTool(p.name, runArgs); }
   catch (e) { err = e && e.message ? e.message : String(e); out = { error: err }; }
+  if (!err && out && out.error) err = String(out.error.message || out.error);
   agentCall("toolResult", { tool: p.name, signature: p.signature,
     ms: Date.now() - toolT0, ok: !err, code: err ? "ERROR" : "OK" });
-  if (!err && out && typeof out === "object") out.receipt = "r" + Date.now().toString(36);
-  chatPendingTool = null;
+  if (!err && out && typeof out === "object") out.receipt = "r" + Date.now().toString(36);  chatPendingTool = null;
   chatHitlPaused = false;
   chatHitlSettle(p, err ? "执行失败，未落盘" : "已执行");
   chatPush({ role: "note", text: err ? "执行失败：" + err :
     (p.name === "delete_plan" ? "已删除方案「" + ((out.deleted && out.deleted.title) || "") + "」" :
-      "已执行：共 " + ((out && out.updated) || 0) + " 条" + (p.name === "write_answers" ? "答案" : "解析/参考答案")) +
+      p.name === "edit_questions"
+        ? (out && out.action === "delete"
+            ? "已删除 1 题，「" + ((out.bank && out.bank.name) || "") + "」还剩 " + ((out.count) || 0) + " 题"
+            : "已添加 1 题，「" + ((out.bank && out.bank.name) || "") + "」现在共 " + ((out.count) || 0) + " 题")
+        : "已执行：共 " + ((out && out.updated) || 0) + " 条" + (p.name === "write_answers" ? "答案" : "解析/参考答案")) +
     (out && out.receipt ? "（回执 " + out.receipt + "）" : "") });
   chatRender();
   toast(err ? "执行失败" : "已执行");
+}
+/* ================= 询问用户（ask_user） =================
+   跑到一半要用户拍板时，底部升起一张弹窗：标题 + 问题 + 可选项，
+   最后固定再补一项「自己写一个答案」——问题可能没有合适的现成选项，
+   不给这条路等于逼用户选一个错的。选完/写完才把这一轮放行。 */
+function chatAskSheet(args) {
+  return new Promise(function (resolve) {
+    var opts = (args && Array.isArray(args.options) ? args.options : []).map(function (o) {
+      return nz(typeof o === "string" ? o : (o && (o.text || o.label)) || "");
+    }).filter(function (s) { return !!s; }).slice(0, 6);
+    /* 上一次还没答完就又被问一次：旧的按跳过收口，别让两个弹窗叠着等 */
+    if (chatAskReq) {
+      var old = chatAskReq;
+      chatAskReq = null;
+      try { old.resolve({ cancelled: true, answer: "" }); } catch (e) { }
+    }
+    chatAskSeq++;
+    chatAskReq = {
+      id: "ask" + chatAskSeq,
+      header: nz(args && args.header) || "大肥鱼想问你",
+      question: nz(args && args.question) || "接下来怎么做？",
+      options: opts,
+      allowCustom: !(args && args.allowCustom === false),
+      /* 危险操作确认用的那一张：带上变更 id，卡片按钮和弹窗才不会各说各话 */
+      hitlId: nz(args && args.hitlId),
+      resolve: resolve
+    };
+    chatAskRender();
+  });
+}
+function chatAskRender() {
+  var s = chatAskReq;
+  if (!s) return;
+  var sh = document.getElementById("sheet3");
+  if (!sh) return;
+  var h = '<div class="handle"></div><h2>' + esc(s.header) + "</h2>" +
+          '<div class="ask-q">' + esc(s.question) + "</div>" +
+          '<div class="pick-list">';
+  for (var i = 0; i < s.options.length; i++) {
+    h += '<button class="pick-opt" onclick="askPick(' + i + ')">' +
+           '<span class="pick-t">' + esc(s.options[i]) + "</span></button>";
+  }
+  if (s.allowCustom) {
+    /* 副标题必须塞进 .pick-t 里：.pick-sub 只在 .pick-t 下才换行，摆在外面会和标题挤成一行 */
+    h += '<button class="pick-opt pick-write" onclick="askWriteOpen()">' +
+           '<span class="pick-t"><span class="pick-lead">自己写一个答案</span>' +
+           '<span class="pick-sub">上面都不合适，就在下面写</span></span></button>';
+  }
+  h += "</div>";
+  if (s.allowCustom) {
+    h += '<div id="askWrite" style="display:none;margin-top:12px">' +
+           '<textarea class="q-input" id="askText" rows="2" style="min-height:64px" ' +
+             'placeholder="把你要的回答写在这里…"></textarea>' +
+           '<button class="sheet-act" style="margin-top:12px" onclick="askWriteSend()">用这句话回答</button>' +
+         "</div>";
+  }
+  sh.innerHTML = h;
+  openLayer(sh);
+}
+/* 用户点了一个现成选项：直接就是这一问的答案 */
+window.askPick = function (i) {
+  var s = chatAskReq;
+  if (!s) return;
+  var v = s.options[i];
+  if (v == null) return;
+  chatAskDone({ answer: v, index: i + 1, custom: false });
+};
+window.askWriteOpen = function () {
+  var w = document.getElementById("askWrite");
+  if (w) w.style.display = "block";
+  var ta = document.getElementById("askText");
+  if (ta) setTimeout(function () {
+    /* 选项多的时候输入框会被挤到屏幕外：先滚进来再聚焦，不然弹不出键盘 */
+    try { ta.scrollIntoView({ block: "nearest" }); ta.focus(); } catch (e) { }
+    chatAskKbFitStart();
+    setTimeout(function () { try { ta.scrollIntoView({ block: "nearest" }); } catch (e) { } }, 320);
+  }, 60);
+};
+/* 这台 WebView 上 adjustResize 没把页面缩上去：键盘一弹，面板下半截（输入框和
+   「用这句话回答」）就被压在键盘底下看不见。用 visualViewport 量键盘实际占了多高，
+   把面板整体抬到键盘上沿，再按可用高度收紧。只在自己写的那一屏调，别影响普通选项。 */
+var chatKbFitFn = null, chatKbVV = null;
+function chatAskKbFit() {
+  var sh = document.getElementById("sheet3"), vv = window.visualViewport;
+  var w = document.getElementById("askWrite");
+  if (!sh || !vv || !w || w.style.display === "none") return;
+  var lift = Math.max(0, Math.round((window.innerHeight || 800) - vv.height - vv.offsetTop));
+  sh.style.bottom = lift + "px";
+  sh.style.maxHeight = Math.max(200, Math.round(vv.height - 16)) + "px";
+}
+function chatAskKbFitStart() {
+  var vv = window.visualViewport;
+  if (!vv || chatKbFitFn) return;
+  chatKbFitFn = function () { chatAskKbFit(); };
+  chatKbVV = vv;
+  vv.addEventListener("resize", chatKbFitFn);
+  vv.addEventListener("scroll", chatKbFitFn);
+  chatAskKbFit();
+}
+function chatAskKbFitStop() {
+  if (chatKbVV && chatKbFitFn) {
+    chatKbVV.removeEventListener("resize", chatKbFitFn);
+    chatKbVV.removeEventListener("scroll", chatKbFitFn);
+  }
+  chatKbFitFn = null; chatKbVV = null;
+  var sh = document.getElementById("sheet3");
+  if (sh) { sh.style.bottom = ""; sh.style.maxHeight = ""; }
+}
+window.askWriteSend = function () {
+  var ta = document.getElementById("askText");
+  var v = nz(ta && ta.value);
+  if (!v) { toast("先写一句再点这个"); if (ta) ta.focus(); return; }
+  chatAskDone({ answer: v, custom: true });
+};
+/* 收口：先摘掉 pending 再关面板，避免面板关闭回调把它当成「用户跳过」再 resolve 一次 */
+function chatAskDone(res) {
+  var s = chatAskReq;
+  if (!s) return;
+  chatAskReq = null;
+  if (typeof chatAskKbFitStop === "function") chatAskKbFitStop();
+  var sh = document.getElementById("sheet3");
+  if (sh && sh.classList.contains("on") && openLayers[openLayers.length - 1] === sh) closeTop();
+  /* 危险操作那一问不收「你的选择」这句：紧接着的「已删除 / 已取消」已经把话说清楚了，
+     两条 note 连着重复一遍反而像系统在自言自语 */
+  if (!s.hitlId) chatPush({ role: "note", text: (res.custom ? "你写的回答：" : "你的选择：") + (res.answer || "") }, true);
+  chatRender();
+  s.resolve(res);
+}
+/* 面板被返回键/下滑关掉：当成「这个问题先跳过」，模型拿到一个明确结果继续 */
+function chatAskSheetClosed() {
+  var s = chatAskReq;
+  if (!s) return;
+  chatAskReq = null;
+  if (typeof chatAskKbFitStop === "function") chatAskKbFitStop();
+  s.resolve({ cancelled: true, answer: "" });
+  chatPush({ role: "note", text: "这个问题先跳过了" }, true);
+  chatRender();
 }
 /* 网络失败自动续跑：同一请求重试；调用方在 beforeRetry 里清掉本次已流出的半截，
    避免恢复后同一气泡出现重复内容。最多 8 次，用户点停止立即退出。 */
@@ -4254,6 +4818,15 @@ function chatRequest(cfg, body, onDelta) {
 /* 用户点「停止」：先掐原生连接，再让页面立刻收手（不等原生回包）。 */
 function chatStop() {
   if (!chatBusy) return;
+  /* 正在等用户回答：这一问直接按跳过收口，下面的 epoch 递增会让旧 run 作废 */
+  if (chatAskReq) {
+    var aq = chatAskReq;
+    chatAskReq = null;
+    if (typeof chatAskKbFitStop === "function") chatAskKbFitStop();
+    var sh3 = document.getElementById("sheet3");
+    if (sh3 && sh3.classList.contains("on")) closeTop();
+    try { aq.resolve({ cancelled: true, answer: "", stopped: true }); } catch (e) { }
+  }
   var id = chatLastId;
   chatLastId = "";
   clearTimeout(chatGuard);
@@ -4371,3 +4944,7 @@ chatPullInit();
 /* 最后再告诉原生层「页面好了」：此时导入入口函数都已经挂上，
    原生层排队的文件（冷启动时从文件管理器递进来的）可以开始读了。 */
 try { if (window.Android && Android.pageReady) Android.pageReady(); } catch (e) {}
+/* 抖音传输层按需预热：上次视频来源是抖音才预热（直接读落盘标记，
+   不依赖 app-douyin.js 的加载顺序——它在本文件之后才加载）。 */
+try { if (window.Android && Android.dyPrewarm && localStorage.getItem("gime.video.src") === "dy") Android.dyPrewarm(); } catch (e) {}
+

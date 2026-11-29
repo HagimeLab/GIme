@@ -81,6 +81,12 @@ public final class HttpNet {
         InputStream body();
         /** 从别的线程掐断，让卡在 read() 上的调用立刻抛错。 */
         void abort();
+        /**
+         * 重定向链走完之后的最终地址（没重定向就是请求地址）；拿不到返回 null。
+         * 播放代理靠它把「每次 Range 都过一遍 302」收敛成「第一次之后直连 CDN」，
+         * 一次约省一个 RTT + 一次人机校验线路的排队。
+         */
+        default String finalUrl() { return null; }
     }
 
     public interface Impl {
@@ -158,6 +164,10 @@ public final class HttpNet {
             return hdrs.get(name == null ? "" : name.toLowerCase(Locale.US));
         }
         @Override public InputStream body() { return in; }
+        @Override public String finalUrl() {
+            try { URL u = c.getURL(); return u == null ? null : u.toString(); }
+            catch (Throwable t) { return null; }
+        }
         @Override public void abort() { try { c.disconnect(); } catch (Exception ignored) { } }
         @Override public void close() { try { if (in != null) in.close(); } catch (Exception ignored) { } abort(); }
     }

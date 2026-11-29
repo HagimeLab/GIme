@@ -586,13 +586,67 @@ function ensureSheetClose(el) {
   }, { passive: true });
 })();
 
+/* 顶层对话框的键盘焦点：打开时记住来源，Tab 只在框内循环，关闭后回到原来那颗按钮。
+   触屏用户感知不到，但外接键盘/无障碍读屏要靠它。 */
+var layerFocusFrom = [];
+function layerIsDialog(el) {
+  return !!(el && el.getAttribute && el.getAttribute("aria-modal") === "true");
+}
+function layerFocusables(el) {
+  if (!el || !el.querySelectorAll) return [];
+  var all = el.querySelectorAll('a[href],button:not([disabled]),input:not([disabled]),' +
+    'textarea:not([disabled]),select:not([disabled]),summary,[tabindex]:not([tabindex="-1"])');
+  var out = [];
+  for (var i = 0; i < all.length; i++) {
+    if (all[i].getClientRects().length) out.push(all[i]);
+  }
+  return out;
+}
+function layerRestoreFocus(el) {
+  var rec = null;
+  for (var i = layerFocusFrom.length - 1; i >= 0; i--) {
+    if (layerFocusFrom[i].el === el) { rec = layerFocusFrom.splice(i, 1)[0]; break; }
+  }
+  if (!rec) return;
+  if (layerIsDialog(rec.el)) rec.el.setAttribute("aria-hidden", "true");
+  /* 上面还压着别的对话框时先不抢焦点；等顶层关掉再还 */
+  for (var j = 0; j < openLayers.length; j++) if (layerIsDialog(openLayers[j])) return;
+  var from = rec.from;
+  if (from && from.focus && from !== document.body) {
+    try { from.focus({ preventScroll: true }); } catch (e) { try { from.focus(); } catch (e2) { } }
+  }
+}
+document.addEventListener("keydown", function (e) {
+  if (e.key !== "Tab" || e.altKey || e.ctrlKey || e.metaKey) return;
+  var top = openLayers[openLayers.length - 1];
+  if (!layerIsDialog(top)) return;
+  var f = layerFocusables(top);
+  if (!f.length) { e.preventDefault(); try { top.focus(); } catch (e2) { } return; }
+  var first = f[0], last = f[f.length - 1];
+  if (e.shiftKey && (document.activeElement === first || document.activeElement === top)) {
+    e.preventDefault(); last.focus();
+  } else if (!e.shiftKey && (document.activeElement === last || !top.contains(document.activeElement))) {
+    e.preventDefault(); first.focus();
+  }
+}, true);
+
 function openLayer(el) {
+  /* 面板重绘会再次调用本函数，同一元素只算一层，否则返回键弹不完、遮罩会留在屏上挡住点击 */
+  var fresh = openLayers.indexOf(el) < 0;
+  if (fresh) {
+    openLayers.push(el);
+    if (layerIsDialog(el)) {
+      layerFocusFrom.push({ el: el, from: document.activeElement });
+      el.setAttribute("aria-hidden", "false");
+    }
+  }
   el.classList.add("on");
   ensureSheetClose(el);
-  /* 面板重绘会再次调用本函数，同一元素只算一层，否则返回键弹不完、遮罩会留在屏上挡住点击 */
-  if (openLayers.indexOf(el) < 0) openLayers.push(el);
   syncLayerScrim();
   if (typeof saveView === "function") saveView();   /* 对话/方案页开着的状态要能跨进程重启 */
+  if (fresh && layerIsDialog(el) && !el.contains(document.activeElement)) {
+    try { el.focus({ preventScroll: true }); } catch (e) { try { el.focus(); } catch (e2) { } }
+  }
 }
 function closeLayer(el) {
   /* 第 42 轮：退场比入场快一档（250 → 200ms ease-in），收得利落；
@@ -620,6 +674,10 @@ function closeLayer(el) {
   if (el.id === "chat" && typeof chatBigClose === "function") chatBigClose();
   syncLayerScrim();
   if (typeof saveView === "function") saveView();   /* 关掉后别再向用户“恢复”一个已经关了的页 */
+  if (layerIsDialog(el)) {
+    el.setAttribute("aria-hidden", "true");
+    layerRestoreFocus(el);
+  }
 }
 function closeTop() {
   if (openLayers.length) { closeLayer(openLayers[openLayers.length - 1]); return true; }
@@ -640,7 +698,8 @@ window.onBack = function () {
     if (typeof planBack === "function" && planBack()) return true;
     return closeTop();
   }
-  /* 卡片悬浮窗压在对话上：先把它收回气泡，不能一按返回把整个对话关掉 */
+  /* 卡片悬浮窗压在对话上：先收悬浮窗，不能一按返回把整个对话关掉。
+     思考/工具轨迹已内联进消息流，独立轨迹弹窗不存在了，这里不再拦它。 */
   if (typeof chatOuiBack === "function" && chatOuiBack()) return true;
   if (closeTop()) return true;
   /* 视频页（原错题本 tab）：播放 → 列表 → 收藏夹 → 回首页，一层层退 */
@@ -716,7 +775,14 @@ function renderGrid() {
     ? '<i></i>已作答<i class="dash"></i>当前'
     : "<i></i>答对<i class=\"dash\"></i>答错<i></i>当前";
 }
-function jump(i) { S.idx = i; closeTop(); render(); save(); }
+/* 答题卡跳题也走同一条换题路径：方向由目标与当前题的差值决定，
+   跳得远和点「下一题」看到的是同一套动作，不会一半有动画一半是硬切 */
+function jump(i) {
+  var d = i - S.idx;
+  closeTop();
+  if (!d) { render(); save(); return; }
+  go(d);
+}
 
 function glass(o) {
   var g = document.getElementById("glass");
@@ -1310,7 +1376,8 @@ function importWithName(qs, ok) {
 
 /* ================= 外部打开（微信「用其他应用打开」） =================
    文件已经在原生层抽成正文，这里只问用户走哪条：系统导入，还是让大肥鱼按导入格式解析。
-   两条路复用同一份正文，不重复读文件；大肥鱼那条只把文件挂成附件并用当前会话发一句提示词。 */
+   两条路复用同一份正文，不重复读文件；大肥鱼那条只把文件挂到对话栏里暂存，
+   不替用户发任何提示词——写什么、发不发都由用户自己决定。 */
 /* 附件交给大肥鱼识别这条路的额度，放在两处字符串拼接之前（先赋值后才能拼进去）：
    一次上行多少字正文、一批多少题、识别给几轮、每轮多少输出额度。
    SEND_MAX 按「一份百题题库的正文」定，超过就在附件条和提示里明说只发了前截。 */
@@ -1321,10 +1388,6 @@ var CHAT_FILE_MAX_TOKENS = 6000;
 var CHAT_AUTO_ROUNDS = 6;
 var chatAutoRounds = 0, chatLastImported = 0;
 var extFile = null;
-var EXT_AGENT_PROMPT = "上一条系统消息里就是这份附件的正文。按导入格式把正文里的题全部识别出来，" +
-  "用 import_attachment 一次交回来；万一一次写不下（回复被长度上限截断），就把剩下的接着调用，直到全部交完。" +
-  "题号连续的按题拆，并把原文题号填进 num（重跑同一份文档时靠它去重）；缺答案或缺选项的跳过（不要自己补答案）。" +
-  "全部交完后用一句话告诉用户：已识别多少道题、其中可收录多少道，问他是否导入。";
 
 window.onExternalFile = function (name, text) {
   extFile = { name: String(name || "文件"), text: String(text || "") };
@@ -1332,20 +1395,18 @@ window.onExternalFile = function (name, text) {
 };
 function showExternalChoice() {
   if (!extFile) return;
-  var st = dsStatus();
-  var needLogin = !st || !st.loggedIn;
   var sh = document.getElementById("sheet3");
   sh.innerHTML = '<div class="handle"></div><h2>怎么导入这份题库？</h2>' +
     '<div class="note" style="margin:0 0 16px;word-break:break-all">' + esc(extFile.name) + "</div>" +
     '<div class="sheet-pair">' +
       '<button class="sheet-act" onclick="externalImportDirect()">直接导入</button>' +
-      '<button class="sheet-act2" onclick="externalImportByAgent()">交给大肥鱼解析</button>' +
+      '<button class="sheet-act2" onclick="externalImportByAgent()">交给大肥鱼</button>' +
     "</div>" +
     '<div class="sl-hint" style="margin:14px 0 0">直接导入只在这台手机上解析，文件不出本机。</div>' +
-    '<div class="sl-hint" style="margin:8px 0 0">交给大肥鱼会把正文分段发给 DeepSeek 逐题识别' +
-    "（超过约 " + Math.round(CHAT_SEG_MAX / 1000) + " 千字自动分段，长文档也能整份认完），格式不一样的文档认得更全；" +
-    "写进题库前还会弹卡片让你确认。" +
-    (needLogin ? "还没登录 DeepSeek，点它会先带你去登录。" : "") + "</div>";
+    '<div class="sl-hint" style="margin:8px 0 0">交给大肥鱼只把正文挂到对话栏里暂存，不会替你发送；' +
+    "你在输入框里写一句要它做什么（比如「按导入格式把题全部认出来」），点发送才上行。" +
+    "正文超过约 " + Math.round(CHAT_SEG_MAX / 1000) + " 千字会自动分段，长文档也能整份认完；" +
+    "写进题库前还会弹卡片让你确认。</div>";
   openLayer(sh);
 }
 function externalImportDirect() {
@@ -1357,18 +1418,22 @@ function externalImportDirect() {
 function externalImportByAgent() {
   var f = extFile;
   if (!f) return;
-  var cfg = agentCfg();
-  if (!cfg) { closeTop(); toast("先登录 DeepSeek 或填 API Key"); openAgentCfg(); return; }
-  if (cfg.builtin) {
-    var st = dsStatus();
-    if (!st || !st.loggedIn) { closeTop(); toast("先登录 DeepSeek"); dsLoginNow(); return; }
-  }
   closeTop();
   window.onChatFile(f.name, f.text);
   if (!chatFile) return;      /* 扩展名或解析被 onChatFile 拒了，它自己会 toast */
   extFile = null;
   openChatTab();
-  chatAsk(EXT_AGENT_PROMPT);
+  chatStageInput();
+  toast("题库已暂存到对话栏，写完提示词再点发送");
+}
+/* 暂存后把光标放进输入框：手机上写字要键盘跟着起来。
+   一个字都不预填——提示词是用户自己的事，替他写好等于替他决定了要干什么。 */
+function chatStageInput() {
+  var box = document.getElementById("chatText");
+  if (!box) return;
+  chatAutoGrow(box);
+  window.__ouiKeepFocus = true;
+  try { box.focus(); } catch (e) { }
 }
 /* 导入结果的统计口径统一在这里：无答案题必须在「原始解析结果」上数，
    usable 已经把它滤掉了，在 usable 上数永远是 0。主观题另算，不算「无答案」。 */
@@ -1644,7 +1709,7 @@ function renameBank(sid, name) {
    导入沿用 parseBankText，题库落盘走 Android.saveBank，改解析复用同一份题库对象。
    这样 agent 看到的题和 App 里刷的是同一份，不会出现两套解析口径。 */
 var MCP_PROTO = "2025-03-26";
-/* 10 个工具的 schema 在 Java ToolRegistry（唯一真源），页面只做缓存与读取。
+/* 12 个工具的 schema 在 Java ToolRegistry（唯一真源），页面只做缓存与读取。
    执行仍留在下面这些函数里：题库解析、落盘、渲染复用同一套逻辑。 */
 var MCP_TOOL_CACHE = null;
 function mcpRegistryTools() {
@@ -1838,6 +1903,115 @@ function mcpWriteAnswers(args) {
   toast("agent 改了 " + changes.length + " 题答案");
   return { updated: changes.length, missing: missing };
 }
+/* ================= 增删题目（edit_questions） =================
+   一个工具两个动作，落盘都是重写同一份题库文件。delete 只删这一道题，连带清掉它的
+   做题记录（错题、收藏、续刷快照、正在做的这一组）；add 走 agentQuestion 同一口径校验，
+   缺答案或缺选项不收、也不替模型补。写盘失败时内存一个字都不改。 */
+var EDIT_SEQ = 0;
+function editBankSave(bank, qs) {
+  if (!window.Android || !Android.saveBank) throw new Error("当前环境不能保存题库");
+  var subj = Object.assign({}, bank, { count: qs.length });
+  var ok = false;
+  try { ok = Android.saveBank(bank.id, JSON.stringify({ subject: subj, questions: qs })); } catch (e) { ok = false; }
+  if (ok) bank.count = qs.length;
+  return ok;
+}
+/* 删掉的题可能正摆在答题页或「继续刷」快照里：不从清单里摘掉，下一页就会读到空题。 */
+function editDropFromSessions(id, sid) {
+  var touched = false;
+  if (S && S.subject === sid && Array.isArray(S.order)) {
+    var at = S.order.indexOf(id);
+    if (at >= 0) {
+      S.order = S.order.filter(function (x) { return x !== id; });
+      if (at <= S.idx) S.idx = Math.max(0, S.idx - 1);
+      touched = true;
+      if (!S.order.length) {
+        S = null;
+        try { localStorage.removeItem(LS.j); } catch (e) { }
+        var qz = document.getElementById("quiz");
+        if (qz) qz.classList.remove("on");
+      }
+    }
+  }
+  Object.keys(resume).forEach(function (k) {
+    var r = resume[k];
+    if (!r || !Array.isArray(r.order)) return;
+    var at2 = r.order.indexOf(id);
+    if (at2 < 0) return;
+    r.order = r.order.filter(function (x) { return x !== id; });
+    if (at2 <= r.idx) r.idx = Math.max(0, r.idx - 1);
+    if (!r.order.length) delete resume[k]; else touched = true;
+  });
+  return touched;
+}
+function mcpEditQuestions(args) {
+  var bank = mcpBankArg(args.bank);
+  var action = String(args.action == null ? "" : args.action).trim().toLowerCase();
+  if (action !== "add" && action !== "delete") throw new Error("action 只能是 add 或 delete");
+  var qs = BANK.questions.filter(function (q) { return q.subject === bank.id; });
+  var dry = args.dryRun === true;
+  if (action === "delete") {
+    var id = String(args.id == null ? "" : args.id).trim();
+    if (!id) throw new Error("删除时要给 id（题目 id，可先用 list_questions 取）");
+    var idx = -1;
+    qs.forEach(function (q, i) { if (q.id === id) idx = i; });
+    if (idx < 0) throw new Error("这道题不属于该题库：" + id);
+    var gone = qs[idx];
+    var left = qs.filter(function (q) { return q.id !== id; });
+    var delPlan = { action: "delete", bank: { id: bank.id, name: bank.name },
+                    deleted: { id: gone.id, num: gone.num, type: gone.type,
+                               stem: String(gone.stem || "").slice(0, 80) },
+                    count: left.length, bankEmpty: left.length === 0 };
+    if (dry) return Object.assign({ dryRun: true }, delPlan);
+    if (!editBankSave(bank, left)) throw new Error("题库写盘失败，没有删除");
+    BANK.questions = BANK.questions.filter(function (q) { return q.id !== id; });
+    delete byId[id];
+    delete prog[id];              /* 做题记录、错题、收藏都挂在 prog[id] 上，一起走 */
+    progMayEmpty = true;
+    var touched = editDropFromSessions(id, bank.id);
+    save();
+    if (typeof renderAll === "function") renderAll();
+    if (typeof quizOpen === "function" && quizOpen()) { try { render(); } catch (e) { } }
+    toast("agent 从「" + bank.name + "」删了 1 题");
+    return Object.assign(delPlan, { sessionTouched: touched, deleted: delPlan.deleted });
+  }
+  /* add */
+  var item = args.question;
+  if (!item || typeof item !== "object" || Array.isArray(item))
+    throw new Error("add 要带 question：{type, stem, options?, answer?, explain?, ref?}");
+  var nq = agentQuestion(item);
+  if (!nq) throw new Error("这道题不合格：题型不认识、题干为空，或客观题缺答案或缺选项；原文没有的不要自己补");
+  if (!usableQ(nq)) throw new Error("缺答案或缺选项，不能收进题库");
+  var dup = null;
+  qs.forEach(function (q) { if (!dup && qKey(q) === qKey(nq)) dup = q; });
+  if (dup) throw new Error("题库里已经有这道题（id " + dup.id + "），没有重复添加");
+  var wantNum = (typeof item.num === "number" && item.num > 0) ? Math.floor(item.num) : 0;
+  if (!wantNum) { var maxNum = 0; qs.forEach(function (q) { if ((q.num || 0) > maxNum) maxNum = q.num; }); wantNum = maxNum + 1; }
+  nq.num = nq.pnum = wantNum;
+  /* dryRun 在拿号之前就返回：预览里不出现一个「这次没写、下次也不会叫这个名字」的 id */
+  if (dry) {
+    return { dryRun: true, action: "add", bank: { id: bank.id, name: bank.name },
+             added: { num: nq.num, type: nq.type, stem: String(nq.stem || "").slice(0, 80) },
+             count: qs.length + 1 };
+  }
+  EDIT_SEQ++;
+  var newId = bank.id + "-a" + Date.now().toString(36) + EDIT_SEQ.toString(36);
+  while (byId[newId]) { EDIT_SEQ++; newId = bank.id + "-a" + Date.now().toString(36) + EDIT_SEQ.toString(36); }
+  nq.id = newId;
+  nq.subject = bank.id;
+  nq.source = bank.file || "大肥鱼";
+  var all2 = qs.concat(nq);
+  var addPlan = { action: "add", bank: { id: bank.id, name: bank.name },
+                  added: { id: nq.id, num: nq.num, type: nq.type,
+                           stem: String(nq.stem || "").slice(0, 80) },
+                  count: all2.length };
+  if (!editBankSave(bank, all2)) throw new Error("题库写盘失败，没有添加");
+  BANK.questions.push(nq);
+  byId[nq.id] = nq;
+  if (typeof renderAll === "function") renderAll();
+  toast("agent 往「" + bank.name + "」加了 1 题");
+  return addPlan;
+}
 function mcpErr(id, code, msg, data) {
   var e = { code: code, message: String(msg) };
   if (data) e.data = data;
@@ -1887,6 +2061,8 @@ function mcpDispatch(req) {
       serverInfo: { name: "gime", version: APP_VER },
       instructions: "GIme 工具：list_banks 看题库；import_bank 导入文本；list_questions 取题与选项；" +
         "write_explanations 写或改解析；write_answers 改客观题正确答案；" +
+        "edit_questions 在一个题库里删题或加题；" +
+        "ask_user 需要用户拍板时问一句（只在 App 内对话里弹窗，MCP 侧不可用）；" +
         "create_plan / update_plan / delete_plan / list_plans 管理方案；notify_phone 发通知。" +
         "所有工具都只在用户明确要求时调用，尤其不要主动改动题库、解析、答案或方案。"
     });
@@ -1916,6 +2092,12 @@ function mcpDispatch(req) {
       else if (p.name === "list_questions") data = mcpListQuestions(args);
       else if (p.name === "write_explanations") data = mcpWriteExplanations(args);
       else if (p.name === "write_answers") data = mcpWriteAnswers(args);
+      else if (p.name === "edit_questions") data = mcpEditQuestions(args);
+      else if (p.name === "ask_user") {
+        /* 询问要有一张弹窗让人点：MCP 这条链路是别的程序在调，没有界面，
+           直接说不支持，别让调用方以为问过了。 */
+        throw new Error("ask_user 只能在大肥鱼的对话里用：它需要给用户弹窗，MCP 这条链路没有界面");
+      }
       else if (["create_plan", "update_plan", "delete_plan", "list_plans", "notify_phone"].indexOf(p.name) >= 0) {
         if (typeof mcpPlanTool !== "function") throw new Error("方案工具还没加载");
         data = mcpPlanTool(p.name, args);
@@ -1943,6 +2125,17 @@ function mcpDispatch(req) {
   return mcpErr(id, -32601, "Method not found: " + m);
 }
 window.__mcpHandle = function (rid, reqJson) {
+  /* 原生侧等了 20s 还没拿到回包就把请求撤了（WebView 当时正忙，脚本还排在队里）。
+     这里执行前先问一句「还有人等吗」：没人等就不再落盘——否则一次超时重试
+     会把导入/改题这类写操作做两遍。 */
+  try {
+    if (window.Android && Android.mcpAlive && !Android.mcpAlive(String(rid))) {
+      /* 告诉原生「这次没跑」：把操作账本清掉，客户端下次重试才能重新执行一次。
+         不通知的话，那个操作键会一直挂着一个永远不会回包的 wait。 */
+      try { if (Android.mcpSkip) Android.mcpSkip(String(rid)); } catch (e2) {}
+      return;
+    }
+  } catch (e) {}
   var resp = null;
   try { resp = mcpDispatch(JSON.parse(reqJson)); }
   catch (e) { resp = mcpErr(null, -32700, "Parse error"); }

@@ -4,7 +4,7 @@
 
 这张表是 **P0 的导出面**：把现在暴露出去的东西一次列清楚，标明每个方法的入参形状与信任级别，供 P2 设计 AgentLoop 的工具注册时对照，也供后续安全收口时判断「哪些口子必须先收紧」。
 
-- 生成依据：`app/src/main/java/com/fan/shuatiku/MainActivity.java` 里全部 `@JavascriptInterface` 注解方法（当前 **98 个**）。
+- 生成依据：`app/src/main/java/com/fan/shuatiku/MainActivity.java` 里全部 `@JavascriptInterface` 注解方法（当前 **109 个**）。
 - P0 已加闸的方法在「P0 校验」一列写明；标 `—` 的表示本次未改动（见文末「P0 没做什么」）。
 - 校验规则集中在 `BridgeGuard.java`（纯逻辑、零 Android 依赖），回归用例在 `tools/BridgeTest.java`，由 `tools/check.cmd` 的 `js bridge guard` 段执行。
 
@@ -49,7 +49,7 @@
 | 14 | `dsNewChat(convKey)` | `convKey` | `void` | L2 | — | 让上游也新开会话，保证两边一一对应 |
 | 15 | `dsDeleteChat(convKey)` | `convKey` | `void` | L2 | — | 删除网页侧对应会话 |
 | 16 | `dsLogout()` | — | `void` | L2 | — | 清登录态 |
-| 17 | `dsCancel(id)` | `id` | `void` | L2 | **id 形状** | 掐断还在跑的请求；先 `chatEmit.drop(id)` 再 `cancel`，避免残留半句 |
+| 17 | `dsCancel(id)` | `id` | `void` | L2 | **id 形状** | 真正停止一次回答：先 `chatEmit.mute(id)` 静音并丢缓冲，再 `abortChat(id)` 中止 API Key 通道的流读取，内置通道走 `dsBridge.cancel`。迟到的 `onChatApi` / 增量一律不再回抛。安卓上流读取是 180s 长读 + 独立线程 `disconnect` 取消（真机实测 0.4s 断开，且不再被 1.5s 读超时误杀）；桌面单测仍走 1.5s 轮询，因为桌面 JDK 打不断阻塞读 |
 
 ### 方案库（P1）
 
@@ -67,6 +67,8 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | 22 | `mcpReply(id, json)` | `id`、`json` | `void` | L2 | **id 形状 + 回包长度 + 未知 id 打日志** | 页面把工具执行结果交回 HTTP 线程；`id` 形如 `mcp3` |
 | 23 | `mcpResetToken()` | — | `String` | L1 | — | 换一把新口令并立即使旧口令失效；返回新口令（明文）供设置页复制。口令落盘经 SecurePrefs 加密，**不进 logcat** |
+| 23b | `mcpAlive(id)` | `id` | `boolean` | L0 | **id 形状** | 页面执行 MCP 操作前问「还有人等吗」。20s 超时的请求已被原生撤回，返回 `false` 时页面直接丢弃、不再落盘——这是「超时后重试重复写」的第一道闸 |
+| 23c | `mcpSkip(id)` | `id` | `void` | L1 | **id 形状** | 页面确认「这次不执行」时回调：原生清掉操作账本并唤醒同操作的别名请求，客户端下一次重试才能正常执行一次（否则一直挂在一个不会再回包的 wait 上） |
 
 ### 文件与题库
 
@@ -102,7 +104,7 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | 37 | `planGet(id)` | `id` | `String`(JSON) | L0 | — | 读一份完整方案：`{plan:{days,adjustments,…}}`；详情页逐日渲染用，摘要列表故意不带 `days` |
 | 38 | `notifyPhone(title, body)` | `title`、`body` | `boolean` | L1 | — | 立即弹一条方案通知（渠道 `gime-plan`）；body 为空或系统没放行时返回 false |
-| 39 | `toolSchemas()` | — | `String`(JSON) | L0 | — | 10 个工具的 schema 唯一真源（Java ToolRegistry）；MCP `tools/list` 与 AgentLoop 的 tools 参数都读这一份 |
+| 39 | `toolSchemas()` | — | `String`(JSON) | L0 | — | 12 个工具的 schema 唯一真源（Java ToolRegistry）；MCP `tools/list` 与 AgentLoop 的 tools 参数都读这一份 |
 | 40 | `agentCall(op, json)` | `op`、`json` | `String`(JSON) | L1 | — | Agent 护栏：begin / tick / check / approve / deny / finish；预算、重复调用与写操作批准的状态在 Java 侧 |
 | 41 | `exportTrace()` | — | `String` | L1 | — | 把最近 20 次 Agent 运行的三级 trace + 指标（脱敏）写成 JSON 到系统「下载」目录 |
 | 42 | `memoryCall(op, json)` | `op`、`json` | `String`(JSON) | L1 | — | 记忆库：snapshot / save / clear；长期画像与会话摘要落在 filesDir/memory/memory.json |
@@ -182,6 +184,15 @@
 | 96 | `dyCollectsAsync(cursorStr, token)` | `cursorStr`、`token` | `void`（回 `window.dyCollectsCb(token,json)`） | L0 | **`dyCursor` / `okId`** | 我创建的收藏夹列表 `{ok,folders:[{id,title,count}],hasMore,cursor}`；请求由常驻 WebView 页内 fetch 发出（抖音 JS 自动补签） |
 | 97 | `dyItemsAsync(folderId, cursorStr, token)` | `folderId`、`cursorStr`、`token` | `void`（回 `window.dyItemsCb(token,json)`） | L0 | **`dyId` / `dyCursor` / `okId`** | 收藏条目分页：`folderId="all"` 走全部收藏（POST listcollection），否则走指定收藏夹；`{ok,list,hasMore,cursor}` |
 | 98 | `dyPrepareAsync(awemeId, token)` | `awemeId`、`token` | `void`（回 `window.dyPrepareCb(token,json)`） | L2 | **`dyId` / `okId`** | 详情 → play_addr（playwm→play 去水印）→ 立刻换回环编号；回包 `src` 只可能是 `127.0.0.1:8766/dy/…`，不带上游直链也不带 cookie |
+| 99 | `biliFoldersAsync(token)` | `token` | `void`（回 `window.biliFoldersCb(token,json)`） | L0 | token 非空 ≤40 | `biliFolders` 的异步版：网络挪到后台线程，页面不冻；token 对不上就丢弃 |
+| 100 | `biliPrepareAsync(bvid, pageStr, token)` | `bvid`、`pageStr`、`token` | `void`（回 `window.biliPrepareCb(token,json)`） | L2 | **`biliBvid` / `biliPage`** | `biliPrepare` 的异步版：取分 P cid → playurl → 回环编号，骨架先上屏不冻页 |
+| 101 | `dyPrewarm()` | — | `void` | L1 | — | 页面按上次来源（`gime.video.src==="dy"`）主动要预热才预热常驻页内 fetch 传输层 |
+| 102 | `lvList()` | — | `String`(JSON) | L0 | — | 本地视频库列表 `{ok,list:[{id,title,size,duration,width,height,addedAt,thumb}]}`；私有目录小 JSON + 缩略图 data URL，读盘即回 |
+| 103 | `lvPick()` | — | `void`（结果经 `window.onLvImported` / `onLvImportError`） | L1 | — | 拉起系统文件选择器多选 `video/*`；选中后逐条复制进私有库（`LocalVideoStore`），不申请持久授权 |
+| 104 | `lvDelete(id)` | `id` | `String`(JSON) | L1 | **`lvId`** | 删媒体 + 缩略图 + 索引，并撤掉指向该文件的播放票（`BiliStream.revokeLocalPath`） |
+| 105 | `lvPrepareAsync(id, token)` | `id`、`token` | `void`（回 `window.lvPrepareCb(token,json)`） | L2 | **`lvId` / `okId`** | 私有文件 → 回环编号；回包 `src` 只可能是 `127.0.0.1:8766/local/…`（本地文件 Range 服务，不走 HttpNet 上游） |
+| 106 | `dyMixesAsync(cursorStr, token)` | `cursorStr`、`token` | `void`（回 `window.dyMixesCb(token,json)`） | L0 | **`dyCursor` / `okId`** | 我收藏的合集 `{ok,mixes:[{id,title,count,cover,upper}],hasMore,cursor}`；上游为 `mix/listcollection` |
+| 107 | `dyMixItemsAsync(mixId, cursorStr, token)` | `mixId`、`cursorStr`、`token` | `void`（回 `window.dyMixItemsCb(token,json)`） | L0 | **`mixId` / `dyCursor` / `okId`** | 合集内作品，形状与收藏条目一致（`{ok,list,hasMore,cursor}`）；顺带把 `aweme_list` 里的 `play_addr` 入短缓存 |
 
 ## P0 加的闸门（`BridgeGuard`）
 
@@ -200,7 +211,9 @@
 | `biliPn(pn)` | `biliItems` | 1..100 |
 | `biliPage(page)` | `biliPrepare` | 1..1000 |
 | `dyId(id)` | `dyItemsAsync` / `dyPrepareAsync` | 纯数字（aweme_id / collects_id）、≤ 20 位；`"all"` 由桥方法自己放行，不进闸门 |
-| `dyCursor(cursor)` | `dyCollectsAsync` / `dyItemsAsync` | ≥ 0 的 long（抖音游标是毫秒时间戳量级，不设小上限） |
+| `dyCursor(cursor)` | `dyCollectsAsync` / `dyItemsAsync` / `dyMixesAsync` / `dyMixItemsAsync` | ≥ 0 的 long（抖音游标是毫秒时间戳量级，不设小上限） |
+| `mixId(id)` | `dyMixItemsAsync` | 纯数字、≤ 30 位（mix_id 是雪花号量级，不设小上限以免换号段误伤） |
+| `lvId(id)` | `lvDelete` / `lvPrepareAsync` | `lv` + 16 位小写 hex（`LocalVideoStore` 发号形状），钉死形状免得被污染字符串拼进文件路径 |
 
 下载源白名单与 `DownloadSources.forFile()` 生成的六个入口一一对应：
 
@@ -234,3 +247,4 @@ gcore.jsdelivr.net / github.com / raw.githubusercontent.com
 ## 维护约定
 
 新增 `@JavascriptInterface` 方法时必须同步更新本表，并在 `BridgeTest` 里补一条非法入参用例。`tools/check.cmd` 的 `js bridge guard` 段是硬门禁，不过就整体失败。
+

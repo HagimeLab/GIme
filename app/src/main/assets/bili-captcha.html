@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>安全验证</title>
+<style>
+  html,body{margin:0;padding:0;background:#f7f8fa;color:#14161a;font-family:-apple-system,sans-serif}
+  #wrap{padding:16px 16px 20px}
+  #status{font-size:14px;line-height:1.6;color:#6b7078;margin:0 0 12px}
+  #captcha{min-height:44px}
+  #close{display:block;width:100%;margin-top:12px;border:0;border-radius:12px;background:#e9ebef;color:#4d535c;font-size:14px;padding:11px 0}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <p id="status">正在加载安全验证…</p>
+  <div id="captcha"></div>
+  <button id="close" type="button">取消</button>
+</div>
+<script src="https://static.geetest.com/static/js/gt.0.4.9.js" integrity="sha384-Se0TXa1a/0qZKUpT6ujdJfCvqg+4ewE0RrIyupM/+rylBAWtnHX56AlCmZl2VJpJ" crossorigin="anonymous"></script>
+<script>
+(function () {
+  function arg(name) {
+    var m = new RegExp("[?&]" + name + "=([^&]*)").exec(location.search);
+    return m ? decodeURIComponent(m[1]) : "";
+  }
+  function send(obj) {
+    try { GiCaptcha.result(JSON.stringify(obj)); } catch (e) {}
+  }
+  function fail(msg) {
+    document.getElementById("status").textContent = msg;
+    send({ok: false, error: msg});
+  }
+  var gt = arg("gt"), challenge = arg("challenge");
+  if (!gt || !challenge) { fail("缺少验证参数"); return; }
+  if (typeof window.initGeetest !== "function") { fail("验证组件加载失败"); return; }
+  initGeetest({
+    gt: gt,
+    challenge: challenge,
+    offline: false,
+    new_captcha: true,
+    lang: "zh-cn",
+    product: "bind"
+  }, function (obj) {
+    obj.appendTo("#captcha");
+    obj.onReady(function () {
+      document.getElementById("status").textContent = "拖动滑块完成验证";
+      try { obj.verify(); } catch (e) {}
+    });
+    obj.onSuccess(function (result) {
+      var v = result && result.data ? result.data : obj.getValidate();
+      var meta = {keys: []};
+      for (var k in v) {
+        var x = v[k];
+        meta.keys.push({name: k, type: typeof x, length: typeof x === "string" ? x.length : -1});
+      }
+      try { GiCaptcha.debug(JSON.stringify(meta)); } catch (e) {}
+      if (!v) { fail("没有拿到验证结果"); return; }
+      send({ok: true, validate: v.geetest_validate, seccode: v.geetest_seccode, challenge: v.geetest_challenge});
+    });
+    obj.onError(function (e) { fail("验证失败，请重试"); });
+    obj.onClose(function () { send({ok: false, canceled: true}); });
+  });
+  document.getElementById("close").onclick = function () { send({ok: false, canceled: true}); };
+})();
+</script>
+</body>
+</html>

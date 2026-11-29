@@ -49,13 +49,23 @@ public final class DouyinWorker {
     private WebView web;
     private volatile boolean ready;
     private final Map<String, Callback> pending = new ConcurrentHashMap<String, Callback>();
-    private final java.util.List<String> waitQueue = new java.util.ArrayList<String>();
+    private final java.util.List<String[]> waitQueue = new java.util.ArrayList<String[]>();
+    /* 已经注进页内的 token：页面一旦重载/跳走，这些在飞 fetch 的 JS 上下文被销毁，
+       promise 永远不会 settle、桥回调永远不来 —— 必须主动判失败，否则页面永久转圈。 */
+    private final java.util.Set<String> injected =
+            java.util.Collections.newSetFromMap(new ConcurrentHashMap<String, Boolean>());
+    private final Map<String, Runnable> watchdogs = new ConcurrentHashMap<String, Runnable>();
+    private static final long FETCH_TIMEOUT_MS = 25000L;
+    private static final String ERR_TIMEOUT =
+            "{\"status_code\":-1,\"status_msg\":\"fetch timeout\"}";
 
     /* 以下状态只在 UI 线程读写（Handler 主Looper），不用加锁。 */
     private final Handler ui = new Handler(Looper.getMainLooper());
     private boolean hostPaused;      /* 宿主 Activity 在后台 */
     private boolean idlePaused;      /* 空闲休眠中（web.onPause 已调） */
     private int probeTries;
+    private boolean quieted;         /* 首页剩余加载已叫停（stopLoading） */
+    private int quietTries;
     private volatile String uifid = "";   /* 风控指纹 ID：cookie 里的值，部分接口要它做请求头 */
 
     public DouyinWorker(Activity activity) { this.activity = activity; }
@@ -80,9 +90,20 @@ public final class DouyinWorker {
         CookieManager.getInstance().setAcceptCookie(true);
         web.addJavascriptInterface(new FetchBridge(), "DyFetch");
         web.setWebViewClient(new WebViewClient() {
+            @Override public void onPageStarted(WebView v, String url, android.graphics.Bitmap favicon) {
+                /* 主框架一开始导航，旧页 JS 上下文就没了：在飞 fetch 全部判失败，
+                   否则它们的桥回调永远不来（抖音首页自己也会偶发重载/跳转）。 */
+                failInjected("nav");
+            }
             @Override public void onPageFinished(WebView v, String url) {
                 /* DOM 完成后 secsdk 还可能异步初始化：探测 fetch 钩子，就绪即放行。 */
                 android.util.Log.i("DyWorker", "pageFinished t=" + android.os.SystemClock.elapsedRealtime());
+                /* 页面自己跳走/重载后 JS 上下文是新的：断粮/冻结包装没了，
+                   已就绪的话直接补注，别让 SPA 在新上下文里重新烧主线程。 */
+                if (ready) {
+                    try { v.evaluateJavascript(starveJs(), null); } catch (Throwable ignored) { }
+                    if (quieted) { try { v.evaluateJavascript(freezeJs(), null); } catch (Throwable ignored) { } }
+                }
                 startProbe();
             }
             @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest req) {
@@ -107,7 +128,11 @@ public final class DouyinWorker {
     /** 登录后重载，让页面带上会话态（cookie 已在 CookieManager 里）。 */
     public void reload() {
         if (web == null) { ensure(); return; }
+        failInjected("reload");
         ready = false;
+        quieted = false;
+        quietTries = 0;
+        ui.removeCallbacks(quietTask);
         wake();
         web.loadUrl(DouyinWeb.SITE + "/");
     }
@@ -122,6 +147,7 @@ public final class DouyinWorker {
                       final String body, final Callback cb) {
         if (token == null || cb == null) return;
         pending.put(token, cb);
+        armWatchdog(token);
         android.util.Log.i("DyWorker", "fetch " + token + " ready=" + ready + " t=" + android.os.SystemClock.elapsedRealtime());
         final String js = fetchJs(token, url, method, body, uifid);
         activity.runOnUiThread(new Runnable() {
@@ -129,12 +155,49 @@ public final class DouyinWorker {
                 ensure();
                 wake();
                 if (ready) {
+                    injected.add(token);
                     web.evaluateJavascript(js, null);
                 } else {
-                    synchronized (waitQueue) { waitQueue.add(js); }
+                    synchronized (waitQueue) { waitQueue.add(new String[]{token, js}); }
                 }
             }
         });
+    }
+
+    /** 25s 还没回桥就判失败：页面重载丢上下文、弱网卡死都不该让界面永久转圈。 */
+    private void armWatchdog(final String token) {
+        Runnable r = new Runnable() {
+            @Override public void run() {
+                watchdogs.remove(token);
+                injected.remove(token);
+                Callback cb = pending.remove(token);
+                if (cb != null) {
+                    android.util.Log.i("DyWorker", "watchdog timeout " + token);
+                    try { cb.onResult(token, ERR_TIMEOUT); } catch (Throwable ignored) { }
+                }
+            }
+        };
+        Runnable old = watchdogs.put(token, r);
+        if (old != null) ui.removeCallbacks(old);
+        ui.postDelayed(r, FETCH_TIMEOUT_MS);
+    }
+
+    private void disarmWatchdog(String token) {
+        Runnable r = watchdogs.remove(token);
+        if (r != null) ui.removeCallbacks(r);
+    }
+
+    /** 页内 JS 上下文没了（重载/跳走/销毁）：把已注入的在飞请求全部判失败，让页面能重试。 */
+    private void failInjected(String reason) {
+        for (String token : injected.toArray(new String[0])) {
+            injected.remove(token);
+            disarmWatchdog(token);
+            Callback cb = pending.remove(token);
+            if (cb != null) {
+                android.util.Log.i("DyWorker", "fail-injected " + token + " " + reason);
+                try { cb.onResult(token, ERR_TIMEOUT); } catch (Throwable ignored) { }
+            }
+        }
     }
 
     /* ==================== 就绪探测（替代固定 1200ms） ==================== */
@@ -173,6 +236,58 @@ public final class DouyinWorker {
         logCookieNames();
         flushQueue();
         scheduleIdlePause();
+        scheduleQuiet();
+        /* 钩子就绪即断 SPA 的网络粮：签名通道只留我们自己的接口与安全域。
+           不断粮时首页 SPA 对着被拦的空响应无限重试，和主界面共用渲染主线程，
+           把整个 App 的交互拖卡（2026-11-28 真机剖面实锤）。 */
+        try { web.evaluateJavascript(starveJs(), null); } catch (Throwable ignored) { }
+    }
+
+    /* ==================== 叫停首页剩余加载（渠道整体提速的关键） ====================
+       钩子就绪 ≠ 页面闲下来：抖音首页在钩子挂上之后还要继续加载几十个 JS chunk、跑信息流
+       渲染，JS 线程被占满时我们注进去的 fetch 要排 9~17 秒的队（2026-11-27 实测）。
+       而签名能力在 UIFID cookie 落地那一刻就齐了（secsdk 靠首笔信息流请求注册它）。
+       所以：每 500ms 看一眼 UIFID，一落地就 stopLoading() 掐掉首页剩余加载——
+       页面 JS 环境原样保留（fetch 钩子、acrawler、cookie 都在），只是不再抢线程。
+       20 秒还没等到 UIFID 也照停：再等下去多半是风控没放行，留着满负荷首页只会更慢。 */
+
+    private void scheduleQuiet() {
+        quietTries = 0;
+        ui.removeCallbacks(quietTask);
+        ui.postDelayed(quietTask, 500);
+    }
+
+    private final Runnable quietTask = new Runnable() {
+        @Override public void run() {
+            if (web == null || quieted || !ready) return;
+            quietTries++;
+            readUifid();
+            if (!uifid.isEmpty() || quietTries > 40) {
+                quieted = true;
+                try { web.stopLoading(); } catch (Throwable ignored) { }
+                /* UIFID 已落地（或等满 20s）：再冻掉 SPA 的定时器/rAF/动画/媒体。
+                   断粮只停网络重试，SPA 还有定时器驱动的轮询（cookie 轮询等）在烧
+                   共用主线程；冻结后页内只剩我们注入的 fetch 能跑。 */
+                try { web.evaluateJavascript(freezeJs(), null); } catch (Throwable ignored) { }
+                android.util.Log.i("DyWorker", "quiet tries=" + quietTries
+                        + " uifid=" + (uifid.isEmpty() ? "MISS" : "ok")
+                        + " t=" + android.os.SystemClock.elapsedRealtime());
+                return;
+            }
+            ui.postDelayed(quietTask, 500);
+        }
+    };
+
+    /** 只刷新 UIFID 缓存，不打日志（quiet 轮询每 500ms 一次，别刷屏）。 */
+    private void readUifid() {
+        try {
+            String c = CookieManager.getInstance().getCookie(DouyinWeb.SITE);
+            if (c == null) return;
+            for (String p : c.split(";")) {
+                String s = p.trim();
+                if (s.startsWith("UIFID=") && s.length() > 6) { uifid = s.substring(6); return; }
+            }
+        } catch (Throwable ignored) { }
     }
 
     /** 只打名字不打值：排查 UIFID 这类风控 cookie 有没有落地。顺带缓存 UIFID 值。 */
@@ -193,15 +308,18 @@ public final class DouyinWorker {
     }
 
     private void flushQueue() {
-        java.util.List<String> copy;
+        java.util.List<String[]> copy;
         synchronized (waitQueue) {
-            copy = new java.util.ArrayList<String>(waitQueue);
+            copy = new java.util.ArrayList<String[]>(waitQueue);
             waitQueue.clear();
         }
         if (copy.isEmpty()) return;
         wake();
-        for (String js : copy) {
-            if (web != null) web.evaluateJavascript(js, null);
+        for (String[] pair : copy) {
+            if (web != null) {
+                injected.add(pair[0]);
+                web.evaluateJavascript(pair[1], null);
+            }
         }
     }
 
@@ -264,10 +382,14 @@ public final class DouyinWorker {
         int q = url.indexOf('?');
         String base = q >= 0 ? url.substring(0, q) : url;
 
-        /* 我们自己要用的接口，永远放行（先于一切拦截规则）。 */
+        /* 我们自己要用的接口，永远放行（先于一切拦截规则）。
+           注意 mix/listcollection 与 mix/aweme 也在这里：下面按 "/aweme/v1/web/mix" 前缀拦
+           首页信息流时会把它们一起带走，实机实测（2026-11-27）合集请求就是这样拿到空响应的。 */
         if (base.contains("/aweme/v1/web/aweme/listcollection")
                 || base.contains("/aweme/v1/web/collects/list")
                 || base.contains("/aweme/v1/web/collects/video/list")
+                || base.contains("/aweme/v1/web/mix/listcollection")
+                || base.contains("/aweme/v1/web/mix/aweme")
                 || base.contains("/aweme/v1/web/aweme/detail")
                 || base.contains("/aweme/v1/web/user/profile/self")) {
             return false;
@@ -319,6 +441,59 @@ public final class DouyinWorker {
         return false;
     }
 
+    /* ==================== 断粮 + 冻结：把共用主线程还给主界面 ====================
+       WebView 关站点隔离时，本 1×1 页与主界面页共用一个渲染主线程。抖音首页 SPA
+       对着被拦的空响应会无限重试、secsdk 还有定时器轮询，剖面里 CrRendererMain
+       常年 70~100%，主界面所有交互（尤其加字幕后）排在它后面卡（2026-11-28 实锤）。
+       对策两层：① 就绪即断粮——页内 fetch/XHR 只放行我们自己的接口与安全域，
+       其余请求挂起不结算，SPA 的重试循环没有燃料自然停；② UIFID 落地后冻结——
+       清掉全部已排定时器并把 setTimeout/setInterval/rAF 换空操作，媒体卸载、动画取消。
+       签名链不受影响：acrawler 钩子在断粮包装之内，我们的白名单请求照常补签；
+       注入脚本自己的定时器走 __gimeST 私有通道（见 DyFetchScript）。 */
+
+    /** 断粮：只留我们的接口 + 风控安全域，其余 fetch/XHR 永不结算。 */
+    private static String starveJs() {
+        return "(function(){try{"
+                + "if(window.__gimeStarved)return 'already';window.__gimeStarved=1;"
+                + "var allow=function(u){u=String(u||'');"
+                + "return u.indexOf('/aweme/v1/web/aweme/listcollection')>=0"
+                + "||u.indexOf('/aweme/v1/web/collects/list')>=0"
+                + "||u.indexOf('/aweme/v1/web/collects/video/list')>=0"
+                + "||u.indexOf('/aweme/v1/web/mix/listcollection')>=0"
+                + "||u.indexOf('/aweme/v1/web/mix/aweme')>=0"
+                + "||u.indexOf('/aweme/v1/web/aweme/detail')>=0"
+                + "||u.indexOf('/aweme/v1/web/user/profile/self')>=0"
+                + "||u.indexOf('zijieapi.com')>=0||u.indexOf('snssdk.com')>=0"
+                + "||u.indexOf('bytegoofy.com')>=0||u.indexOf('ibytedtos.com')>=0;};"
+                + "var rf=window.fetch;"
+                + "window.fetch=function(u,o){var s=(typeof u==='string')?u:(u&&u.url)||'';"
+                + "if(allow(s))return rf.apply(this,arguments);"
+                + "return new Promise(function(){});};"
+                + "var xo=XMLHttpRequest.prototype.open,xs=XMLHttpRequest.prototype.send;"
+                + "XMLHttpRequest.prototype.open=function(m,u){this.__gimeU=String(u||'');return xo.apply(this,arguments);};"
+                + "XMLHttpRequest.prototype.send=function(){if(allow(this.__gimeU))return xs.apply(this,arguments);};"
+                + "return 'starved';}catch(e){return 'err:'+e;}})()";
+    }
+
+    /** 冻结：清已排定时器、空操作化定时器/rAF、卸载媒体、取消动画。 */
+    private static String freezeJs() {
+        return "(function(){try{"
+                + "if(window.__gimeFrozen)return 'already';window.__gimeFrozen=1;"
+                + "var w=window;"
+                + "w.__gimeST=w.setTimeout.bind(w);w.__gimeSI=w.setInterval.bind(w);"
+                + "var mx=w.__gimeST(function(){},0);if(mx>200000)mx=200000;"
+                + "for(var i=1;i<=mx;i++){w.clearTimeout(i);w.clearInterval(i);}"
+                + "w.setTimeout=function(){return 0;};w.setInterval=function(){return 0;};"
+                + "if(w.requestAnimationFrame){w.__gimeRAF=w.requestAnimationFrame.bind(w);"
+                + "w.requestAnimationFrame=function(){return 0;};w.cancelAnimationFrame=function(){};}"
+                + "try{var ms=document.querySelectorAll('video,audio');"
+                + "for(var j=0;j<ms.length;j++){ms[j].pause();ms[j].removeAttribute('src');"
+                + "try{ms[j].load();}catch(_){}}}catch(_){}"
+                + "try{if(document.getAnimations){var as=document.getAnimations();"
+                + "for(var k=0;k<as.length;k++)as[k].cancel();}}catch(_){}"
+                + "return 'frozen';}catch(e){return 'err:'+e;}})()";
+    }
+
     /** 被拦的请求回 200 空体：接口类回 {} 让页面 JS 正常走完，静态类回空字节。 */
     private static WebResourceResponse emptyResponse(String path) {
         String p = path == null ? "" : path;
@@ -332,29 +507,20 @@ public final class DouyinWorker {
     }
 
     private static String fetchJs(String token, String url, String method, String body, String uifid) {
-        String m = "POST".equalsIgnoreCase(method) ? "POST" : "GET";
-        String bodyExpr = (body == null || body.isEmpty()) ? "null" : JSONObject.quote(body);
-        /* 风控网关（ArgusSecurityPlugin）要的是请求头 UIFID，光有同名 cookie 不认：
-           不带它时「指定收藏夹」接口会直接回 "Blocked by ArgusSecurityPlugin Uifid Not Found"。
-           UIFID 只是设备指纹，不是登录凭证；它只出现在这个 douyin.com 页面里，
-           和我们发请求的页面本身同域，没有额外的泄露面。 */
-        StringBuilder hdr = new StringBuilder("'Accept':'application/json, text/plain, */*'");
-        if (uifid != null && !uifid.isEmpty()) {
-            hdr.append(",'UIFID':").append(JSONObject.quote(uifid));
-        }
-        /* 补了 UIFID 之后网关下一道要 x-tt-argus（错误从 Uifid Not Found 变 Signature Not Found）。
-           实测当前网关不校验该头的取值，填占位值即可；只给「指定收藏夹」这个高风险接口带，
-           别的接口本来能过，不加宽攻击面。 */
-        if (url != null && url.contains("/collects/video/list")) {
-            hdr.append(",'x-tt-argus':'1'");
-        }
-        return "(function(){var tok=" + JSONObject.quote(token) + ";"
-                + "function fail(e){try{DyFetch.result(tok,JSON.stringify({status_code:-1,status_msg:String(e)}));}catch(_){}}"
-                + "try{fetch(" + JSONObject.quote(url) + ",{method:" + JSONObject.quote(m)
-                + ",credentials:'include',headers:{" + hdr + "},body:" + bodyExpr + "})"
-                + ".then(function(r){return r.text();})"
-                + ".then(function(t){DyFetch.result(tok,t);})"
-                + ".catch(function(e){fail(e);});}catch(e){fail(e);}})();";
+        return DyFetchScript.build(token, url, method, body, uifid);
+    }
+
+    /** 页面侧取消所有在飞的请求（换合集 / 离开抖音来源时调用）：
+        大合集一页 1.4MB，用户已经走了就不该再下完；abort 后回调会走 fail 分支，
+        页面按「这一页失败」收手，不会把已拿到的行撤掉。 */
+    public void abortAll() {
+        final WebView w = web;
+        if (w == null) return;
+        activity.runOnUiThread(new Runnable() {
+            @Override public void run() {
+                try { w.evaluateJavascript(DyFetchScript.abortAll(), null); } catch (Throwable ignored) { }
+            }
+        });
     }
 
     /** 退出登录：销毁 WebView、清回调，绝不留旧会话给下一个账号。 */
@@ -363,10 +529,13 @@ public final class DouyinWorker {
             @Override public void run() {
                 ui.removeCallbacks(probeTask);
                 ui.removeCallbacks(idlePauseTask);
+                ui.removeCallbacks(quietTask);
+                failInjected("destroy");
                 pending.clear();
                 synchronized (waitQueue) { waitQueue.clear(); }
                 ready = false;
                 idlePaused = false;
+                quieted = false;
                 if (web != null) {
                     try {
                         ViewGroup parent = (ViewGroup) web.getParent();
@@ -386,6 +555,8 @@ public final class DouyinWorker {
             android.util.Log.i("DyWorker", "result " + token + " len=" + (raw == null ? 0 : raw.length())
                     + " t=" + android.os.SystemClock.elapsedRealtime());
             Callback cb = pending.remove(token);
+            disarmWatchdog(token);
+            injected.remove(token);
             if (cb != null) {
                 try { cb.onResult(token, raw == null ? "" : raw); }
                 catch (Throwable ignored) { }

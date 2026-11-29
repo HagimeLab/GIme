@@ -862,16 +862,27 @@ function render() {
     });
   }
   document.getElementById("btnPrev").disabled = S.idx === 0;
-  document.getElementById("btnAct").textContent =
+  var ba = document.getElementById("btnAct");
+  var baTxt =
     isExam() ? (S.idx === S.order.length - 1 ? "交卷" : "下一题")
     : subj ? "下一题"
     : (isRecite() || noAns(cur) || done) ? "下一题" : "确认";
+  /* 「确认」判完变「下一题」是同一颗按钮换了职责，文字硬切会让人以为是两颗按钮 */
+  if (ba.textContent !== baTxt) {
+    ba.textContent = baTxt;
+    if (ba.animate && !qReduceMotion()) {
+      ba.animate([{ opacity: .3, transform: "translateY(3px)" }, { opacity: 1, transform: "translateY(0)" }],
+                 { duration: 200, easing: EASE });
+    }
+  }
   var pill = document.getElementById("qPill");
   var pct = Math.round(doneCount() / S.order.length * 100);
   if (isExam()) { tick(); }
   else { pill.textContent = "本组完成度 " + pct + "%"; }
   syncFold();
   syncRefFold();
+  /* 换题时由 go() 置位，这里统一触发进场；普通重画（选项、收藏、折叠）不走这一套 */
+  if (qSwapDir) { var qd = qSwapDir; qSwapDir = 0; qEnter(qd); }
 }
 
 /* 解析折叠：容器高度与内容同步变化，箭头同步转 180° */
@@ -1028,32 +1039,148 @@ function submitSub() {
   save();
 }
 
+/* ---------- 换题：带方向感的两层交接 ----------
+   原来 go() 是「整块 opacity:0 + 位移 → 等 130ms → 换 innerHTML → 淡回来」，
+   中间那一下空档就是"生硬"的来源：眼睛先看到题没了，再看到题来了。
+   现在把顺序倒过来——先把旧题面拍成一张静态快照（.q-ghost）盖在原位，
+   新题面立刻渲染在下面，快照往"来路的反方向"滑走淡出，新题面从行进方向顶上来。
+   方向由 d 决定：下一题(d=1) 旧页向左走、新页从右侧来；上一题正好反过来。
+   为什么用快照而不是渲染两份 DOM：题面里的折叠块、文本框都带状态，复制一份会跑两套，
+   而快照是一次性静态图，没有第二份状态可言。全程只动 transform / opacity，走合成层。 */
+var qSwapDir = 0, qBodyAnim = null;
+/* 整页推进的两个参数：旧页让位与新页进场必须用同一组，位移才能始终拼合成一张连续画面 */
+var Q_SLIDE = 280, Q_EASE = "cubic-bezier(.25,.75,.2,1)";
+function qReduceMotion() {
+  /* 系统级「减弱动态效果」直接给静态切换，别跟无障碍设置对着干 */
+  try { return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches); }
+  catch (e) { return false; }
+}
+/* 快照对齐 .q-body 的位置与尺寸，内容按当前滚动位移摆好，所以拍下来的是"用户正在看的那一屏" */
+function qGhostOut(d) {
+  var el = document.getElementById("qbody"), quiz = document.getElementById("quiz");
+  if (!el || !quiz || !el.innerHTML) return;
+  /* 连点「下一题」时上一张快照可能还在飞：先清掉，免得两张半透明的快照叠在一起 */
+  var olds = quiz.querySelectorAll(".q-ghost"), oi;
+  for (oi = 0; oi < olds.length; oi++) olds[oi].parentNode.removeChild(olds[oi]);
+  var r = el.getBoundingClientRect();
+  var g = document.createElement("div"), inn = document.createElement("div");
+  g.className = "q-ghost";
+  g.style.left = r.left + "px";
+  g.style.top = r.top + "px";
+  g.style.width = r.width + "px";
+  g.style.height = r.height + "px";
+  inn.className = "q-ghost-in";
+  inn.style.marginTop = (-el.scrollTop) + "px";
+  inn.innerHTML = el.innerHTML;
+  /* textarea 的 value 不在 innerHTML 里，单独搬一份，否则快照里会空一拍 */
+  var a = el.querySelectorAll("textarea"), b = inn.querySelectorAll("textarea"), i;
+  for (i = 0; i < a.length && i < b.length; i++) b[i].value = a[i].value;
+  g.appendChild(inn);
+  quiz.appendChild(g);
+  var gone = false;
+  function bite() {
+    if (gone) return;
+    gone = true;
+    if (g.parentNode) g.parentNode.removeChild(g);
+  }
+  if (!g.animate || qReduceMotion()) { bite(); return; }
+  /* 整页推进：旧页平移整整一屏宽度让出去，新页同时从对面推上来。
+     两边的时长曲线必须完全一致，位移才始终拼在一起——所以这里不做任何缩放/淡出：
+     一旦叠上淡出，中段就会变成"两页文字互相透出来"的重影，看着像残影不像翻页。 */
+  var w = r.width;
+  var anim = g.animate(
+    [{ transform: "translateX(0px)" }, { transform: "translateX(" + (d > 0 ? -w : w) + "px)" }],
+    { duration: Q_SLIDE, easing: Q_EASE, fill: "forwards" });
+  anim.onfinish = bite;
+  anim.oncancel = bite;
+  setTimeout(bite, Q_SLIDE + 160); /* onfinish 丢了的兜底：绝不留一张快照挂在页面上 */
+}
+/* 新题面进场：跟着旧页一起"整页推进"，落位后选项再逐条落定。
+   ⚠ 淡入的终点必须取元素自己 CSS 里的透明度：判分过的题里没选中的选项是 .opt.dim（.45）。
+   写死 1 的话，跑完就整帧从 1 掉到 .45——那就是"做过的题和没做过的题互相切换时会闪一下"的真凶。 */
+function qEnter(d) {
+  var body = document.getElementById("qbody");
+  if (!body || !body.animate || qReduceMotion()) return;
+  var w = body.clientWidth || 360, sx = d > 0 ? 1 : -1, i, list;
+  /* 起点是旧页刚让出来的那一屏，两个画面全程左右相邻、不重叠 */
+  qBodyAnim = body.animate(
+    [{ transform: "translateX(" + (sx * w) + "px)" }, { transform: "translateX(0px)" }],
+    { duration: Q_SLIDE, easing: Q_EASE });
+  /* 推进途中整块题面不吃点击：选项正在横移，手指落下去会命中隔壁那一行。
+     底部「上一题/确认」在 q-foot 上，不受影响，连点照常能翻页 */
+  body.style.pointerEvents = "none";
+  var unlock = function () { body.style.pointerEvents = ""; };
+  qBodyAnim.onfinish = unlock;
+  qBodyAnim.oncancel = unlock;
+  setTimeout(unlock, Q_SLIDE + 90);
+  function to(el) {
+    var v = parseFloat(getComputedStyle(el).opacity);
+    return isNaN(v) ? 1 : v;
+  }
+  function lift(el, delay, dy, dur) {
+    if (!el || !el.animate) return;
+    el.animate([{ opacity: 0, transform: "translateY(" + dy + "px)" },
+                { opacity: to(el), transform: "translateY(0px)" }],
+               { duration: dur || 240, delay: delay, easing: EASE, fill: "backwards" });
+  }
+  /* 选项在页面快停稳时才开始落，像把一叠卡片按顺序放到桌上 */
+  list = body.querySelectorAll(".opt");
+  for (i = 0; i < list.length; i++) lift(list[i], 150 + i * 20, 14, 240);
+  lift(body.querySelector(".q-input"), 140, 10, 240);
+  /* 判分结果条不在这里动：它自带 CSS pop，两边同时写 transform 会互相打架 */
+  lift(body.querySelector(".fold-head"), 220, 10, 220);
+  lift(body.querySelector(".explain"), 230, 10, 220);
+  lift(body.querySelector(".subj-tip"), 230, 10, 220);
+  lift(body.querySelector(".tools"), 250, 10, 220);
+  /* 顶部：题号往来的方向翻一下，进度条被"顶"一下——和页面一起给出"翻过去了"的反馈 */
+  var sub = document.getElementById("qSub"), bar = document.querySelector("#quiz .track");
+  if (sub && sub.animate) {
+    sub.animate([{ opacity: 0, transform: "translateY(" + (d > 0 ? -9 : 9) + "px)" },
+                 { opacity: 1, transform: "translateY(0)" }],
+                { duration: 260, delay: 40, easing: EASE, fill: "backwards" });
+  }
+  if (bar && bar.animate) {
+    bar.animate([{ transform: "scaleY(1)" }, { transform: "scaleY(2.2)", offset: .4 }, { transform: "scaleY(1)" }],
+                { duration: 320, easing: EASE });
+  }
+  var pill = document.getElementById("qPill");
+  if (pill && pill.animate) {
+    pill.animate([{ opacity: 0 }, { opacity: to(pill) }],
+                 { duration: 280, delay: 120, easing: EASE, fill: "backwards" });
+  }
+}
+/* 到顶/到底的那一下：轻微回弹比干瞪眼好，但不许抖动幅度大到像报错 */
+function qEdge(d) {
+  var el = document.getElementById("qbody");
+  if (!el || !el.animate || qReduceMotion()) return;
+  var x = d > 0 ? -7 : 7;
+  el.animate([{ transform: "translateX(0)" }, { transform: "translateX(" + x + "px)", offset: .35 },
+              { transform: "translateX(0)" }], { duration: 240, easing: "ease-out" });
+}
+
 function go(d) {
   if (!S) return;
   if (examDone()) return;          /* 已经交卷/放弃了，不再碰会话，也不给第二次交卷机会 */
   var n = S.idx + d;
-  if (n < 0) return;
+  if (n < 0) { qEdge(-1); return; }
   if (n >= S.order.length) {
     /* 最后一题再往后滑 = 交卷。这里必须 return，不能落进下面的换题动画：
        否则 S 已被 submitExam 清空，setTimeout 里的 render 会踩到 null。 */
     if (isExam()) submitExam();
-    else toast("已到本组最后一题");
+    else { toast("已到本组最后一题"); qEdge(1); }
     return;
   }
+  /* 顺序不能反：先拍旧题面的快照，再换 S.idx 与内容，否则拍到的就是新题 */
+  if (qBodyAnim) {                       /* 上一页还在飞就又点了一下：先落位，快照才不会拍歪 */
+    try { qBodyAnim.cancel(); } catch (e) {}
+    qBodyAnim = null;
+  }
+  qGhostOut(d);
   S.idx = n;
   var el = document.getElementById("qbody");
-  el.style.opacity = "0";
-  el.style.transform = "translateX(" + (d > 0 ? -16 : 16) + "px)";
-  setTimeout(function () {
-    render();
-    el.style.transition = "none";
-    el.style.transform = "translateX(" + (d > 0 ? 16 : -16) + "px)";
-    requestAnimationFrame(function () {
-      el.style.transition = "";
-      el.style.opacity = "1";
-      el.style.transform = "translateX(0)";
-    });
-  }, 130);
+  if (el) el.scrollTop = 0;        /* 新的一题从顶上开始看 */
+  qSwapDir = d;                    /* 交给 render 末尾触发进场 */
+  render();
   save();
 }
 
@@ -1284,6 +1411,11 @@ function enterGroups(which, pg) {
 }
 function enterPage(which, pg) {
   if (!pg || !pg.animate) return;
+  /* 视频页不做 transform 入场：biliHost 里是整条选集列表 / 播放器 + 一堆封面图，
+     对这么重的子树做 translateY 动画会逼浏览器边动边重栅格化，切入时明显卡一下
+     （真机实测入场帧间隔飙到 167ms）。这里直接交给 .page.on 的 fadeIn（纯 opacity，
+     走合成器，几乎零成本），列表自己的 .animv 逐行入场照常。 */
+  if (which === "video") return;
   pg.animate([{ opacity: 0, transform: "translateY(12px)" },
               { opacity: 1, transform: "translateY(0)" }],
              { duration: 300, easing: BOUNCE });
@@ -1693,13 +1825,19 @@ function renderVideoRecent() {
     var pages = parseInt(v.pages, 10) || 1;
     var page = parseInt(v.page, 10) || 1;
     var pct = pages > 1 ? Math.round(page / pages * 100) : 100;
+    /* 抖音单页作品：进度按看到的时间 / 总时长算，而不是 P 数。 */
+    if (v.dy) {
+      var dur0 = parseFloat(v.dur) || 0;
+      var seen0 = parseFloat(v.time) || 0;
+      pct = dur0 > 0 ? Math.round(seen0 / dur0 * 100) : (seen0 > 0 ? 100 : 0);
+    }
     if (pct < 0) pct = 0; else if (pct > 100) pct = 100;
     /* 占位播放图标用内联 path，不依赖 <use href>（老 WebView 兼容）；
        真封面盖在它上面，外链加载失败时 onerror 隐藏 <img>，露出下面这枚占位。 */
     var cov = '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l11-6.5z"/></svg>' +
       (v.cover ? '<img referrerpolicy="no-referrer" src="' + esc(v.cover) + '" alt="" loading="lazy" onerror="this.style.display=\'none\'">' : "");
     var seen = parseFloat(v.time) || 0;
-    var sub = "P" + page + " / " + pages +
+    var sub = (v.lv ? "本地" : v.dy ? "抖音" : "P" + page + " / " + pages) +
       (seen > 0 ? " · 看到 " + (typeof biliDur === "function" ? biliDur(Math.floor(seen)) : Math.floor(seen) + "s")
                 : " · 最近观看");
     /* bvid 是 B 站 BV 号（字母数字），过滤引号/尖括号后再拼进 onclick */

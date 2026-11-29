@@ -40,6 +40,10 @@ public final class DouyinWeb {
             + "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
     static final String REFERER = "https://www.douyin.com/";
     static final int COUNT = 10;
+    /** 合集作品的分页大小：服务端单页硬上限 15（count 填 20/50/101 都只回 15）。
+        必须如实填 15 —— count>15 时「回包条数 < 请求条数」会让服务端把 has_more 置 0，
+        大合集第二页就被误判成翻完了（2026-11-28 真机实测）。 */
+    static final int MIX_PAGE = 15;
 
     private DouyinWeb() { }
 
@@ -111,6 +115,23 @@ public final class DouyinWeb {
         Map<String, String> m = commonParams();
         m.put("aweme_id", awemeId);
         return SITE + "/aweme/v1/web/aweme/detail/?" + qs(m);
+    }
+
+    /** 我收藏的合集列表（收藏页「合集」那一栏，返回 mix_infos）。 */
+    public static String mixListUrl(long cursor, int count) {
+        Map<String, String> m = commonParams();
+        m.put("cursor", String.valueOf(cursor));
+        m.put("count", String.valueOf(count));
+        return SITE + "/aweme/v1/web/mix/listcollection/?" + qs(m);
+    }
+
+    /** 某个合集里的作品（返回 aweme_list + mix_info）。 */
+    public static String mixAwemeUrl(String mixId, long cursor, int count) {
+        Map<String, String> m = commonParams();
+        m.put("mix_id", mixId);
+        m.put("cursor", String.valueOf(cursor));
+        m.put("count", String.valueOf(count));
+        return SITE + "/aweme/v1/web/mix/aweme/?" + qs(m);
     }
 
     /** 登录自检：拿得到自己的 uid 才算登录着。 */
@@ -224,6 +245,68 @@ public final class DouyinWeb {
     }
 
     /**
+     * 收藏合集列表 → {mixes:[{id,title,count,cover,upper}], hasMore, cursor}。
+     *
+     * <p>上游把合集的字段摊在 {@code mix_infos} 的每一项里（也有版本叫 {@code mix_list}），
+     * 作品数在不同返回里落在不同键上，所以这里按若干个候选键依次取，取不到就记 0——
+     * 少一个数字不影响点开看，字段猜错导致整页报错才真的糟。
+     */
+    public static JSONObject mixesOf(JSONObject root) {
+        JSONArray out = new JSONArray();
+        JSONArray arr = root.optJSONArray("mix_infos");
+        if (arr == null) arr = root.optJSONArray("mix_list");
+        if (arr != null) {
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject c = arr.optJSONObject(i);
+                if (c == null) continue;
+                /* 有的版本把真正的合集对象嵌在 mix_info 里 */
+                JSONObject inner = c.optJSONObject("mix_info");
+                JSONObject base = inner != null ? inner : c;
+                String id = base.optString("mix_id", c.optString("mix_id", ""));
+                if (id.isEmpty()) continue;
+                JSONObject o = new JSONObject();
+                put(o, "id", id);
+                put(o, "title", base.optString("mix_name", c.optString("mix_name", "合集")));
+                JSONObject author = base.optJSONObject("author");
+                if (author == null) author = c.optJSONObject("author");
+                put(o, "upper", author == null ? "" : author.optString("nickname"));
+                String cover = firstUrl(base.optJSONObject("cover_url"));
+                if (cover.isEmpty()) cover = firstUrl(c.optJSONObject("cover_url"));
+                if (cover.isEmpty()) cover = firstUrl(base.optJSONObject("mix_pic"));
+                put(o, "cover", https(cover));
+                put(o, "count", mixCount(base, c));
+                out.put(o);
+            }
+        }
+        JSONObject o = new JSONObject();
+        put(o, "mixes", out);
+        put(o, "hasMore", root.optInt("has_more", 0) == 1);
+        put(o, "cursor", root.optLong("cursor", 0));
+        return o;
+    }
+
+    /** 合集集数：只认「合集里有多少集」，不能拿作者作品数/播放量/收藏数冒充。
+        实测 listcollection 的 statis 里是：
+          updated_to_episode=30 / has_updated_episode=30（这个合集已更新到第 30 集）
+          collect_vv=27618（收藏数）、play_vv=2825499（播放量）——这两个绝不能当集数，
+        之前按它们回填，才把 30 集显示成了 27616 集。 */
+    static int mixCount(JSONObject base, JSONObject raw) {
+        JSONObject statis = base.optJSONObject("statis");
+        if (statis == null) statis = raw.optJSONObject("statis");
+        if (statis != null) {
+            int n = statis.optInt("updated_to_episode", 0);
+            if (n <= 0) n = statis.optInt("total_episodes", 0);
+            if (n <= 0) n = statis.optInt("episode_count", 0);
+            if (n <= 0) n = statis.optInt("has_updated_episode", 0);
+            if (n > 0) return n;
+        }
+        int n = base.optInt("mix_total", 0);
+        if (n <= 0) n = base.optInt("video_count", 0);
+        if (n <= 0) n = base.optInt("item_count", 0);
+        return Math.max(n, 0);
+    }
+
+    /**
      * 作品详情 → 播放地址。url 不回页面，只回给原生代理。
      * playwm → play 去水印；优先 play_addr（h264，兼容性最好）。
      */
@@ -231,22 +314,49 @@ public final class DouyinWeb {
         JSONObject o = new JSONObject();
         JSONObject video = aweme == null ? null : aweme.optJSONObject("video");
         String url = "";
+        /* 主地址 + 全部备用 CDN：某些节点会对个别作品回 403/404（失效或受限），
+           只拿 url_list[0] 就没有退路。这里把同族备用地址一并收齐，交给代理层逐個退避。 */
+        JSONArray urls = new JSONArray();
         if (video != null) {
-            url = firstUrl(video.optJSONObject("play_addr"));
-            if (url.isEmpty()) url = firstUrl(video.optJSONObject("play_addr_265"));
+            appendUrls(urls, video.optJSONObject("play_addr"));
+            appendUrls(urls, video.optJSONObject("play_addr_265"));
             JSONArray bitRate = video.optJSONArray("bit_rate");
-            if (url.isEmpty() && bitRate != null && bitRate.length() > 0) {
-                JSONObject br = bitRate.optJSONObject(0);
-                if (br != null) url = firstUrl(br.optJSONObject("play_addr"));
+            if (bitRate != null) {
+                for (int i = 0; i < bitRate.length(); i++) {
+                    JSONObject br = bitRate.optJSONObject(i);
+                    if (br != null) appendUrls(urls, br.optJSONObject("play_addr"));
+                }
             }
         }
-        put(o, "url", deWatermark(url));
+        if (urls.length() > 0) url = urls.optString(0, "");
+        put(o, "url", url);
+        put(o, "urls", urls);
         put(o, "title", aweme == null ? "" : aweme.optString("desc"));
         put(o, "duration", video == null ? 0 : video.optLong("duration", 0) / 1000L);
+        /* 视频帧的真实宽高：播放器在 metadata 到达前拿它排版，避免「先进一个 16:9
+           框、元数据到了再塌成竖屏/横屏」的跳变（封面比例常被裁剪，不可靠）。 */
+        put(o, "width", video == null ? 0 : video.optInt("width", 0));
+        put(o, "height", video == null ? 0 : video.optInt("height", 0));
         JSONObject author = aweme == null ? null : aweme.optJSONObject("author");
         put(o, "upper", author == null ? "" : author.optString("nickname"));
         put(o, "cover", https(video == null ? "" : firstUrl(video.optJSONObject("cover"))));
         return o;
+    }
+
+    /** 把一个 play_addr 的 url_list 全部去水印后追加进 urls（去重）。 */
+    private static void appendUrls(JSONArray urls, JSONObject addr) {
+        if (addr == null) return;
+        JSONArray arr = addr.optJSONArray("url_list");
+        if (arr == null) return;
+        for (int i = 0; i < arr.length(); i++) {
+            String u = deWatermark(arr.optString(i, ""));
+            if (u.isEmpty()) continue;
+            boolean dup = false;
+            for (int j = 0; j < urls.length(); j++) {
+                if (u.equals(urls.optString(j))) { dup = true; break; }
+            }
+            if (!dup) urls.put(u);
+        }
     }
 
     /** 详情响应里的作品对象（detail 接口包一层 aweme_detail）。 */

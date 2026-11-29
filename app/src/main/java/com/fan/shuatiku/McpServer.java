@@ -39,6 +39,11 @@ public final class McpServer {
     private static final int MAX_BODY = 8 * 1024 * 1024;
     private static final int MAX_HEAD = 16 * 1024;
     private static final int SOCKET_TIMEOUT_MS = 30000;
+    /* 连接线程以前是「来一个 accept 就 new 一个 Thread」：本机客户端并发重试时线程数
+       无上限，而每个线程都可能阻塞 20s（等页面回包）。改成有界池 + 有界队列：
+       打满时直接回 503，让调用方早点退避，而不是把进程线程表撑爆。 */
+    private static final int CONN_THREADS = 4;
+    private static final int CONN_QUEUE = 16;
 
     private final int port;
     private final Handler handler;
@@ -46,11 +51,33 @@ public final class McpServer {
     private volatile ServerSocket server;
     private volatile boolean running;
     private volatile String error = "";
+    private java.util.concurrent.ThreadPoolExecutor connPool;
 
     public McpServer(int port, String token, Handler handler) {
         this.port = port;
         this.token = token == null ? "" : token;
         this.handler = handler;
+    }
+
+    private java.util.concurrent.ThreadPoolExecutor pool() {
+        java.util.concurrent.ThreadPoolExecutor p = connPool;
+        if (p != null) return p;
+        synchronized (this) {
+            if (connPool == null) {
+                connPool = new java.util.concurrent.ThreadPoolExecutor(
+                        CONN_THREADS, CONN_THREADS, 30L, java.util.concurrent.TimeUnit.SECONDS,
+                        new java.util.concurrent.ArrayBlockingQueue<Runnable>(CONN_QUEUE),
+                        new java.util.concurrent.ThreadFactory() {
+                            @Override public Thread newThread(Runnable r) {
+                                Thread t = new Thread(r, "gime-mcp-conn");
+                                t.setDaemon(true);
+                                return t;
+                            }
+                        },
+                        new java.util.concurrent.ThreadPoolExecutor.AbortPolicy());
+            }
+            return connPool;
+        }
     }
 
     public synchronized boolean start() {
@@ -83,6 +110,9 @@ public final class McpServer {
         if (ss != null) {
             try { ss.close(); } catch (Exception ignored) { }
         }
+        java.util.concurrent.ThreadPoolExecutor p = connPool;
+        connPool = null;
+        if (p != null) p.shutdownNow();
     }
 
     public boolean isRunning() { return running; }
@@ -105,11 +135,18 @@ public final class McpServer {
             if (ss == null) break;
             try {
                 final Socket sock = ss.accept();
-                Thread t = new Thread(new Runnable() {
-                    @Override public void run() { serve(sock); }
-                }, "gime-mcp-conn");
-                t.setDaemon(true);
-                t.start();
+                try {
+                    pool().execute(new Runnable() {
+                        @Override public void run() { serve(sock); }
+                    });
+                } catch (java.util.concurrent.RejectedExecutionException busy) {
+                    /* 池和队列都满了：立即回 503 并断开，别在 accept 线程里阻塞等空闲线程。 */
+                    try {
+                        sock.setSoTimeout(SOCKET_TIMEOUT_MS);
+                        json(sock.getOutputStream(), 503, errorJson("server busy; retry later"));
+                    } catch (Exception ignored) { }
+                    try { sock.close(); } catch (Exception ignored) { }
+                }
             } catch (Exception e) {
                 if (ss.isClosed() || !running) break;
                 error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
@@ -302,6 +339,7 @@ public final class McpServer {
             case 405: return "Method Not Allowed";
             case 411: return "Length Required";
             case 413: return "Payload Too Large";
+            case 503: return "Service Unavailable";
             default: return "OK";
         }
     }

@@ -219,6 +219,23 @@ public final class AsrEngine {
         return n;
     }
 
+    /** 仅 debug：files/asr/.threads 写 1..8 覆盖 Rust 线程数；未覆盖返回 0（走 DeviceProfile）。 */
+    private static int debugThreadsOverride(File dir) {
+        if (!BuildConfig.DEBUG || dir == null) return 0;
+        File f = new File(dir.getParentFile(), ".threads");
+        if (!f.isFile()) return 0;
+        java.io.BufferedReader br = null;
+        try {
+            br = new java.io.BufferedReader(new java.io.FileReader(f));
+            int v = Integer.parseInt(br.readLine().trim());
+            return (v >= 1 && v <= 8) ? v : 0;
+        } catch (Throwable ignored) {
+            return 0;
+        } finally {
+            try { if (br != null) br.close(); } catch (Throwable ignored) { }
+        }
+    }
+
     /** 仅 debug：用 10 分钟 PCM 测整段字幕生成耗时（TrackBuilder 全链路）。 */
     public static void benchTrack(Context ctx, Host host, String pcmName) {
         String tag = "XASR_SELFTEST";
@@ -456,11 +473,17 @@ public final class AsrEngine {
     /** 创建 Rust 会话；失败返回 false，调用方回退 sherpa。 */
     private static boolean startRust(Context ctx, File dir, String id, Host host) {
         releaseRust();
-        int threads = asrThreads(dir);
+        /* 线程数走 DeviceProfile 档位（核数/2、上限 6，含温度降档）；此前写死 2，
+           combo 的 −24% 一直没生效。debug 可用 files/asr/.threads 覆盖。 */
+        DeviceProfile dp = DeviceProfile.of(ctx);
+        int threads = dp.threads;
+        if (BuildConfig.DEBUG) {
+            int ov = debugThreadsOverride(dir);
+            if (ov > 0) threads = ov;
+        }
         String abs = ctx.getApplicationInfo().nativeLibraryDir + "/libonnxruntime.so";
         String ort = new java.io.File(abs).isFile() ? abs : "libonnxruntime.so";
         long t0 = System.nanoTime();
-        DeviceProfile dp = DeviceProfile.of(ctx);
         long h = XasrNative.create(dir.getAbsolutePath(), ort, threads, dp.batch, dp.spin);
         long ms = (System.nanoTime() - t0) / 1_000_000;
         if (h == 0L) {

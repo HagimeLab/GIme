@@ -73,13 +73,18 @@ public final class CronetNet implements HttpNet.Impl {
     }
 
     @Override public HttpNet.Conn open(HttpNet.Request req) throws Exception {
-        PipedInputStream in = new PipedInputStream(64 * 1024);
+        /* 缓冲加大到 256KB：Piped 只有 64KB 时，写满就阻塞 Cronet 的回调线程
+           （上游连一帧都要停下来等代理线程来搬），播放流实测只有 ~0.5MB/s；
+           放大后同一条连接能到 2MB/s 以上，拖动进度条的恢复时间肉眼可见变短。 */
+        PipedInputStream in = new PipedInputStream(256 * 1024);
         PipedOutputStream out = new PipedOutputStream(in);
         final CountDownLatch headersReady = new CountDownLatch(1);
         final AtomicInteger code = new AtomicInteger(0);
         final AtomicReference<Throwable> failure = new AtomicReference<Throwable>();
         final AtomicBoolean done = new AtomicBoolean(false);
         final Map<String, List<String>> hdrs = new LinkedHashMap<String, List<String>>();
+        /* 重定向链的最后一跳：播放代理拿它直连 CDN，后续 Range 不再重复走 302 */
+        final AtomicReference<String> finalUrl = new AtomicReference<String>();
         final RequestState st = new RequestState(req.readTimeoutMs,
                 req.idleTimeoutMs > 0 ? req.idleTimeoutMs : req.readTimeoutMs, failure);
 
@@ -96,6 +101,12 @@ public final class CronetNet implements HttpNet.Impl {
                             + info.getAllHeaders().get("content-encoding"));
                 }
                 code.set(info.getHttpStatusCode());
+                try {
+                    List<String> chain = info.getUrlChain();
+                    if (chain != null && !chain.isEmpty()) {
+                        finalUrl.set(chain.get(chain.size() - 1));
+                    }
+                } catch (Throwable ignored) { }
                 synchronized (hdrs) {
                     for (Map.Entry<String, String> e : info.getAllHeadersAsList()) {
                         if (e.getKey() == null) continue;
@@ -107,7 +118,7 @@ public final class CronetNet implements HttpNet.Impl {
                 }
                 headersReady.countDown();
                 st.startIdleGuard(r);
-                r.read(ByteBuffer.allocateDirect(32 * 1024));
+                r.read(ByteBuffer.allocateDirect(64 * 1024));
             }
 
             @Override public void onReadCompleted(UrlRequest r, UrlResponseInfo info, ByteBuffer buf) {
@@ -232,7 +243,8 @@ public final class CronetNet implements HttpNet.Impl {
             if (err instanceof Exception) throw (Exception) err;
             throw new IOException(err == null ? "请求失败" : err.toString());
         }
-        return new CronetConn(request, c, hdrs, new FailureInputStream(in, failure), out, done, failure);
+        return new CronetConn(request, c, hdrs, new FailureInputStream(in, failure), out, done, failure,
+                finalUrl.get());
     }
 
     private static final class RequestState {
@@ -305,10 +317,11 @@ public final class CronetNet implements HttpNet.Impl {
         private final PipedOutputStream out;
         private final AtomicBoolean done;
         private final AtomicReference<Throwable> failure;
+        private final String finalUrl;
 
         CronetConn(UrlRequest request, int code, Map<String, List<String>> hdrs,
                    InputStream in, PipedOutputStream out, AtomicBoolean done,
-                   AtomicReference<Throwable> failure) {
+                   AtomicReference<Throwable> failure, String finalUrl) {
             this.request = request;
             this.code = code;
             this.hdrs = hdrs;
@@ -316,9 +329,12 @@ public final class CronetNet implements HttpNet.Impl {
             this.out = out;
             this.done = done;
             this.failure = failure;
+            this.finalUrl = finalUrl;
         }
 
         @Override public int code() { return code; }
+
+        @Override public String finalUrl() { return finalUrl; }
 
         @Override public String header(String name) {
             List<String> v = headers(name);

@@ -46,6 +46,7 @@
 <symbol id="i-bright" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4.2"/><path d="M12 2.5v2.6M12 18.9v2.6M4.2 4.2l1.8 1.8M18 18l1.8 1.8M2.5 12h2.6M18.9 12h2.6M4.2 19.8l1.8-1.8M18 6l1.8-1.8"/></symbol>
   <symbol id="i-expand" viewBox="0 0 24 24"><path d="M4 9V4h5M20 15v5h-5M20 9V4h-5M4 15v5h5"/></symbol>
   <symbol id="i-compress" viewBox="0 0 24 24"><path d="M9 4v5H4M15 20v-5h5M15 4v5h5M9 20v-5H4"/></symbol>
+  <symbol id="i-tune" viewBox="0 0 24 24"><path d="M4 7h8M16 7h4M4 17h4M12 17h8"/><circle cx="14" cy="7" r="2.2"/><circle cx="8" cy="17" r="2.2"/></symbol>
 </svg>
 
 <!-- ============ 首页 ============ -->
@@ -203,7 +204,7 @@
   <img id="imgViewPic" alt="">
   <span class="iv-tip" id="imgViewTip" hidden>正在取原图…</span>
 </div>
-<div class="sheet chat" id="chat">
+<div class="sheet chat" id="chat" role="dialog" aria-modal="true" aria-labelledby="chatTitle" aria-hidden="true" tabindex="-1">
   <div class="handle"></div>
   <div class="chat-head">
     <button class="chat-cfg chat-ico hist" onclick="openConvList()" aria-label="历史会话" title="历史会话">
@@ -220,7 +221,7 @@
     <span class="ava hero-ava"><img class="ag-l" src="agent-light.png" alt=""><img class="ag-d" src="agent-dark.png" alt=""></span>
     <div class="hero-name">蓝色大肥鱼</div>
     <div class="hero-slot" id="chatHeroSlot"></div>
-    <div class="chat-empty hero-hint">问大肥鱼这道题。它会读取当前题目和题库来回答；需要时还能把解析写回题库。</div>
+    <div class="chat-empty hero-hint">问大肥鱼这道题。它会读取当前题目和题库来回答，需要时还能把解析写回题库；拿不准的时候会先弹出来问你一句。</div>
   </div>
   <div class="chat-list" id="chatList"></div>
   <div class="chat-hint" id="chatHint"></div>
@@ -271,6 +272,8 @@
 <script src="app-plan.js"></script>
 <script src="app-chat.js"></script>
 <script src="app-bili.js"></script>
+<script src="app-douyin.js"></script>
+<script src="app-local.js"></script>
 <script src="app-interactions.js"></script>
 </body>
 </html>

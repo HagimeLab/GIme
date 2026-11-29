@@ -44,9 +44,11 @@ public class SubsJobService extends Service {
     private static final int NOTIF_DONE_BASE = 8900;
     /* 断点粒度：2 分钟一段。原来 5 分钟一段有两个代价：段间解码整段音频期间
        进度条冻住十几秒；段中暂停时半段结果落不了盘、续跑回退一大截。
-       缩到 2 分钟后解码冻窗缩到 1/2.5，配合半段断点，暂停几乎零损失。
-       120s PCM ≈ 7.7MB float，内存安全；断点写盘频率 ×2.5 可接受。 */
-    private static final int SEG_SEC = 120;
+       段长同时也是暂停/取消的响应粒度：暂停要等当前段认完才落断点。
+       取 300s：段数减半（26 分钟一集 13→6 段），段边界开销减半；300s 段 ≈ 19MB float，
+       队列深度 2 时峰值 ~58MB，Java 堆安全。若取 600s，峰值 ~115MB 且暂停最坏等近 2 分钟，
+       两个风险都不划算。 */
+    private static final int SEG_SEC = 300;
 
     private volatile boolean canceled = false;
     /** 暂停：不是取消。跑到段边界就停，队列项退回 queued，断点与已下好的 mp4 都保留。 */
@@ -57,6 +59,11 @@ public class SubsJobService extends Service {
      */
     private volatile boolean yielding = false;
     private static volatile String sLastRunText = "";
+    /* ---- 极速黑页的只读快照：RenderGuard 在主线程 1Hz 拉取，不走 JS 桥。
+       写方只有进度台（subs-prog）与 worker；读方不拿锁，volatile 足够。 ---- */
+    public static volatile boolean sBusy = false;
+    public static volatile String sUiHead = "";
+    public static volatile double sUiPct = -1;
     private volatile String runningKey = "";
     private Thread worker;
     private final Object stateLock = new Object();
@@ -309,6 +316,9 @@ public class SubsJobService extends Service {
     }
 
     private void loop() {
+        /* 极速黑页的开关跟 worker 同生死：跨集连续跑时保持 true，
+           不能挂在 pubBegin/pubEnd 上（集间空档会把黑页撤掉再等 2 分钟） */
+        sBusy = true;
         try {
             /* 只在这个 worker 真正起来时回收僵尸状态：服务还活着的时候不要动 running，
                否则用户再入队一集就会把正在跑的那集降级成 queued。 */
@@ -393,6 +403,7 @@ public class SubsJobService extends Service {
         } catch (Throwable t) {
             android.util.Log.w("GIME_SUBS", "worker: " + t);
         } finally {
+            sBusy = false;
             try { TrackBuilder.releaseShared(); } catch (Throwable ignored) { }
             releaseLocks();
             stopForeground(true);
@@ -439,15 +450,21 @@ public class SubsJobService extends Service {
                 v += Math.min(Math.max(0.04, (t - v) * 0.22), 0.50);
                 if (v > t) v = t;
             } else {
-                /* 只封 95、不再压「领先真值多少」：真值在一段识别里能连续几十秒纹丝不动
-                   （模型在跑但回调一个数都不给），压窗口就等于给条子判死刑 */
-                if (v < 95.0) v = Math.min(95.0, v + 0.0375);
+                /* 只封 99、不再压「领先真值多少」：真值在一段识别里能连续几十秒纹丝不动
+                   （模型在跑但回调一个数都不给），压窗口就等于给条子判死刑。
+                   原来这里封 95，真值一停条子就死在 95（P59 实测挂 3 分钟），
+                   现在封 99，最后 1% 留给落盘。 */
+                if (v < 99.0) v = Math.min(99.0, v + 0.0375);
             }
             return v;
         }
     }
 
     private final PctSmooth sm = new PctSmooth();
+    /* 这一集是否已经认过至少一段：解码线程读、识别线程写，必须 volatile。
+       原来用 runOne 里的 double[] lastPct 判断，JIT 把「一直是 0」钉死在解码线程里，
+       段间解码照样抢成「解码中」，屏幕上就是「解码中 41.04%」。 */
+    private volatile boolean seenAsr = false;
     private String pubB = "", pubName = "", pubHead = "";
     private int pubP = 0;
     private double pubShown = -1;
@@ -479,6 +496,8 @@ public class SubsJobService extends Service {
                     if (v >= 0 && v > pubShown + 0.03) {
                         pubShown = v;
                         pubLastMs = System.currentTimeMillis();
+                        sUiHead = pubHead;
+                        sUiPct = v;
                         SubsStore.setProgress(SubsJobService.this, pubB, pubP, (int) Math.round(v * 100), 10000);
                         notifyProgress(pubHead + " · " + fmtPct(v), v, 100, pubB, pubP);
                     }
@@ -498,8 +517,17 @@ public class SubsJobService extends Service {
         pubShown = -1;
         pubDet = true;
         pubLastMs = 0;
+        seenAsr = false;
         sm.reset(0);
+        /* 新会话清掉队列里的最高点垫底：否则长暂停后续跑的真值回落会被 hi 挡回旧高值，
+           通知栏正常、app 内进度卡冻住（真机拍到卡 90.x） */
+        SubsStore.clearProgressHi(this, bvid, page);
+        /* 上一轮那句「已缓存音频 / 断点续跑」也跟着会话一起清掉：
+           这一轮到底走哪条，由 runOne 拿到音频之后决定（见 setSource）。 */
+        try { SubsStore.setSource(this, bvid, page, ""); } catch (Throwable ignored) { }
         pubAlive = true;
+        sUiHead = pubHead;
+        sUiPct = 0;
         pubHandler().removeCallbacks(pubTick);
         pubHandler().postDelayed(pubTick, 250);
     }
@@ -522,6 +550,8 @@ public class SubsJobService extends Service {
         pubHead = head;
         pubDet = false;
         pubShown = -1;
+        sUiHead = head;
+        sUiPct = -1;
         sm.reset(0);
         SubsStore.setProgress(this, pubB, pubP, 0, 0);
         notifyProgress(head, 0, 0, pubB, pubP);
@@ -529,6 +559,7 @@ public class SubsJobService extends Service {
     /* 只换阶段文案，不动数值：解码/识别切换时没必要把百分比清成 0 再爬回来 */
     private void pubStage(String stage) {
         pubHead = "字幕君正在生成 " + pubName + " · " + stage;
+        sUiHead = pubHead;
     }
     private void pubFlush(boolean force) {
         double v = sm.step();
@@ -536,14 +567,27 @@ public class SubsJobService extends Service {
         if (!force && v <= pubShown + 0.009) return;
         pubShown = v;
         pubLastMs = System.currentTimeMillis();
+        sUiHead = pubHead;
+        sUiPct = v;
         SubsStore.setProgress(this, pubB, pubP, (int) Math.round(v * 100), 10000);
         notifyProgress(pubHead + " · " + fmtPct(v), v, 100, pubB, pubP);
+    }
+
+    /** play 里的备用 CDN（url_list 全量），与播放侧 dyAlts 同一口径。 */
+    private static String[] dyAlts(JSONObject play) {
+        if (play == null) return null;
+        JSONArray arr = play.optJSONArray("urls");
+        if (arr == null || arr.length() == 0) return null;
+        String[] out = new String[arr.length()];
+        for (int i = 0; i < arr.length(); i++) out[i] = arr.optString(i, "");
+        return out;
     }
 
     private boolean runOne(String bvid, int page, String title) throws PausedRun {
         /* 媒体缓存：优先 .m4a（DASH 纯音频），兼容旧 .mp4（整段视频）；变量名沿用 mp4 */
         File mp4 = null;
         File doneMark = null;
+        File directFile = null;      /* 本地视频的源文件：提到 try 外面，finally 里要判它 */
         boolean keepFiles = true;
         try {
             if (canceled) return false;
@@ -557,25 +601,46 @@ public class SubsJobService extends Service {
             pubBegin(bvid, page, name);
             pubFlush(true);
 
-            String ck = cookie();
-            if (ck.isEmpty()) return false;
-            JSONObject v = BiliWeb.view(ck, bvid);
-            JSONArray pages = v.optJSONArray("pages");
-            if (pages == null || page > pages.length()) return false;
-            long cid = pages.getJSONObject(page - 1).getLong("cid");
-            /* 字幕只要音频：优先 DASH 纯音频（~1/4 体积，高动态视频差距更大）。
-               拿不到 DASH 时回退 360P mp4——音轨码率与 720P 相同，视频字节少一半。 */
-            JSONObject play = BiliWeb.playAudio(ck, bvid, cid);
-            String url = play.optString("url", "");
-            boolean audioOnly = !url.isEmpty();
-            if (!audioOnly) {
-                play = BiliWeb.play(ck, bvid, cid, 16);
-                url = play.optString("url", "");
+            /* 来源三分：本地文件直接用；抖音走短缓存里的 play_addr；B 站走 view+playAudio。
+               字幕管线（下载→解码→识别→落轨）三者共用，只有「音频从哪来」不同。 */
+            JSONArray pages = null;
+            long cid = 0;
+            String local = null;
+            boolean audioOnly = false;
+            File lf = LocalVideoStore.fileOf(this, bvid);
+            if (lf != null && lf.isFile()) {
+                directFile = lf;
+            } else if (bvid != null && !bvid.startsWith("BV")) {
+                JSONObject dp = MainActivity.dySubsPlay(bvid);
+                String durl = dp == null ? "" : dp.optString("url", "");
+                if (durl.isEmpty()) return false;
+                if (canceled) return false;
+                if (paused || yielding) throw new PausedRun();
+                /* 备用 CDN 必须一起带上：播放那边（MainActivity.dyPrepareAsync）发的是
+                   url_list 全量，主节点 403 会自动换备用；字幕这里原来只发 url_list[0]，
+                   同一个作品「能播但下不来」，看着就像抖音的字幕根本不能生成。 */
+                local = BiliStream.issue(durl, "dy", dyAlts(dp));
+            } else {
+                String ck = cookie();
+                if (ck.isEmpty()) return false;
+                JSONObject v = BiliWeb.view(ck, bvid);
+                pages = v.optJSONArray("pages");
+                if (pages == null || page > pages.length()) return false;
+                cid = pages.getJSONObject(page - 1).getLong("cid");
+                /* 字幕只要音频：优先 DASH 纯音频（~1/4 体积，高动态视频差距更大）。
+                   拿不到 DASH 时回退 360P mp4——音轨码率与 720P 相同，视频字节少一半。 */
+                JSONObject play = BiliWeb.playAudio(ck, bvid, cid);
+                String url = play.optString("url", "");
+                audioOnly = !url.isEmpty();
+                if (!audioOnly) {
+                    play = BiliWeb.play(ck, bvid, cid, 16);
+                    url = play.optString("url", "");
+                }
+                if (url.isEmpty()) return false;
+                if (canceled) return false;
+                if (paused || yielding) throw new PausedRun();
+                local = BiliStream.issue(url);
             }
-            if (url.isEmpty()) return false;
-            if (canceled) return false;
-            if (paused || yielding) throw new PausedRun();
-            String local = BiliStream.issue(url);
 
             File dir = new File(getCacheDir(), "subs");
             if (!dir.isDirectory()) dir.mkdirs();
@@ -586,7 +651,10 @@ public class SubsJobService extends Service {
                .m4a 半截永远是同一条音频流，Range 续传安全。 */
             File legacy = new File(dir, bvid + "-" + page + ".mp4");
             File audioF = new File(dir, bvid + "-" + page + ".m4a");
-            if (cacheComplete(audioF)) {
+            if (directFile != null) {
+                /* 本地视频：媒体文件本身就是完整缓存，不下载、不写完成标记 */
+                mp4 = directFile;
+            } else if (cacheComplete(audioF)) {
                 mp4 = audioF;
                 /* 同一集两份完整缓存只会出现在升级窗口期：音频版更小，留它删旧视频版 */
                 if (cacheComplete(legacy)) {
@@ -600,12 +668,21 @@ public class SubsJobService extends Service {
                 dropPartial(audioOnly ? legacy : audioF);
                 if (!audioOnly) dropPartial(legacy);
             }
-            doneMark = new File(mp4.getPath() + ".done");
+            doneMark = directFile != null ? null : new File(mp4.getPath() + ".done");
             final String fb = bvid;
             final int fp = page;
             final String fname = name;
 
-            boolean mp4Ready = cacheComplete(mp4);
+            boolean mp4Ready = directFile != null || cacheComplete(mp4);
+            /* 进度尺度：这条 30% 的线原来固定是「下载占 1–30、识别占 32–99」。
+               音频早就在本地（上次下完、识别中途失败/被杀/被取消）时根本没有下载这一段，
+               旧代码直接把显示值 reset 到 30 再往上走 —— 用户看到的就是「字幕识别一进来
+               就是 30%」，还以为上次停在 30% 在续跑。现在按这一轮「要不要下载」定尺度：
+               要下载 → 下载 1–30 + 识别 32–99（旧口径）；音频已在本地 → 识别独占 1–99，
+               从 1% 起走，屏幕上不会再出现一个没赚到的 30%。 */
+            final boolean reuseAudio = mp4Ready;
+            final double asrBase = reuseAudio ? 1.0 : 32.0;
+            final double asrSpan = reuseAudio ? 98.0 : 67.0;
             if (!mp4Ready) {
                 /* 阶段先标成下载：识别页运行卡的文案（"下载音频"）和通知里那句走同一份队列数据，
                     否则卡上还写着"模型识别中"、通知里写着"正在下载"，看着就是两件事 */
@@ -649,17 +726,18 @@ public class SubsJobService extends Service {
                 }
                 if (mp4.isFile()) writeMarker(doneMark, mp4.length());
             } else {
-                /* 整段缓存已经在本地：这一轮没有下载进度可接，显示值直接落到 30% 再往上走。
-                   接着 pubPct 顺着坡爬的话，条子会从 0 扫到 30（实测那一扫 25.52→31.73 一跳六点） */
+                /* 整段缓存已经在本地：这一轮没有下载进度可接。尺度已经切到「识别独占」，
+                   所以从 0 起步而不是旧代码那个固定的 30（那 30 点没有任何工作对应）。 */
                 pubHead = "字幕君继续生成 " + name + " · 已缓存音频";
                 pubDet = true;
-                sm.reset(30.0);
+                sm.reset(0.0);
                 pubFlush(true);
+                try { SubsStore.setSource(this, fb, fp, "cache"); } catch (Throwable ignored) { }
             }
             if (canceled) return false;
             if (paused || yielding) throw new PausedRun();
 
-            pubPct("字幕君正在生成 " + name + " · 解码中", 31.0);
+            pubPct("字幕君正在生成 " + name + " · 解码中", reuseAudio ? 1.0 : 31.0);
             /* 长视频整条 PCM 会 OOM（92 分钟≈356MB float），按 10 分钟一段解一段识别，
                每段的时间戳加上段起点，最后拼成整条轨。断点也按段落盘。 */
             JSONObject part = SubsStore.readPart(this, bvid, page);
@@ -709,15 +787,22 @@ public class SubsJobService extends Service {
             final double DEC_W = 0.3;
 
             if (resumeSec > 0.05 && durMs > 0) {
-                double rp = Math.min(95.0, 32.0 + 63.0 * resumeSec * 1000.0 / durMs);
-                /* 续跑：这是真断点，显示值直接落到那里再往上走，别让条子从 0 重新爬一遍 */
+                /* 上限 99 而不是 95：95 会让最后一段整段挂在 95 不动（实测 P59 停了 3 分钟），
+                   留 1% 给落盘就够，剩下的百分比要跟着段落继续爬。 */
+                double rp = Math.min(99.0, asrBase + asrSpan * resumeSec * 1000.0 / durMs);
+                lastPct[0] = rp;      /* 断点即已认过的位置：后续段间解码不该再报「解码中」 */
+                seenAsr = true;       /* 同上，跨线程可见的那一份 */
+                /* 续跑：这是真断点，显示值直接落到那里再往上走，别让条子从 0 重新爬一遍。
+                   数码本身是真的（已认到哪一段），页面另外标一句「断点续跑」，
+                   免得用户把「从 30 起跳」当成显示 bug。 */
                 pubHead = "字幕君继续生成 " + name + " · 已缓存音频";
                 pubDet = true;
                 sm.reset(rp);
                 pubFlush(true);
+                try { SubsStore.setSource(this, fb, fp, "resume"); } catch (Throwable ignored) { }
             } else {
                 /* 首段：只换阶段，数值仍然顺着坡爬——直接把 0 顶到 31 是个大台阶 */
-                pubPct("字幕君正在生成 " + name + " · 解码中", 31.0);
+                pubPct("字幕君正在生成 " + name + " · 解码中", reuseAudio ? 1.0 : 31.0);
             }
 
             if (durMs > 0 && resumeSec >= durMs / 1000.0 - 0.05 && segs.length() > 0) {
@@ -726,17 +811,78 @@ public class SubsJobService extends Service {
                 SubsStore.deletePart(this, bvid, page);
                 keepFiles = false;
                 pubPct("字幕君生成好啦： " + name, 100);
-                autoNext(ck, bvid, pages, page);
                 return true;
             }
 
-            AudioPcm.decodeSegments(mp4, SEG_SEC, resumeSec, new AudioPcm.SegCb() {
-                @Override public void onSegment(float[] pcm, double startSec) throws Exception {
+            /* 管线：解码线程预取（队列深度 1），识别线程只认；顺序解码不再每段 seek/重建 codec。
+               300s 段把每集段数从 13 降到 6，段边界开销减半；解码在识别时并行，基本被掩盖。
+               v1.1.9 修复长跑衰减：解码线程降到 THREAD_PRIORITY_BACKGROUND + 队列 2→1，
+               让识别线程在 top-app 的 8 核里优先拿核（实测识别有效核 2.3→3.5）。 */
+            final java.util.concurrent.ArrayBlockingQueue<Object[]> segQ =
+                    new java.util.concurrent.ArrayBlockingQueue<>(1);
+            final Object[] EOS = new Object[0];
+            final Throwable[] decErr = new Throwable[1];
+            final boolean[] abort = new boolean[]{false};
+            final File mp4f = mp4;                 /* 内部类只能捕获 effectively-final */
+            final Thread decThread = new Thread(new Runnable() {
+                @Override public void run() {
+                    /* 解码/重采样全程让出 CPU 优先级，保证识别线程先吃满核 */
+                    android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+                    try {
+                        AudioPcm.decodeStream(mp4f, SEG_SEC, resumeSec, new AudioPcm.SegCb() {
+                            @Override public void onSegment(float[] pcm, double startSec) throws Exception {
+                                while (true) {
+                                    if (abort[0] || canceled) throw new CanceledRun();
+                                    if (paused || yielding) throw new PausedRun();
+                                    if (segQ.offer(new Object[]{pcm, Double.valueOf(startSec)}, 200,
+                                            java.util.concurrent.TimeUnit.MILLISECONDS)) return;
+                                }
+                            }
+                        }, new AudioPcm.DecodeCb() {
+                            @Override public void onDecode(double sec) {
+                                /* 解码是「预取下一段」，此刻识别线程正在认上一段。
+                                   原来每段解码都切 stage/文案，数值却还是识别侧写的，
+                                   屏幕上就成了「解码中 95.00%」「解码中 78.82%」——
+                                   文案和数字不同源。只有整集刚进来、还没认出任何一段
+                                   （lastPct 仍为 0）时才报解码，段间不再抢文案。 */
+                                if (!seenAsr) {
+                                    SubsStore.setStage(SubsJobService.this, fb, fp, "decode");
+                                    pubStage("解码中");
+                                }
+                            }
+                        }, new AudioPcm.Stop() {
+                            @Override public boolean stop() {
+                                return abort[0] || canceled || paused || yielding;
+                            }
+                        });
+                    } catch (Throwable t) {
+                        decErr[0] = t;
+                    } finally {
+                        try { segQ.offer(new Object[]{EOS}, 3, java.util.concurrent.TimeUnit.SECONDS); }
+                        catch (Throwable ignored) { }
+                    }
+                }
+            }, "subs-decode");
+            decThread.start();
+            try {
+                while (true) {
+                    Object[] item;
+                    try { item = segQ.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS); }
+                    catch (InterruptedException ie) { break; }
+                    if (item == null) {
+                        if (decErr[0] != null || !decThread.isAlive()) break;
+                        continue;
+                    }
+                    /* EOS 哨兵是 new Object[]{EOS}（长度 1）：只判 length==0 会漏掉它，
+                       短尾段时哨兵入队被当数据段强转 float[] 抛 ClassCastException（11-26 真机 P77）。 */
+                    if (item.length == 0 || item[0] == EOS) break;
+                    float[] pcm = (float[]) item[0];
+                    double startSec = (Double) item[1];
                     if (canceled) throw new CanceledRun();
                     segBase[0] = startSec + pcm.length / (double) AudioPcm.OUT_RATE;
                     SubsStore.setStage(SubsJobService.this, fb, fp, "asr");
                     final long segMs = Math.round(pcm.length * 1000.0 / AudioPcm.OUT_RATE);
-                    JSONArray part = TrackBuilder.build(SubsJobService.this, pcm, new TrackBuilder.Ctl() {
+                    JSONArray partSegs = TrackBuilder.build(SubsJobService.this, pcm, new TrackBuilder.Ctl() {
                         @Override public boolean canceled() { return canceled || paused || yielding; }
                         /* 暂停/让位不中止原生：认完这一段落断点再停，续跑零重认 */
                         @Override public boolean hardCancel() { return canceled; }
@@ -750,9 +896,10 @@ public class SubsJobService extends Service {
                             if (durMs > 0) {
                                 double frac = DEC_W + (1 - DEC_W) * (done / (double) total);
                                 long ms = Math.round(startSec * 1000.0 + segMs * frac);
-                                double pct = Math.min(95.0, 32.0 + 63.0 * ms / durMs);
+                                double pct = Math.min(99.0, asrBase + asrSpan * ms / durMs);
                                 if (pct <= lastPct[0]) return;      /* 真值单调：解码心跳报过的值不回退 */
                                 lastPct[0] = pct;
+                                seenAsr = true;
                                 /* 队列与通知都只写平滑后的显示值，识别页读的是同一个数 */
                                 pubPct("字幕君正在生成 " + fname, pct);
                             } else {
@@ -765,10 +912,10 @@ public class SubsJobService extends Service {
                     /* 段中被暂停且一句都没认出来：没断点可落，下次重认这一段。
                        有半段结果（partial 轨）就必须落盘——否则续跑会退回上一段
                        边界重认，进度条肉眼回跳（用户报的 52%→31% 就是这个）。 */
-                    if (interrupted && (part == null || part.length() == 0)) throw new PausedRun();
+                    if (interrupted && (partSegs == null || partSegs.length() == 0)) throw new PausedRun();
                     double partEnd = 0;
-                    for (int i = 0; i < part.length(); i++) {
-                        JSONObject o = part.optJSONObject(i);
+                    for (int i = 0; i < partSegs.length(); i++) {
+                        JSONObject o = partSegs.optJSONObject(i);
                         if (o == null) continue;
                         double s = o.optDouble("s", 0) + startSec;
                         double e = o.optDouble("e", s) + startSec;
@@ -791,43 +938,45 @@ public class SubsJobService extends Service {
                         cp.put("segs", segs);
                         SubsStore.savePart(SubsJobService.this, bvid, page, cp);
                         if (durMs > 0) {
-                            double pct = Math.min(95.0, 32.0 + 63.0 * endSec * 1000.0 / durMs);
+                            double pct = Math.min(99.0, 32.0 + 67.0 * endSec * 1000.0 / durMs);
                             if (pct > lastPct[0]) lastPct[0] = pct;
+                            seenAsr = true;
                             pubPct("字幕君正在生成 " + fname, pct);
                         }
                     } catch (Throwable ignored) { }
                     /* 断点落好了再停：半段结果和进度都保住，续跑不回退 */
                     if (interrupted) throw new PausedRun();
                 }
-            }, new AudioPcm.DecodeCb() {
-                @Override public void onDecode(double sec) {
-                    /* 解码心跳：按「已解到第几秒」在段内推前 30%（解码位置本来就领先识别位置，
-                       直接拿它报会让条子先冲过头，所以只给这一段的 3/10，识别再从 7/10 爬到段尾）。
-                       一段时间只报涨不报跌，段边界因此不再冻住。 */
-                    SubsStore.setStage(SubsJobService.this, fb, fp, "decode");
-                    if (durMs <= 0 || paused || canceled) {
-                        pubStage("解码中");
-                        return;
-                    }
-                    double base = segBase[0];
-                    double f = (sec - base) / (double) SEG_SEC;
-                    if (f < 0) f = 0;
-                    if (f > 1) f = 1;
-                    long ms = Math.round((base + f * SEG_SEC * DEC_W) * 1000.0);
-                    double pct = Math.min(95.0, 32.0 + 63.0 * ms / durMs);
-                    /* 真值没涨的这一下只换阶段文案：原来这里会往队列写 0/0，
-                       三处就会有人显示「解码音频」有人显示 58%，看着就是不同步 */
-                    if (pct <= lastPct[0]) {
-                        pubStage("解码中");
-                        return;
-                    }
-                    lastPct[0] = pct;
-                    pubPct("字幕君正在生成 " + fname, pct);
+                if (decErr[0] != null) {
+                    Throwable dt = decErr[0];
+                    if (dt instanceof CanceledRun) throw (CanceledRun) dt;
+                    if (dt instanceof PausedRun) throw (PausedRun) dt;
+                    throw new RuntimeException(dt);
                 }
-            });
+            } finally {
+                /* 识别侧退出（成功/暂停/取消/异常）后，解码线程不能再继续解下一段 */
+                abort[0] = true;
+                segQ.clear();
+            }
             if (canceled) return false;
             if (paused || yielding) throw new PausedRun();
-            if (segs.length() == 0) return false;
+            if (segs.length() == 0) {
+                /* 静默失败也得留证据：这条路径不抛异常，历史上就是「进度停在 30% 然后变红、
+                   什么都没写」。把时长/断点/解码错误一起落盘。 */
+                try {
+                    java.io.File w = new java.io.File(getFilesDir(), "subs/err-last.txt");
+                    java.io.FileWriter fw = new java.io.FileWriter(w, false);
+                    fw.write("empty-segs " + bvid + ":" + page + " \n durMs=" + durMs
+                            + " resume=" + resumeSec + " part=" + (part != null)
+                            + " decErr=" + decErr[0]
+                            + (mp4 != null ? " mp4=" + mp4.getAbsolutePath() + " len=" + mp4.length() : ""));
+                    if (mp4 != null && mp4.isFile()) {
+                        try { fw.write(" | " + AudioPcm.probe(mp4)); } catch (Throwable ignored) { }
+                    }
+                    fw.close();
+                } catch (Throwable ignored) { }
+                return false;
+            }
             SubsStore.saveTrack(this, bvid, page, segs);
             if (canceled) {
                 SubsStore.deleteTrack(this, bvid, page);
@@ -836,7 +985,9 @@ public class SubsJobService extends Service {
             SubsStore.deletePart(this, bvid, page);
             keepFiles = false;
             pubPct("字幕君生成好啦： " + name, 100);
-            autoNext(ck, bvid, pages, page);
+            /* 不再自动排下一集：缓存全集本来就把所有集一次性入队了，这一条纯属多余；
+               而单集入队时它会一路排下去，把整部 159 集的合集后台跑一遍——
+               用户点的是「这一集」，不该变成整册缓存。 */
             return true;
         } catch (CanceledRun ce) {
             return false;
@@ -844,10 +995,21 @@ public class SubsJobService extends Service {
             throw pe;
         } catch (Throwable t) {
             android.util.Log.w("GIME_SUBS", "job " + bvid + ":" + page + " -> " + t);
+            /* 失败原因留一份在私有目录：logcat 环形缓冲一转身就没了，
+               而「抖音字幕一直 0% 然后变红」这类问题必须能看出是哪一步断的。 */
+            try {
+                java.io.File w = new java.io.File(getFilesDir(), "subs/err-last.txt");
+                java.io.FileWriter fw = new java.io.FileWriter(w, false);
+                fw.write(bvid + ":" + page + " " + t + "\n" + android.util.Log.getStackTraceString(t));
+                fw.close();
+            } catch (Throwable ignored) { }
             return false;
         } finally {
             pubEnd();                       /* 这一集跑完了：进度台停表，别让蹭进一直往前跑 */
-            if (!keepFiles && mp4 != null) {
+            /* 只删「为这次识别下下来的临时音频」。
+               本地视频的 mp4 就是用户的原始文件（directFile），绝不能当成缓存删掉——
+               真机实测：本地视频生成完字幕，源文件被顺手删了，再点就提示「这条视频已经不在了」。 */
+            if (!keepFiles && mp4 != null && mp4 != directFile) {
                 mp4.delete();
                 if (doneMark != null) doneMark.delete();
             }
@@ -891,25 +1053,6 @@ public class SubsJobService extends Service {
         } finally {
             try { if (fos != null) fos.close(); } catch (Throwable ignored) { }
         }
-    }
-
-    /** 当前集成功后，把下一集排进队列——用户不用手动点。 */
-    private void autoNext(String ck, String bvid, JSONArray pages, int page) {
-        try {
-            int next = page + 1;
-            if (pages == null || next > pages.length()) return;
-            if (SubsStore.hasTrack(this, bvid, next)) return;
-            if (SubsStore.entry(this, bvid, next) != null) return;
-            /* 队列不设上限：下一集直接排进去，服务按顺序继续跑 */
-            JSONObject pg = pages.getJSONObject(next - 1);
-            /* 同一部视频的每一集都继承当前条目的视频标题，缓存目录才能把后续集归到正确的组 */
-            String vt = "";
-            try {
-                JSONObject cur = SubsStore.entry(this, bvid, page);
-                if (cur != null) vt = cur.optString("vt", "");
-            } catch (Throwable ignored) { }
-            SubsStore.put(this, bvid, next, pg.optString("part", "P" + next), "queued", vt);
-        } catch (Throwable ignored) { }
     }
 
     private String cookie() {
@@ -1042,3 +1185,4 @@ public class SubsJobService extends Service {
         try { return i < 0 ? 0 : Integer.parseInt(k.substring(i + 1)); } catch (Exception e) { return 0; }
     }
 }
+

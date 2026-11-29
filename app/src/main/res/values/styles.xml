@@ -1,5 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
+    <!-- 全局主题：和原来直接用的平台主题完全一致，只多一条关闭原生焦点环。
+         触屏点一下控件时框架会给它描一圈琥珀色 defaultFocusHighlight，是「主色」之外
+         唯一会跳出来的系统着色，全屏 WebView 外壳里尤其扎眼（点哪都贴着屏幕一圈）。
+         API 26 以下不认识这个属性，直接忽略，不影响 24/25 的显示。 -->
+    <style name="AppTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:defaultFocusHighlightEnabled">false</item>
+    </style>
+
     <!-- 绑定抖音：App 内底部浮层（不是另一个全屏网页）。
          透明窗口 + 背景压暗，只留上方一小条能看见主页面，读起来像弹层而不是跳页。 -->
     <style name="DyLoginSheet" parent="@android:style/Theme.Material.Light.NoActionBar">
@@ -10,6 +18,7 @@
         <item name="android:backgroundDimAmount">0.55</item>
         <item name="android:windowAnimationStyle">@style/DySheetAnim</item>
         <item name="android:windowSoftInputMode">adjustResize</item>
+        <item name="android:defaultFocusHighlightEnabled">false</item>
         <!-- 浮层铺满全屏（压暗才是整屏），状态栏/导航栏透明，图标转白以配深色压暗 -->
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>

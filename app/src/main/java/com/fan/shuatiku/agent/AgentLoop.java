@@ -19,10 +19,15 @@ import java.util.TreeMap;
  *
  * <p>三道护栏：
  * <ol>
- *   <li>轮次 / token 预算：超过就 stop，让页面用已有信息收尾；</li>
- *   <li>重复调用熔断：同一 (tool, args 规范化) 第二次直接 deny，并提示换策略；</li>
- *   <li>写操作 HITL：write_answers / write_explanations / delete_plan 第一次只返回
- *       preview，批准后才 allow；未批准不执行、不重试。</li>
+ *   <li>轮次 / token 预算：超过就 stop。轮次的语义是「主循环允许的模型请求数」：
+ *       触顶那一轮的正文只要已经是回答，页面就直接收口展示、不再多发一次请求；
+ *       只有该轮仍在调工具或没有正文时，页面才补一次不带工具的收口请求（不计预算，
+ *       诊断里标 uncounted）。</li>
+ *   <li>重复调用熔断：同一 (tool, args 规范化) 在「状态没变」的情况下第二次直接 deny；
+ *       读工具在写操作成功后被新 epoch 失效（写完再 list 一次是正常收尾，不是绕圈），
+ *       写工具与通知按参数永久幂等，重放一律拒绝。</li>
+ *   <li>写操作 HITL：write_answers / write_explanations / edit_questions / delete_plan
+ *       第一次只返回 preview，批准后才 allow；未批准不执行、不重试。</li>
  * </ol>
  *
  * <p>notify_phone 不在写工具名单里，但重复调用同样会被第二道护栏拦住（按参数去重）。
@@ -34,11 +39,24 @@ public final class AgentLoop {
     public static final int DEFAULT_MAX_TOKENS = 300000;
 
     /** 改数据前必须让用户看一眼的工具。 */
-    public static final String[] WRITE_TOOLS = {"write_answers", "write_explanations", "delete_plan"};
+    public static final String[] WRITE_TOOLS = {"write_answers", "write_explanations", "edit_questions", "delete_plan"};
+
+    /**
+     * 会改变题库 / 方案 / 通知状态的工具：同一组参数重放一律按幂等处理。
+     *
+     * <p>读工具（list_banks / list_questions / list_plans / get_current_question / ask_user）
+     * 不在这里：写完题库再 list 一次是正常且必要的收尾。
+     */
+    public static final String[] MUTATING_TOOLS = {
+            "import_bank", "import_attachment", "write_answers", "write_explanations", "edit_questions",
+            "create_plan", "update_plan", "delete_plan", "notify_phone"
+    };
 
     private static final Set<String> WRITE = new HashSet<String>();
+    private static final Set<String> MUT = new HashSet<String>();
     static {
         for (String t : WRITE_TOOLS) WRITE.add(t);
+        for (String t : MUTATING_TOOLS) MUT.add(t);
     }
 
     private static String runId = "";
@@ -51,7 +69,12 @@ public final class AgentLoop {
     private static int previews;
     private static boolean stopped;
     private static String stopReason = "";
-    private static final Map<String, Integer> seen = new TreeMap<String, Integer>();
+    /** 读工具去重用的状态版本：写操作成功一次就 +1，旧的读签名一并失效。 */
+    private static int stateEpoch;
+    /** 读工具签名 → 当初执行时的 stateEpoch。 */
+    private static final Map<String, Integer> seenRead = new TreeMap<String, Integer>();
+    /** 写工具 / 通知签名：按参数永久幂等，重放一律拒绝。 */
+    private static final Set<String> seenWrite = new HashSet<String>();
     private static final Set<String> approved = new HashSet<String>();
     private static final Set<String> denied = new HashSet<String>();
     private static long seq;
@@ -65,7 +88,9 @@ public final class AgentLoop {
         rounds = tokens = toolCalls = repeats = previews = 0;
         stopped = false;
         stopReason = "";
-        seen.clear();
+        stateEpoch = 0;
+        seenRead.clear();
+        seenWrite.clear();
         approved.clear();
         denied.clear();
     }
@@ -105,6 +130,11 @@ public final class AgentLoop {
     /**
      * 工具执行前的闸门。
      *
+     * <p>读工具只在「状态没变」时拦重复：写操作成功落盘后 stateEpoch 前移，
+     * 旧的读签名随之失效，所以「写完再查一遍确认」不会被当成绕圈。写工具与通知
+     * 按参数幂等，但只在 {@code toolResult(ok=true)} 时才算完成——HITL 的
+     * preview→approve→页面执行不经过这里，提前记账会漏拦成功重放、又误伤失败重试。
+     *
      * @return action = allow / deny / preview / stop；stop 时 reason 是触顶类型
      */
     public static synchronized String check(String tool, JSONObject args) {
@@ -119,11 +149,16 @@ public final class AgentLoop {
                 RunTrace.tool(name, sig, "deny", 0, "DENIED");
                 return action(o, "deny", "DENIED");
             }
-            Integer n = seen.get(sig);
-            if (n != null && n > 0) {
+            Boolean repeated;
+            if (MUT.contains(name)) repeated = seenWrite.contains(sig);
+            else {
+                Integer at = seenRead.get(sig);
+                repeated = at != null && at.intValue() == stateEpoch;
+            }
+            if (repeated) {
                 repeats++;
-                o.put("count", n + 1);
-                o.put("message", "同一个工具和参数已经执行过，结果不会变；请停止重试或换一个策略。");
+                o.put("count", 2);
+                o.put("message", "同一个工具和参数刚执行过、数据也没有变化，结果不会变；请停止重试或换一个策略。");
                 RunTrace.tool(name, sig, "deny", 0, "REPEAT_CALL");
                 return action(o, "deny", "REPEAT_CALL");
             }
@@ -133,10 +168,11 @@ public final class AgentLoop {
                 RunTrace.tool(name, sig, "preview", 0, "NEEDS_APPROVAL");
                 return action(o, "preview", "NEEDS_APPROVAL");
             }
-            seen.put(sig, 1);
+            /* 这里只放行，不记「完成」：HITL 是 preview → approve → 页面执行，
+               批准后不会再经过 check；只有 toolResult(ok) 才是真的落地。
+               提前记的话，成功过的写操作拦不住重放，失败的写操作反而永远不能重试。 */
             toolCalls++;
-            return action(o, "allow", "OK");
-        } catch (JSONException e) {
+            return action(o, "allow", "OK");        } catch (JSONException e) {
             return "{\"action\":\"deny\",\"reason\":\"BAD_REQUEST\"}";
         }
     }
@@ -149,7 +185,7 @@ public final class AgentLoop {
     public static synchronized String deny(String signature) {
         String s = signature == null ? "" : signature;
         denied.add(s);
-        seen.put(s, 1);
+        seenWrite.add(s);
         return "{\"ok\":true,\"signature\":" + quote(s) + "}";
     }
 
@@ -172,9 +208,22 @@ public final class AgentLoop {
             }
             if ("check".equals(o)) return check(a.optString("tool", ""), a.optJSONObject("args"));
             if ("toolResult".equals(o)) {
-                RunTrace.tool(a.optString("tool", ""), a.optString("signature", ""),
-                        a.optBoolean("ok", true) ? "allow" : "error",
+                String tool = a.optString("tool", "");
+                String sig = a.optString("signature", "");
+                boolean ok = a.optBoolean("ok", true);
+                RunTrace.tool(tool, sig,
+                        ok ? "allow" : "error",
                         a.optLong("ms", 0), a.optString("code", ""));
+                /* 只有真的执行成功才记「完成」：写操作落地后读签名失效（写完再 list 是正常收尾），
+                   执行失败则把签名释放掉，允许原参数重试（临时写盘失败不该被幂等拦住）。 */
+                if (ok) {
+                    if (sig.isEmpty()) return "{\"ok\":true}";
+                    if (MUT.contains(tool)) { seenWrite.add(sig); stateEpoch++; }
+                    else seenRead.put(sig, stateEpoch);
+                } else if (!sig.isEmpty()) {
+                    seenWrite.remove(sig);
+                    seenRead.remove(sig);
+                }
                 return "{\"ok\":true}";
             }
             if ("approve".equals(o)) return approve(a.optString("signature", ""));
@@ -215,6 +264,7 @@ public final class AgentLoop {
             o.put("toolCalls", toolCalls);
             o.put("repeats", repeats);
             o.put("previews", previews);
+            o.put("stateEpoch", stateEpoch);
             o.put("stopped", stopped);
             o.put("stopReason", stopReason);
         } catch (JSONException ignored) { }
