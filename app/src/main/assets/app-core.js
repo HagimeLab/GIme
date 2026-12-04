@@ -2440,6 +2440,7 @@ window.onRemindPerm = function () {
    Chromium 80 没有 @property，所以不用 CSS 计数，走 requestAnimationFrame。 */
 var meLastStat = null;      /* 上一次概览卡的数字，用作 count-up 的起点 */
 var ovIntroPending = true;  /* 切到「我的」时置 true，只在那一次播入场动画 */
+var meStatSig = "";         /* 上次真正画出来的概览数据签名：没变就不重建整卡 */
 
 function statCountUp() {
   var els = document.querySelectorAll("#meStat .stat-n");
@@ -2465,13 +2466,24 @@ function statCountUp() {
 }
 
 /* 完成率条从 0 长到目标。必须先把宽落成 0、下一帧再给目标值：
-   同一帧写两次 width 会被合并成一次，transition 等于失效（直接跳到结果） */
+   同一帧写两次 width 会被合并成一次，transition 等于失效（直接跳到结果）。
+
+   2026-12-04：这段 0 → 目标 的动画只在「值真的变了」或「卡片刚重建」时播一次。
+   以前每次 renderMe 都把宽度打回 0 再长回去——模型下载进度、检查更新回包、
+   提醒权限回包都会顺手重建整卡，于是进度条一遍遍从 0 重长，看起来就是反复跳动。 */
+var ovRateLast = -1, ovRateRaf = 0, ovRateT = 0;
 function statRateGrow(done) {
   var bar = document.getElementById("ovBar");
   if (!bar) return;
+  /* 上一次的两步还没跑完就先撤掉，别和新的一次叠着跑（叠了会来回抖） */
+  if (ovRateRaf) { cancelAnimationFrame(ovRateRaf); ovRateRaf = 0; }
+  if (ovRateT) { clearTimeout(ovRateT); ovRateT = 0; }
+  if (done === ovRateLast && bar.style.width) { bar.style.width = done + "%"; return; }
+  ovRateLast = done;
   bar.style.width = "0%";
-  requestAnimationFrame(function () {
-    setTimeout(function () { bar.style.width = done + "%"; }, 60);
+  ovRateRaf = requestAnimationFrame(function () {
+    ovRateRaf = 0;
+    ovRateT = setTimeout(function () { ovRateT = 0; bar.style.width = done + "%"; }, 60);
   });
 }
 
@@ -2495,25 +2507,32 @@ function renderMe() {
      改成：累计刷题独占左侧大数字，错题/收藏降级成右侧两个小指标（不画竖线），
      完成率收成「标签 · 进度条 · 百分比」一行。 */
   var pv = meLastStat || { seen: 0, wrong: 0, mark: 0 };
-  document.getElementById("meStat").innerHTML =
-    '<div class="stat-head"><b>学习概览</b><span onclick="openFS(&quot;stat&quot;)">查看全部 ›</span></div>' +
-    '<div class="ov-row">' +
-      '<div class="ov-num"><b class="stat-n" data-from="' + pv.seen + '" data-to="' + a.seen + '">' + pv.seen + "</b><em>题</em>" +
-        "<span>累计刷题</span></div>" +
-      '<div class="ov-mini">' +
-        '<button class="ov-m" onclick="openWrongPage()"><b class="stat-n" data-from="' + pv.wrong +
-          '" data-to="' + a.wrong + '">' + pv.wrong + "</b><span>错题</span></button>" +
-        '<button class="ov-m" onclick="startSession(&quot;star&quot;,&quot;all&quot;,&quot;&quot;)"><b class="stat-n" data-from="' + pv.mark +
-          '" data-to="' + a.mark + '">' + pv.mark + "</b><span>收藏</span></button>" +
+  /* 数据没变、又不是刚切进这一页，就不重建这张卡：重建等于换掉 #ovBar，
+     它必然从 0 再长一遍。切页（ovIntroPending）仍照常播入场和长条。 */
+  var sig = a.seen + "/" + a.wrong + "/" + a.mark + "/" + a.done;
+  var statSame = !ovIntroPending && sig === meStatSig && !!document.getElementById("ovBar");
+  if (!statSame) {
+    document.getElementById("meStat").innerHTML =
+      '<div class="stat-head"><b>学习概览</b><span onclick="openFS(&quot;stat&quot;)">查看全部 ›</span></div>' +
+      '<div class="ov-row">' +
+        '<div class="ov-num"><b class="stat-n" data-from="' + pv.seen + '" data-to="' + a.seen + '">' + pv.seen + "</b><em>题</em>" +
+          "<span>累计刷题</span></div>" +
+        '<div class="ov-mini">' +
+          '<button class="ov-m" onclick="openWrongPage()"><b class="stat-n" data-from="' + pv.wrong +
+            '" data-to="' + a.wrong + '">' + pv.wrong + "</b><span>错题</span></button>" +
+          '<button class="ov-m" onclick="startSession(&quot;star&quot;,&quot;all&quot;,&quot;&quot;)"><b class="stat-n" data-from="' + pv.mark +
+            '" data-to="' + a.mark + '">' + pv.mark + "</b><span>收藏</span></button>" +
+        "</div>" +
       "</div>" +
-    "</div>" +
-    '<div class="ov-rate"><span>整体完成率</span>' +
-      '<div class="pl-bar"><i id="ovBar"></i></div>' +
-      "<b>" + a.done + "%</b></div>";
-  meLastStat = { seen: a.seen, wrong: a.wrong, mark: a.mark };
-  statIntro();
-  statCountUp();
-  statRateGrow(a.done);
+      '<div class="ov-rate"><span>整体完成率</span>' +
+        '<div class="pl-bar"><i id="ovBar"></i></div>' +
+        "<b>" + a.done + "%</b></div>";
+    meLastStat = { seen: a.seen, wrong: a.wrong, mark: a.mark };
+    meStatSig = sig;
+    statIntro();
+    statCountUp();
+    statRateGrow(a.done);
+  }
 
   document.getElementById("meSet").innerHTML = (function () {
     /* 15 行平铺在一张卡里，标题/说明/开关三种节奏完全一样，看着就是一堆堆在一起。
