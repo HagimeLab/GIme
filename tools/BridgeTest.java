@@ -31,6 +31,55 @@ public class BridgeTest {
         allow("前后空白会被接受（URI 侧再 trim）", BridgeGuard.navUrl("  https://a.com/x  "));
         reject("只给协议头没有主机也拒", BridgeGuard.navUrl("https://"));
 
+        /* ---------- 1b. 抖音退绑的 cookie 取舍：清登录态、留设备指纹 ---------- */
+        ok("留 ttwid", DyCookiePolicy.keep("ttwid"));
+        ok("留 UIFID（大小写不敏感）", DyCookiePolicy.keep("UIFID"));
+        ok("留 UIFID_TEMP 同族", DyCookiePolicy.keep("UIFID_TEMP"));
+        ok("留 s_v_web_id", DyCookiePolicy.keep("s_v_web_id"));
+        ok("留 msToken（大小写不敏感）", DyCookiePolicy.keep("msToken"));
+        ok("留 __ac_nonce", DyCookiePolicy.keep("__ac_nonce"));
+        ok("留 odin_tt", DyCookiePolicy.keep("odin_tt"));
+        ok("留 tt_scid", DyCookiePolicy.keep("tt_scid"));
+        ok("清 sessionid", !DyCookiePolicy.keep("sessionid"));
+        ok("清 sessionid_ss", !DyCookiePolicy.keep("sessionid_ss"));
+        ok("清 sid_tt", !DyCookiePolicy.keep("sid_tt"));
+        ok("清 sid_guard", !DyCookiePolicy.keep("sid_guard"));
+        ok("清 uid_tt", !DyCookiePolicy.keep("uid_tt"));
+        ok("清 passport_csrf_token", !DyCookiePolicy.keep("passport_csrf_token"));
+        ok("清 passport_auth_status", !DyCookiePolicy.keep("passport_auth_status"));
+        ok("清 sso_uid_tt", !DyCookiePolicy.keep("sso_uid_tt"));
+        ok("空名不留", !DyCookiePolicy.keep(""));
+        ok("null 不留", !DyCookiePolicy.keep(null));
+
+        /* ---------- 1c. 抖音页内 fetch 脚本：请求头补齐，且不硬写浏览器保留头 ---------- */
+        String getJs = DyFetchScript.build("t1", DouyinWeb.collectsUrl(0, 10), "GET", null, "uifid-1");
+        ok("GET 用 referrer 选项补 Referer", getJs.contains(",referrer:\"https://www.douyin.com/\""));
+        ok("GET 带 Accept", getJs.contains("'Accept':'application/json"));
+        ok("GET 带 UIFID 头", getJs.contains("'UIFID':\"uifid-1\""));
+        ok("GET 不带 csrf 头", !getJs.contains("x-secsdk-csrf-token"));
+        ok("GET 不硬写 Referer 头（会被过滤）", !getJs.contains("'Referer'"));
+        ok("不硬写 sec-fetch-* 保留头", !getJs.contains("sec-fetch-"));
+        ok("credentials=include", getJs.contains("credentials:'include'"));
+        ok("mode=cors", getJs.contains("mode:'cors'"));
+
+        String postJs = DyFetchScript.build("t2", DouyinWeb.mixAwemeUrl("7500000000000000001", 0, 20),
+                "POST", "{}", "");
+        ok("POST 带 x-secsdk-csrf-token", postJs.contains("x-secsdk-csrf-token"));
+        ok("POST csrf 取 tt_scid", postJs.contains("tt_scid"));
+        ok("POST method=POST", postJs.contains("method:\"POST\""));
+        ok("POST body 原样传入", postJs.contains(",body:\"{}"));
+        ok("未给 uifid 时不带该头", !postJs.contains("'UIFID'"));
+        ok("高风险接口带 x-tt-argus", DyFetchScript.build("t3",
+                DouyinWeb.collectsVideoUrl("7400000000000000001", 0, 10), "GET", null, "u")
+                .contains("'x-tt-argus':'1'"));
+
+        /* 两段脚本落盘，供 node --check 做真实语法校验（仅临时目录，不污染仓库）。 */
+        try {
+            java.nio.file.Path tmp = java.nio.file.Paths.get(System.getProperty("java.io.tmpdir"));
+            java.nio.file.Files.write(tmp.resolve("dyfetch_get.js"), getJs.getBytes("UTF-8"));
+            java.nio.file.Files.write(tmp.resolve("dyfetch_post.js"), postJs.getBytes("UTF-8"));
+        } catch (Exception ignored) { }
+
         /* ---------- 2. fpProbe：同上，但空串表示用内置默认值 ---------- */
         allow("指纹体检允许空串（走默认页）", BridgeGuard.probeUrl(""));
         allow("指纹体检允许 null", BridgeGuard.probeUrl(null));
@@ -144,6 +193,27 @@ public class BridgeTest {
         allow("biliPage 1000", BridgeGuard.biliPage(1000));
         reject("biliPage 0", BridgeGuard.biliPage(0));
         reject("biliPage 1001", BridgeGuard.biliPage(1001));
+        allow("dyId 正常 aweme_id", BridgeGuard.dyId("7412345678901234567"));
+        allow("dyId 短 collects_id", BridgeGuard.dyId("123456"));
+        reject("dyId 空串", BridgeGuard.dyId(""));
+        reject("dyId 带字母", BridgeGuard.dyId("74123abc"));
+        reject("dyId 注入尝试", BridgeGuard.dyId("1 OR 1=1"));
+        reject("dyId 超长", BridgeGuard.dyId(repeat('9', 21)));
+        reject("dyId all 不进闸门", BridgeGuard.dyId("all"));
+        allow("dyCursor 0", BridgeGuard.dyCursor(0));
+        allow("dyCursor 毫秒游标", BridgeGuard.dyCursor(1721836800000L));
+        reject("dyCursor 负数", BridgeGuard.dyCursor(-1));
+        allow("mixId 正常雪花号", BridgeGuard.mixId("7500000000000000001"));
+        reject("mixId 空串", BridgeGuard.mixId(""));
+        reject("mixId 带字母", BridgeGuard.mixId("75abc"));
+        reject("mixId 超长", BridgeGuard.mixId(repeat('9', 31)));
+        reject("mixId 注入尝试", BridgeGuard.mixId("1 OR 1"));
+        allow("lvId 正常发号形状", BridgeGuard.lvId("lv0123456789abcdef"));
+        reject("lvId 空串", BridgeGuard.lvId(""));
+        reject("lvId 前缀不对", BridgeGuard.lvId("lv0123456789abcde"));   /* 17 位 */
+        reject("lvId 大写 hex", BridgeGuard.lvId("lv0123456789ABCDEF"));
+        reject("lvId 路径穿越", BridgeGuard.lvId("lv../../etc/passwd"));
+        reject("lvId 超长", BridgeGuard.lvId("lv" + repeat('a', 17)));
 
         System.out.println();
         System.out.println(pass + " passed, " + fail + " failed");
@@ -180,3 +250,4 @@ public class BridgeTest {
         ok(name, !pass);
     }
 }
+

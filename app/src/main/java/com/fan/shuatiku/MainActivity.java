@@ -22,6 +22,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import android.app.Activity;
+import android.animation.ValueAnimator;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.ContentValues;
@@ -32,12 +33,18 @@ import android.content.pm.ActivityInfo;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.Rect;
 import android.net.ConnectivityManager;
 import android.net.NetworkInfo;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.SystemClock;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
@@ -49,6 +56,9 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.view.PixelCopy;
+import android.view.animation.Interpolator;
+import android.view.animation.PathInterpolator;
 import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebSettings;
@@ -90,6 +100,12 @@ public class MainActivity extends Activity {
     private volatile boolean dyProfileAsking;
     private File bankDir;
     private Updater updater;
+    /* 换肤扩散：盖在 WebView 上的旧界面位图（见 Bridge.themeWave） */
+    private View waveView;
+    private boolean waveRunning;
+    private volatile boolean wavePendingRun;
+    /** 抓帧轮次：连点时只有最后一轮允许落屏，旧的抓完直接丢 */
+    private int waveGen;
     /** files 目录的静态引用：Bridge 里的静态缓存（抖音播放地址）写盘时要用。 */
     private static File filesRoot;
 
@@ -545,7 +561,7 @@ public class MainActivity extends Activity {
                     /* 只有库内导入有进度卡（读文件/抽文字/存盘）。附件与外部打开都只提示一下，
                        因为这时面板还没打开，硬调 importStage 会去改看不见的元素。 */
                     if (kind == PendingFile.KIND_IMPORT) {
-                        js("window.importStage&&window.importStage(\"read\")");
+                        js("window.importStage&&window.importStage(\"read\",0)");
                     } else if (kind == PendingFile.KIND_CHAT) {
                         js("window.toast&&window.toast(\"正在读取附件…\")");
                     } else {
@@ -561,10 +577,14 @@ public class MainActivity extends Activity {
                         throw new Exception("没有读取这个文件的权限，请重新选择一次该文件");
                     }
                     if (in == null) throw new Exception("打不开这个文件");
+                    /* 能拿到文件大小的话，读文件这一段的进度就是真的读了多少字节；
+                       拿不到（少数内容提供方不给 SIZE）就只报阶段，不报假百分比。 */
+                    final long size = fileSize(uri);
+                    final ImportProgress cb = kind == PendingFile.KIND_IMPORT ? new ImportProgress() : null;
                     String text;
                     try {
-                        if (kind == PendingFile.KIND_IMPORT) js("window.importStage&&window.importStage(\"extract\")");
-                        text = TextExtract.extract(MainActivity.this, in, name);
+                        if (kind == PendingFile.KIND_IMPORT) js("window.importStage&&window.importStage(\"extract\",0)");
+                        text = TextExtract.extract(MainActivity.this, in, name, cb, size);
                     } finally {
                         in.close();
                     }
@@ -592,9 +612,36 @@ public class MainActivity extends Activity {
         }).start();
     }
 
+    /** 内容提供方登记的字节数；查不到就返回 0——宁可不报百分比，也不拿假数字糊进度条。 */
+    private long fileSize(Uri uri) {
+        android.database.Cursor c = null;
+        try {
+            c = getContentResolver().query(uri,
+                    new String[]{android.provider.OpenableColumns.SIZE}, null, null, null);
+            if (c != null && c.moveToFirst()) {
+                int i = c.getColumnIndex(android.provider.OpenableColumns.SIZE);
+                if (i >= 0 && !c.isNull(i)) return c.getLong(i);
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (c != null) try { c.close(); } catch (Exception ignored) { }
+        }
+        return 0;
+    }
+
+    /** 抽正文的进度回传：百分比 + 一句「第 N / M 页」。节流到每 3% 一次，别把 JS 刷爆。 */
+    private final class ImportProgress implements TextExtract.Progress {
+        private int last = -100;
+        @Override public void on(int pct, String note) {
+            if (pct < last + 3 && pct < 100) return;
+            last = pct;
+            js("window.importProgress&&window.importProgress(\"extract\"," + pct + ","
+                    + quote(note == null ? "" : note) + ")");
+        }
+    }
+
     /** 把异常翻成用户能看懂的一句话；认得的类型才翻译，其余保留原文以免丢失线索。 */
-    private static String readable(Exception e) {
-        if (e instanceof TextExtract.Reject) return String.valueOf(e.getMessage());
+    private static String readable(Exception e) {        if (e instanceof TextExtract.Reject) return String.valueOf(e.getMessage());
         if (e instanceof java.io.FileNotFoundException) return "找不到这个文件，可能已被移动或删除";
         String msg = e.getMessage();
         if (msg == null || msg.isEmpty() || msg.startsWith("java.") || msg.contains("content://")) {
@@ -1374,6 +1421,158 @@ public class MainActivity extends Activity {
         return box[0];
     }
 
+    /* ---------------- 换肤扩散：原生位图版 ----------------
+       页面侧原本自己克隆 DOM 当"新界面快照"再逐帧 clip-path。真机（Chrome 80、软件光栅）
+       逐帧量过：单帧 83~217ms，420ms 的波只出 11 帧；换色前还要克隆(10ms)+强制布局(85ms)
+       才起步，整段约 1 秒的走走停停。CSS 层面救不回来（去阴影、铺合成层、外层裁内层都试过），
+       所以把"携带新界面的那层图"换成位图：贴图 + 圆形裁切走 GPU，每帧几毫秒。
+
+       流程：
+       1) 页面点开关 → themeWave()：PixelCopy 抓一帧旧界面（此时画面还不能变）；
+       2) 位图作为盖板贴在 WebView 上，画面静止不变；抓到就回调页面 __themeWaveGo；
+       3) 页面在盖板下面换色（看不见），换完调 themeWaveRun()；
+       4) 原生把盖板挖一个圆洞（洞外仍是旧帧），圆从触点扩到最远角后移除盖板。
+       任何一步失败都回调页面 __themeWaveFail，走"一帧换色 + 扩散描边"的兜底。 */
+    private void startThemeWave(float cssX, float cssY, int durCss) {
+        if (Build.VERSION.SDK_INT < 26 || web == null || isFinishing()) { themeWaveFail(); return; }
+        int w = web.getWidth(), h = web.getHeight();
+        if (w <= 0 || h <= 0) { themeWaveFail(); return; }
+        final ViewGroup root = findViewById(android.R.id.content);
+        if (root == null) { themeWaveFail(); return; }
+        /* 抓帧前先把可能还挂着的盖板撤掉：不撤的话抓到的就是上一层盖板本身，
+           那张图里已经有上一轮的圆，再拿它当"旧界面"就是两套主题拼在一起。
+           撤完等一帧再抓，否则移除还没反映到这一帧的画面里。 */
+        final boolean hadCover = waveView != null;
+        if (hadCover) detachWave(false);
+        final int gen = ++waveGen;
+        final int[] loc = new int[2];
+        web.getLocationInWindow(loc);
+        final Rect src = new Rect(loc[0], loc[1], loc[0] + w, loc[1] + h);
+        Runnable grab = new Runnable() {
+            @Override public void run() {
+                /* 连点会连着发几条请求：只有最后一条算数，旧的直接丢掉（不回调失败，
+                   否则会把新一轮的页面状态也拽去走兜底） */
+                if (gen != waveGen) return;
+                final Bitmap bmp = Bitmap.createBitmap(src.width(), src.height(), Bitmap.Config.ARGB_8888);
+                try {
+                    PixelCopy.request(getWindow(), src, bmp, new PixelCopy.OnPixelCopyFinishedListener() {
+                        @Override public void onPixelCopyFinished(int result) {
+                            if (gen != waveGen) { bmp.recycle(); return; }
+                            if (result != PixelCopy.SUCCESS) { bmp.recycle(); themeWaveFail(); return; }
+                            attachWave(root, bmp, cssX, cssY, durCss);
+                        }
+                    }, new Handler(Looper.getMainLooper()));
+                } catch (Exception e) {
+                    bmp.recycle();
+                    themeWaveFail();
+                }
+            }
+        };
+        if (hadCover) web.postOnAnimationDelayed(grab, 32); else web.postOnAnimation(grab);
+    }
+
+    private void attachWave(ViewGroup root, Bitmap bmp, float cssX, float cssY, int durCss) {
+        detachWave(false);                  /* 上一轮还挂着的先撤掉：两张盖板叠着会各画各的 */
+        float d = getResources().getDisplayMetrics().density;
+        float cx = cssX * d, cy = cssY * d;
+        float maxR = (float) Math.hypot(Math.max(cx, bmp.getWidth() - cx), Math.max(cy, bmp.getHeight() - cy));
+        WaveView v = new WaveView(this, bmp);
+        v.prepare(cx, cy, maxR, Math.max(120, durCss));
+        root.addView(v, new ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                                                   ViewGroup.LayoutParams.MATCH_PARENT));
+        waveView = v;
+        waveRunning = false;
+        wavePendingRun = true;
+        /* 盖板已经生效，页面可以换色了。给它一条时限：页面没回话也会自己开洞，
+           最差的结果是"洞外旧帧 → 洞里也还是旧帧"，只是一次没有变化的波，不会卡死界面。 */
+        js("window.__themeWaveGo&&window.__themeWaveGo()");
+        new Handler(Looper.getMainLooper()).postDelayed(new Runnable() {
+            @Override public void run() { if (!waveRunning && waveView != null) runWaveAnimation(); }
+        }, 260);
+    }
+
+    /** 撤盖板 + 回收它自己的位图。位图是每个盖板各一份，回收谁的由谁负责——
+        早先按字段回收，第二轮开启时会把第一轮还在画的那张回收掉，直接崩在 onDraw。
+        notifyPage=true 才回调页面"波结束了"；开新一波前的例行清理不能调，
+        那条回调是异步的，会晚一步落到页面上，把刚设好的"波进行中"计时抹掉。 */
+    private void detachWave() { detachWave(true); }
+
+    private void detachWave(boolean notifyPage) {
+        WaveView v = (WaveView) waveView;
+        waveView = null;
+        waveRunning = false;
+        wavePendingRun = false;
+        if (v == null) return;
+        if (v.getParent() instanceof ViewGroup) ((ViewGroup) v.getParent()).removeView(v);
+        v.release();
+        /* 告诉页面波结束了：它据此放开"波期间不抓帧"，下一次点按才重新抓一帧干净的旧界面 */
+        if (notifyPage) js("window.__themeWaveDone&&window.__themeWaveDone()");
+    }
+
+    private void runWaveAnimation() {
+        if (waveRunning || !(waveView instanceof WaveView)) return;
+        waveRunning = true;
+        wavePendingRun = false;
+        final WaveView wv = (WaveView) waveView;
+        ValueAnimator a = ValueAnimator.ofFloat(0f, 1f);
+        a.setDuration(wv.dur);
+        /* 和页面那条路同一条曲线：cubic-bezier(.4, 0, .2, 1) */
+        Interpolator ease = new PathInterpolator(0.4f, 0f, 0.2f, 1f);
+        a.setInterpolator(ease);
+        a.addUpdateListener(new ValueAnimator.AnimatorUpdateListener() {
+            @Override public void onAnimationUpdate(ValueAnimator anim) {
+                wv.setProgress((Float) anim.getAnimatedValue());
+            }
+        });
+        a.addListener(new android.animation.AnimatorListenerAdapter() {
+            @Override public void onAnimationEnd(android.animation.Animator animation) {
+                if (waveView == wv) {
+                    detachWave();
+                } else {
+                    if (wv.getParent() instanceof ViewGroup) ((ViewGroup) wv.getParent()).removeView(wv);
+                    wv.release();
+                }
+            }
+        });
+        a.start();
+    }
+
+    /** 抓不到帧：撤掉盖板，让页面自己走兜底。 */
+    private void themeWaveFail() {
+        detachWave();
+        js("window.__themeWaveFail&&window.__themeWaveFail()");
+    }
+
+    /** 盖板：整屏贴旧界面，圆洞之外保留，洞里露出下面已经换好色的真界面。 */
+    private static class WaveView extends View {
+        private final Bitmap bmp;
+        private final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+        private final Path hole = new Path();
+        private float cx, cy, maxR;
+        private float progress = -1f;
+        int dur = 420;
+
+        WaveView(Context c, Bitmap b) { super(c); bmp = b; setClickable(false); setFocusable(false); }
+
+        void prepare(float x, float y, float r, int durMs) { cx = x; cy = y; maxR = r; dur = durMs; }
+
+        void setProgress(float p) { progress = p; invalidate(); }
+
+        void release() { if (!bmp.isRecycled()) bmp.recycle(); }
+
+        @Override protected void onDraw(Canvas canvas) {
+            if (bmp.isRecycled()) return;
+            float r = progress < 0f ? 0f : maxR * progress;
+            if (r <= 0.5f) { canvas.drawBitmap(bmp, 0, 0, paint); return; }
+            hole.reset();
+            hole.addCircle(cx, cy, r, Path.Direction.CW);
+            int sc = canvas.save();
+            if (Build.VERSION.SDK_INT >= 26) canvas.clipOutPath(hole);
+            canvas.drawBitmap(bmp, 0, 0, paint);
+            canvas.restoreToCount(sc);
+        }
+    }
+
     private class Bridge {
 
         /** 字幕引擎回 JS 的出口：统一回主线程执行，识别线程不直接碰 WebView。 */
@@ -1494,6 +1693,21 @@ public class MainActivity extends Activity {
             /* 交给前台服务：退后台/熄屏继续下，通知栏有进度，进程被杀也能续 */
             AsrModelService.start(getApplicationContext(), id);
         }
+
+        /**
+         * 上游更新：先删本地模型包再整包重下。
+         *
+         * <p>上游发新包时会删掉旧包，本地这份既不能续传也没法回滚，
+         * 所以只能是「删干净 → 按新清单重下」，删和下载都挂在同一个前台服务里。
+         */
+        @JavascriptInterface
+        public void asrModelUpgrade(final String id) {
+            AsrModelService.start(getApplicationContext(), id, true);
+        }
+
+        /** 上游模型 / 框架的版本状态（给更新页和字幕设置读）。 */
+        @JavascriptInterface
+        public String asrUpstream() { return AsrModels.upstreamJson(getApplicationContext()); }
 
         @JavascriptInterface
         public void asrModelSelect(final String id) {
@@ -3502,6 +3716,34 @@ public class MainActivity extends Activity {
             /* 只多存一份：底色本身 applyBarAppearance 里已经在 UI 线程上设过了。
                这份存的目的是下次冷启动——首帧之前 WebView 得知道用哪套纸色。 */
             getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(PREF_LIGHT, light).apply();
+        }
+
+        /* ============ 换肤扩散（原生位图版） ============
+           页面自己克隆一份 DOM 当"新界面快照"再逐帧裁切，在 Chrome 80 的软件光栅下
+           实测单帧 83~217ms（420ms 的波只出 11 帧）。所以这一段挪到原生：
+           1) themeWave()：PixelCopy 抓一帧**旧**界面盖在 WebView 上（画面不变）；
+           2) 页面在盖板下面换色，换完调 themeWaveRun()；
+           3) 原生用一个位图挖洞（clipOutPath，圆外保留旧帧）把新界面放出来 ——
+              每帧只是贴一张纹理 + 一个圆形裁切，走 GPU。
+           抓帧失败（<API26、窗口不可读等）就回调页面走兜底：一帧换色 + 一圈描边。 */
+        @JavascriptInterface
+        public void themeWave(final float cssX, final float cssY, final int durCss) {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    try { startThemeWave(cssX, cssY, durCss); }
+                    catch (Exception e) { themeWaveFail(); }
+                }
+            });
+        }
+
+        /** 页面换完色了：可以开始挖洞。 */
+        @JavascriptInterface
+        public void themeWaveRun() {
+            runOnUiThread(new Runnable() {
+                @Override public void run() {
+                    if (waveView != null && !waveRunning && wavePendingRun) runWaveAnimation();
+                }
+            });
         }
 
         /** OpenUI 卡片上的按钮点了：P0 只留痕，不猜业务语义；动作路由留到 P1。

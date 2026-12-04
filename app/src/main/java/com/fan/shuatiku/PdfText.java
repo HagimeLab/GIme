@@ -34,6 +34,15 @@ public final class PdfText {
     }
 
     static String extract(Context ctx, File file) throws IOException {
+        return extract(ctx, file, null);
+    }
+
+    /** 按页回传进度：PDF 抽取是这里最慢的一步，页数已知，进度就该是真实的。 */
+    interface Pages {
+        void on(int done, int total);
+    }
+
+    static String extract(Context ctx, File file, Pages cb) throws IOException {
         init(ctx);
         PDDocument doc;
         try {
@@ -68,6 +77,8 @@ public final class PdfText {
                     stripper.setStartPage(p);
                     stripper.setEndPage(p);
                     all.append(PdfTidy.dropPageFooter(stripper.getText(doc), p));
+                    /* 每 5 页回一次，够细了；每页都回会把 JS 调用刷成噪音 */
+                    if (cb != null && (p % 5 == 0 || p == pages)) cb.on(p, pages);
                 }
                 text = all.toString();
             } catch (NoClassDefFoundError e) {

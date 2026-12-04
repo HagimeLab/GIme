@@ -285,6 +285,35 @@ public class DeepSeekClientTest {
         eq("没有 user 时整段返回", 1, DeepSeekClient.latestTurn(noUser).length());
         eq("空消息返回空", 0, DeepSeekClient.latestTurn(new JSONArray()).length());
 
+        /* 复用会话且规则没变：只丢第一条固定规则，可变 system 仍要带上 */
+        JSONArray vars = new JSONArray();
+        vars.put(new JSONObject().put("role", "system").put("content", "固定规则"));
+        vars.put(new JSONObject().put("role", "system").put("content", "当前题目：甲题"));
+        vars.put(new JSONObject().put("role", "user").put("content", "这题怎么解"));
+        JSONArray noRules = DeepSeekClient.latestTurn(vars, true);
+        eq("去掉固定规则后剩 2 条", 2, noRules.length());
+        ok("第一条固定规则被丢掉", !noRules.toString().contains("固定规则"), noRules.toString());
+        ok("可变 system 仍保留", noRules.toString().contains("当前题目：甲题"), noRules.toString());
+        eq("不丢规则时仍是 3 条", 3, DeepSeekClient.latestTurn(vars, false).length());
+
+        /* rulesHash：只认固定规则 + 工具定义，不受本轮用户话术影响 */
+        String hBase = DeepSeekClient.rulesHash(full, tools);
+        JSONArray sameRules = new JSONArray();
+        sameRules.put(new JSONObject().put("role", "system").put("content", "系统提示"));
+        sameRules.put(new JSONObject().put("role", "user").put("content", "换一个问题"));
+        eq("只改用户消息，指纹不变", hBase, DeepSeekClient.rulesHash(sameRules, tools));
+        JSONArray ruleChanged = new JSONArray();
+        ruleChanged.put(new JSONObject().put("role", "system").put("content", "系统提示 v2"));
+        ruleChanged.put(new JSONObject().put("role", "user").put("content", "第二问"));
+        ok("固定规则变了，指纹要变",
+           !hBase.equals(DeepSeekClient.rulesHash(ruleChanged, tools)));
+        JSONArray toolsChanged = new JSONArray(tools.toString());
+        toolsChanged.put(new JSONObject().put("type", "function").put("function",
+                new JSONObject().put("name", "extra_tool")));
+        ok("工具定义变了，指纹要变",
+           !hBase.equals(DeepSeekClient.rulesHash(full, toolsChanged)));
+        eq("同一份输入指纹稳定", hBase, DeepSeekClient.rulesHash(full, tools));
+
         // ── 客户端指纹头：语言/时区取设备，不写死 UTC+8 ──
         eq("中文环境的语言标识", "zh_CN",
            DeepSeekWeb.localeTag(java.util.Locale.SIMPLIFIED_CHINESE));

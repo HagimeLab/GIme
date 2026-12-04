@@ -99,6 +99,49 @@ const run = await evalJs(`
 console.log("\n[I-02] 运行中分享");
 ok("运行前自定义题库数可读", typeof run.before === "number", String(run.before));
 
+/* I-03：分享进来的文件不再「解析完就落盘」，而是先进「识别结果」预览，
+   由人勾选 + 选存法之后才写盘。这一步只验「停在预览」，不落任何题库。 */
+await evalJs(`
+  try { closeTop(); } catch (e) {}
+  importPending = null;
+  bankBefore = BANK.subjects.length;
+  qsBefore = BANK.questions.length;
+  runImport("preview-smoke.md", "1、预览契约的题干（　）。\\nA、甲\\nB、乙\\n答案：A");
+  return 1;
+`);
+/* 解析是分片跑的：等预览真的画出来再取快照（最多等 5s） */
+let stage = null;
+for (let i = 0; i < 50; i++) {
+  stage = await evalJs(`
+    var sh = document.getElementById("sheet3");
+    return {
+      before: bankBefore, qs0: qsBefore,
+      on: sh.classList.contains("on"),
+      text: sh.textContent.slice(0, 200),
+      pending: !!importPending,
+      rows: importPending ? importPending.ok.length : -1,
+      subs: BANK.subjects.length,
+      qn: BANK.questions.length
+    };
+  `);
+  if (stage && stage.on && stage.text.indexOf("识别结果") >= 0) break;
+  await new Promise((r) => setTimeout(r, 100));
+}
+console.log("\n[I-03] 分享 → 先给预览，不落盘");
+ok("停在预览页（sheet3 开着且写着「识别结果」）",
+   stage.on === true && stage.text.indexOf("识别结果") >= 0, stage.text.slice(0, 60));
+ok("待导入队列已就绪（勾选状态和题数在 importPending 里）", stage.pending === true && stage.rows === 1, String(stage.rows));
+ok("预览阶段一个题库、一道题都没写进 BANK", stage.subs === stage.before && stage.qn === stage.qs0,
+   JSON.stringify({ subs: stage.subs + "/" + stage.before, qn: stage.qn + "/" + stage.qs0 }));
+
+const closed = await evalJs(`
+  closeImport();
+  return { on: document.getElementById("sheet3").classList.contains("on"),
+           subs: BANK.subjects.length, qn: BANK.questions.length };
+`);
+ok("关掉预览后仍然没落盘，也不留 importPending 造成的脏题库", closed.subs === stage.before && closed.qn === stage.qs0,
+   JSON.stringify(closed));
+
 console.log("\n" + "=".repeat(46));
 cdp.close();
 if (fails.length) { console.log("失败 " + fails.length + " 项"); fails.forEach(f => console.log("  - " + f)); process.exit(1); }

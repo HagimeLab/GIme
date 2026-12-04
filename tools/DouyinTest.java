@@ -48,6 +48,25 @@ public final class DouyinTest {
         ok("collects title", fs.getJSONObject(0).getString("title").equals("学习"));
         ok("collects count", fs.getJSONObject(0).getInt("count") == 12);
 
+        /* ---- 收藏的合集解析（mix_infos；集数只认 episode 字段，收藏数/播放量不算集数） ---- */
+        String mixesRaw = "{\"status_code\":0,\"has_more\":0,\"cursor\":0,\"mix_infos\":["
+                + "{\"mix_id\":\"7500000000000000001\",\"mix_name\":\"高数冲刺\","
+                + "\"cover_url\":{\"url_list\":[\"http://p3.douyinpic.com/mix.jpeg\"]},"
+                + "\"author\":{\"nickname\":\"UP主B\"},"
+                + "\"statis\":{\"updated_to_episode\":30,\"total_episodes\":18}},"
+                + "{\"mix_id\":\"7500000000000000002\",\"mix_name\":\"英语听力\","
+                + "\"statis\":{\"collect_vv\":7,\"play_vv\":9999}}]}";
+        JSONObject mixes = DouyinWeb.mixesOf(DouyinWeb.dataOf(mixesRaw));
+        JSONArray ms = mixes.getJSONArray("mixes");
+        ok("mix size", ms.length() == 2);
+        ok("mix id", ms.getJSONObject(0).getString("id").equals("7500000000000000001"));
+        ok("mix title", ms.getJSONObject(0).getString("title").equals("高数冲刺"));
+        ok("mix count prefers updated_to_episode", ms.getJSONObject(0).getInt("count") == 30);
+        ok("mix count ignores collect_vv/play_vv", ms.getJSONObject(1).getInt("count") == 0);
+        ok("mix upper", ms.getJSONObject(0).getString("upper").equals("UP主B"));
+        ok("mix cover https", ms.getJSONObject(0).getString("cover").startsWith("https://"));
+        ok("mix missing cover = empty", ms.getJSONObject(1).getString("cover").isEmpty());
+
         /* ---- 详情 → 播放地址（去水印） ---- */
         String detailRaw = "{\"status_code\":0,\"aweme_detail\":{\"aweme_id\":\"7300000000000000001\","
                 + "\"desc\":\"第一条\",\"author\":{\"nickname\":\"作者A\"},\"video\":{\"duration\":15500,"
@@ -89,6 +108,9 @@ public final class DouyinTest {
         ok("no a_bogus in url", !cu.contains("a_bogus"));
         ok("detail path", DouyinWeb.detailUrl("7300000000000000001").contains("aweme_id=7300000000000000001"));
         ok("collects video id", DouyinWeb.collectsVideoUrl("7400000000000000001", 0, 10).contains("collects_id=7400000000000000001"));
+        ok("mix list path", DouyinWeb.mixListUrl(0, 20).contains("/aweme/v1/web/mix/listcollection/"));
+        ok("mix aweme path", DouyinWeb.mixAwemeUrl("7500000000000000001", 0, 20).contains("/aweme/v1/web/mix/aweme/"));
+        ok("mix aweme param", DouyinWeb.mixAwemeUrl("7500000000000000001", 0, 20).contains("mix_id=7500000000000000001"));
 
         /* ---- 去水印边界 ---- */
         ok("dewm query", DouyinWeb.deWatermark("https://x/aweme/v1/playwm?a=1").equals("https://x/aweme/v1/play?a=1"));

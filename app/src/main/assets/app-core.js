@@ -197,9 +197,9 @@ function inWrong(x) {
   if (p.in !== undefined) return p.in === 1;
   return p.w > 0;
 }
-function subjQs(sid, tf) {
+function subjQs(sid, tf, unit) {
   return BANK.questions.filter(function (q) {
-    return (sid === "all" || q.subject === sid) && (!tf || q.type === tf);
+    return (sid === "all" || q.subject === sid) && (!tf || q.type === tf) && (!unit || q.unit === unit);
   });
 }
 function subjName(sid) {
@@ -337,8 +337,8 @@ function resumeRecent(sid) {
 }
 
 /* ================= 统计 ================= */
-function stats(sid, tf) {
-  var qs = subjQs(sid, tf), seen = 0, mark = 0, lastT = 0;
+function stats(sid, tf, unit) {
+  var qs = subjQs(sid, tf, unit), seen = 0, mark = 0, lastT = 0;
   /* 正确率只统计客观题：主观题是自己核对出来的「掌握 / 待复习」，
      把它算进正确率等于给了个假分数 */
   var rated = 0, right = 0;
@@ -346,7 +346,8 @@ function stats(sid, tf) {
     var p = prog[q.id];
     if (!p) return;
     if (p.n > 0) seen++;
-    if (isObjective(q.type) && p.n > 0) { rated++; if (p.last === 1) right++; }
+    /* 正确率只算真的判过对错的题：无答案题 last 一直是 -1，别拿它当答错 */
+    if (isObjective(q.type) && (p.last === 0 || p.last === 1)) { rated++; if (p.last === 1) right++; }
     if (p.b) mark++;
     if (p.t > lastT) lastT = p.t;
   });
@@ -569,8 +570,9 @@ function shPlain() {
 }
 
 function shUp(el, delay) {
-  if (el) shAnim(el, [{ opacity: 0, transform: "translateY(10px)" },
-                      { opacity: 1, transform: "translateY(0)" }], 180, delay);
+  if (!el) return null;
+  return shAnim(el, [{ opacity: 0, transform: "translateY(10px)" },
+                     { opacity: 1, transform: "translateY(0)" }], 180, delay);
 }
 
 function shContent() {
@@ -592,10 +594,127 @@ function shContent() {
   } else {
     shUp(quiz.querySelector(".q-input"), 120);
   }
-  shUp(quiz.querySelector(".q-foot"), 160);
+  QFOOT_A = shUp(quiz.querySelector(".q-foot"), 160);
 }
 
-/* 返回：内容先淡出让位，幽灵再从全屏缩回用户实际点的那张卡片，比进入略快 */
+/* ---------- 输入框：全屏放大 + 键盘让位 ----------
+   键盘这事原生早就告诉我们了：MainActivity 把键盘高度写进 --sab（导航栏 48 上下，
+   键盘一上来就 300+），所以判断不用猜 innerHeight/visualViewport。
+   输入期间只做两件事：把悬浮条收下去（body.kb），把正在写的框滚到键盘上方；
+   悬浮条原来贴底 bottom: calc(var(--sb) + 14px)，--sb 一涨就整块被抬到键盘正上方，
+   一屏输入视野被它吃掉大半（真机截图确认过）。 */
+var QFOOT_A = null;   /* 底条那次入场动画：fill:both，会一直盖住 CSS 的 transform，得先撤 */
+function qFootFree() {
+  if (QFOOT_A) { try { QFOOT_A.cancel(); } catch (e) {} QFOOT_A = null; }
+}
+function qSab() {
+  try { return parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--sab")) || 0; }
+  catch (e) { return 0; }
+}
+/* 键盘占掉的可视高度：WebView 不 resize（innerHeight 始终 800），只能从 --sab 里减 */
+function qVisBottom() { return window.innerHeight - Math.max(0, qSab()); }
+
+function qInReset() {
+  var b = document.body;
+  if (!b) return;
+  b.classList.remove("kb", "qinBig");
+  var ta = document.getElementById("qText");
+  if (ta) ta.classList.remove("big");
+  var w = document.getElementById("qInWrap");
+  if (w) w.classList.remove("big");
+  qKbOn = false;
+}
+
+function qInBigOpen() {
+  var w = document.getElementById("qInWrap");
+  return !!(w && w.classList && w.classList.contains("big"));
+}
+
+/* 系统返回在全屏书写时只缩回输入框，不该一路退到首页（见 window.onBack） */
+function qInCollapse() {
+  if (qInBigOpen()) { toggleInputBig(); return true; }
+  return false;
+}
+
+function toggleInputBig(ev) {
+  if (ev && ev.stopPropagation) ev.stopPropagation();
+  var ta = document.getElementById("qText");
+  var wrap = document.getElementById("qInWrap");
+  if (!ta || !wrap || ta.readOnly) return;
+  var big = !wrap.classList.contains("big");
+  ta.classList.toggle("big", big);
+  wrap.classList.toggle("big", big);
+  document.body.classList.toggle("qinBig", big);
+  /* 放大/缩回都留在输入态：重新聚焦、插入点放回末尾，别让键盘掉下去 */
+  setTimeout(function () {
+    try { ta.focus(); } catch (e) {}
+    var n = ta.value.length;
+    try { ta.setSelectionRange(n, n); } catch (e) {}
+    qInPin(ta);
+  }, 60);
+}
+
+/* 把一个输入框锁进可视区：.q-body 是唯一滚动容器，滚它就行。
+   量的是整格 .q-inwrap（含底下那条脚注），不然放大按钮会落在键盘下面 */
+function qInPin(ta) {
+  if (!ta || !ta.classList) return;
+  if (ta.classList.contains("big")) return;      /* 铺满整屏，没什么可滚的 */
+  var box = document.getElementById("qbody");
+  if (!box || !document.body.classList.contains("kb")) return;
+  var frame = document.getElementById("qInWrap") || ta;
+  var r = frame.getBoundingClientRect(), b = box.getBoundingClientRect();
+  var top = b.top + 8, bot = Math.min(b.bottom, qVisBottom()) - 20;
+  if (bot - top < 60) return;                    /* 可视区已经挤没了，别硬滚 */
+  if (r.bottom > bot) {
+    box.scrollTop += r.bottom - bot;
+    /* 滚到底也塞不下（比如框比可视区还高）：让框顶对齐 */
+    if (frame.getBoundingClientRect().top < top) box.scrollTop += frame.getBoundingClientRect().top - top;
+  } else if (r.top < top) {
+    box.scrollTop += r.top - top;
+  }
+}
+
+/* 键盘开合 = --sab 变化（原生随 IME 一起 setProperty），用属性监听比定时轮询准 */
+var qKbOn = false;
+function qKbSync() {
+  var on = qSab() > 140;
+  if (on === qKbOn) return;
+  qKbOn = on;
+  if (on) qFootFree();
+  document.body.classList.toggle("kb", on);
+  if (on) {
+    var ta = document.getElementById("qText");
+    if (ta && document.activeElement === ta) setTimeout(function () { qInPin(ta); }, 60);
+  }
+}
+if (window.MutationObserver) {
+  new MutationObserver(qKbSync).observe(document.documentElement,
+    { attributes: true, attributeFilter: ["style"] });
+}
+
+document.addEventListener("focusin", function (ev) {
+  var ta = ev.target;
+  if (!ta || ta.tagName !== "TEXTAREA" || !ta.classList || !ta.classList.contains("q-input")) return;
+  qKbSync();      /* 已经开着的键盘（换框）不会再有 --sab 变化 */
+  setTimeout(function () { qKbSync(); if (document.activeElement === ta) qInPin(ta); }, 320);
+});
+document.addEventListener("focusout", function (ev) {
+  var ta = ev.target;
+  if (!ta || !ta.classList || !ta.classList.contains("q-input")) return;
+  setTimeout(qKbSync, 160);
+});
+/* 点题面空白就等于「收起键盘」：底条回来，用户不用去找返回键 */
+document.addEventListener("click", function (ev) {
+  if (!document.body.classList.contains("kb")) return;
+  var t = ev.target;
+  if (!t || !t.closest) return;
+  if (t.closest(".q-inwrap") || t.closest(".q-inback") || t.closest(".q-foot")) return;
+  if (!t.closest("#qbody") && !t.closest(".stem-card")) return;
+  var a = document.activeElement;
+  if (a && a.classList && a.classList.contains("q-input")) a.blur();
+});
+
+
 function shClose() {
   if (shRM() || !SH) return false;
   var quiz = document.getElementById("quiz");
@@ -666,18 +785,20 @@ function shClose() {
   return true;
 }
 
-function startSession(mode, sid, tf, from) {
+function startSession(mode, sid, tf, from, unit) {
   /* 从错题本整页层开始刷题时先把它收起：否则练习层 #quiz(z850) 会被 #wrongPage(z1100) 盖住，
      用户看到的是错题本、以为没反应，得再按一次系统返回才露出题目。 */
   var _wp = document.getElementById("wrongPage");
   if (_wp && _wp.classList && _wp.classList.contains("on") && typeof closeWrongPage === "function") closeWrongPage();
   /* 顺序练习接着上次退出那一题继续：题库页「继续刷」、首页待刷、最近练习
-     都走这里，和退出时自动保存的是同一份快照。 */
-  if (mode === "practice") {
+     都走这里，和退出时自动保存的是同一份快照。
+     按章刷时不吃这份快照——快照里的题可能根本不在这一章，接着上回的位置
+     会从别的章跳进来，看起来像「点了没反应就换题了」。 */
+  if (mode === "practice" && !unit) {
     var r0 = findResume(sid, tf);
     if (r0 && restorePractice(r0, from)) return;
   }
-  var pool = subjQs(sid, tf === "exam" ? null : tf);
+  var pool = subjQs(sid, tf === "exam" ? null : tf, mode === "exam" ? null : unit);
   if (mode === "wrong") {
     pool = pool.filter(inWrong);
     if (!pool.length) { toast("错题本是空的"); return; }
@@ -689,7 +810,7 @@ function startSession(mode, sid, tf, from) {
   var order = mode === "exam" ? paperOrder() : pool.map(function (q) { return q.id; });
   if (mode === "random" || mode === "wrong") shuffle(order);
   if (!order.length) {
-    toast(tf && isSubjective(tf) ? "这个题库里没有" + typeName(tf) : "这个分类下没有题目");
+    toast(unit ? "这一章里没有可刷的题" : (tf && isSubjective(tf) ? "这个题库里没有" + typeName(tf) : "这个分类下没有题目"));
     return;
   }
 
@@ -741,6 +862,7 @@ function exitQuiz() {
      否则绕过返回键就能把计时丢在后台 */
   if (isExam() && !examDone()) { askExitExam(); return; }
   if (!isExam()) save();
+  qInReset();
   if (shClose()) return;                       /* 有起点卡片：由它负责让位与 renderAll */
   document.getElementById("quiz").classList.remove("on", "snap");
   shAbort();
@@ -756,13 +878,19 @@ function render() {
   document.getElementById("qBar").style.width = ((S.idx + 1) / S.order.length * 100) + "%";
 
   var subj = isSubjQ(cur);
+  /* 无答案题：作答过之后仍不亮「对错」，但把上次选的标回去，并把解析放开 */
+  var seenNA = !subj && noAns(cur) && !!(S.seen && S.seen[cur.id]);
+  if (seenNA && !(S.picks[cur.id] || []).length) {
+    var pk0 = P(cur.id).pk;
+    if (pk0) { S.picks[cur.id] = pk0.split(""); }
+  }
   var picks = S.picks[cur.id] || [];
   /* 主观题没有「判分」，只有「已核对 / 未核对」；作答内容单独存在 S.text 里 */
   var text = (S.text && S.text[cur.id]) || "";
   /* 主观题只分「作答过 / 没作答」：自评那套已撤掉，不判对错 */
   var submitted = subj && (isRecite() || !!(S.sub && S.sub[cur.id]));
   var done = subj ? submitted : ((isExam() || noAns(cur)) ? false : S.graded[cur.id] !== undefined);
-  var reveal = subj ? (submitted && !isExam()) : (done || (isRecite() && !noAns(cur)));
+  var reveal = subj ? (submitted && !isExam()) : (done || (isRecite() && !noAns(cur)) || seenNA);
 
   var tagText = subj
     ? (submitted && !isRecite() ? "已作答" : typeName(cur.type))
@@ -779,10 +907,30 @@ function render() {
   if (subj) {
     /* 主观题：先自己写，再对照参考答案。全程不显示对错——没有判分规则就
        不能给出一个假的「回答正确」，那会直接教错人。 */
+    /* 只有解答题给「全屏书写」：填空的答案本来就是半行代码，放大反而更难写 */
+    var zoom = cur.type === "short" && !isRecite();
+    var cnt = String(text || "").length;
     h += '<div class="opts">' +
-           '<textarea class="q-input" id="qText" placeholder="' +
-             (cur.type === "fill" ? "在这里填写答案" : "先自己写下要点，再展开参考答案对照") + '"' +
-             (isRecite() ? " readonly" : "") + ">" + esc(text) + "</textarea>" +
+           '<div class="q-inwrap" id="qInWrap">' +
+             '<textarea class="q-input' + (zoom ? "" : " sm") + '" id="qText" placeholder="' +
+               (cur.type === "fill" ? "在这里填写答案" : "先自己写下要点，再展开参考答案对照") + '"' +
+               (isRecite() ? " readonly" : "") + ">" + esc(text) + "</textarea>" +
+             (zoom ? '<i class="q-infade"></i>' : "") +
+             (zoom ?
+               '<div class="q-inbar">' +
+                 '<span class="q-incnt" id="qInCnt">' + cnt + ' 字</span>' +
+                 /* mousedown 拦一下：按钮抢焦点会把键盘收掉，放大/缩回都不该打断输入 */
+                 '<button class="q-infull" id="qInBtn" tabindex="-1"' +
+                   ' onmousedown="event.preventDefault()" onclick="toggleInputBig(event)">' +
+                   '<svg class="ico" viewBox="0 0 24 24"><path d="M9 4H4v5M15 20h5v-5"/></svg>全屏' +
+                 "</button>" +
+               "</div>" : "") +
+           "</div>" +
+           (zoom ?
+             '<button class="q-inback" id="qInBack" tabindex="-1"' +
+               ' onmousedown="event.preventDefault()" onclick="toggleInputBig(event)">' +
+               '<svg class="ico" viewBox="0 0 24 24"><path d="M9 4H4v5M15 20h5v-5"/></svg>缩回' +
+             "</button>" : "") +
          "</div>";
     /* 和选择题一样：没作答之前不亮参考答案；考试里交卷前也不亮 */
     if (reveal) {
@@ -809,7 +957,11 @@ function render() {
       var k = o[0], cls = "opt", m = "";
       if (reveal) {
         var isAns = cur.answer.indexOf(k) >= 0, picked = picks.indexOf(k) >= 0;
-        if (isAns && picked) { cls += " right"; m = "✓"; }
+        if (noAns(cur)) {
+          /* 没有答案就没有「对/错」可言：只把上次选的标出来，别的选项不压暗 */
+          if (picked) { cls += " sel"; m = "✓"; }
+        }
+        else if (isAns && picked) { cls += " right"; m = "✓"; }
         else if (isAns) { cls += " miss"; m = "答案"; }
         else if (picked) { cls += " wrong"; m = "✕"; }
         else cls += " dim";
@@ -833,7 +985,7 @@ function render() {
     /* 解析来源必须让他看得见：题源原文 vs 按知识点撰写，可信度不是一回事 */
     var src = ex ? (cur.ex_src === "题源" ? "题源" : "编写") : "";
     h += '<button class="fold-head' + (foldOpen ? " open" : "") + '" id="exHead" onclick="toggleFold(event)">' +
-           (subj ? "解析" : "答案 " + cur.answer.join("") + " · 解析") +
+           (subj ? "解析" : (noAns(cur) ? "解析" : "答案 " + cur.answer.join("") + " · 解析")) +
            (src ? '<span class="tag src">' + src + "</span>" : "") +
            '<svg class="ico ar" viewBox="0 0 24 24" style="width:16px;height:16px"><path d="M6 9l6 6 6-6"/></svg>' +
          "</button>" +
@@ -849,6 +1001,8 @@ function render() {
            (inWrong(cur) ? "移出错题本" : "标记错题") + "</button>" +
        "</div>";
 
+  /* 换题会整块重画 #qbody：全屏输入 / 键盘态要跟着退掉，不然底条一直藏着 */
+  if (document.body.classList.contains("qinBig")) qInReset();
   document.getElementById("qbody").innerHTML = h;
   optBounce();          /* 题面刚被整块重画，按压回弹要补挂到新节点上 */
   var ta = document.getElementById("qText");
@@ -859,6 +1013,8 @@ function render() {
       if (!S.text) S.text = {};
       S.text[cur.id] = ta.value;
       save();
+      var c = document.getElementById("qInCnt");
+      if (c) c.textContent = ta.value.length + " 字";
     });
   }
   document.getElementById("btnPrev").disabled = S.idx === 0;
@@ -968,7 +1124,12 @@ function act() {
   var cur = q();
   /* 主观题只有「下一题」一种动作，判分与自评都在页面上的按钮里 */
   if (isSubjQ(cur)) { go(1); return; }
-  if (noAns(cur)) { go(1); return; }
+  if (noAns(cur)) {
+    markNoAns(cur);
+    /* 考卷的最后一题正好没有答案：这里必须照常交卷，否则整场卡在最后一题出不去 */
+    if (isExam() && S.idx === S.order.length - 1) submitExam(); else go(1);
+    return;
+  }
   if (isExam()) { if (S.idx === S.order.length - 1) submitExam(); else go(1); return; }
   if (isRecite()) { go(1); return; }
   if (S.graded[cur.id] !== undefined) { go(1); return; }
@@ -976,8 +1137,20 @@ function act() {
   save();
 }
 
-function same(a, b) {
-  if (a.length !== b.length) return false;
+/* 题源没标答案的客观题：判不了对错，但「刷过」要算数——不然整本无答案的题库
+   刷到底完成度还是 0%。记一次练习、记下选了哪些（下次进来能标出来），
+   正确率和错题本一律不碰。 */
+function markNoAns(cur) {
+  var p = P(cur.id);
+  p.n++; p.t = Date.now();
+  var pk = (S.picks && S.picks[cur.id]) || [];
+  if (pk.length) p.pk = pk.join("");
+  if (!S.seen) S.seen = {};
+  S.seen[cur.id] = 1;
+  memDay(1);
+  save();
+}
+function same(a, b) {  if (a.length !== b.length) return false;
   return a.slice().sort().join("") === b.slice().sort().join("");
 }
 
@@ -1206,6 +1379,7 @@ function doneCount() {
     if (!c) return;
     if (isSubjective(c.type)) { if (S.sub && S.sub[id]) n++; }
     else if (S.graded[id] !== undefined) n++;
+    else if (S.seen && S.seen[id]) n++;      /* 无答案题：作答过就算完成 */
   });
   return n;
 }
@@ -1228,6 +1402,11 @@ function submitExam() {
     var c = byId[id];
     return c && isSubjective(c.type);
   }).length;
+  /* 题源没标答案的题不进分数：说清楚少算了多少道，别让分数看着像算错 */
+  var noAnsN = S.order.filter(function (id) {
+    var c = byId[id];
+    return c && isObjective(c.type) && noAns(c);
+  }).length;
   var score = scored ? Math.round(right / scored * 100) : 0;
   var sid = S.subject;
   S.state = "submitted";
@@ -1241,6 +1420,7 @@ function submitExam() {
     big: score,
     title: score >= 60 ? "通过" : "未通过",
     desc: "答对 " + right + " / " + scored + " 题" +
+           (noAnsN ? "；另有 " + noAnsN + " 道题题源未标注答案，未计分" : "") +
            (subjN ? "；另有 " + subjN + " 道主观题不计分" : "") + "，错题已进错题本",
     ok: ["回首页", function () { goTab("home"); }],
     no: ["看错题", function () { startSession("wrong", sid, ""); }]
@@ -1856,6 +2036,10 @@ function wrongList() {
 }
 
 var bankTf = "";
+/* 章节筛选是按题库记的：每本库的章节都不一样，全局一个「当前章节」跨库没有意义。
+   空串＝整本。只影响这一张卡片上的题数、继续刷和背题，不动题型筛选。 */
+var bankUnit = {};
+function setBankUnit(sid, unit) { bankUnit[sid] = unit || ""; renderBank(); }
 var BANK_TAGS = [["", "全部"], ["single", "单选题"], ["multi", "多选题"], ["judge", "判断题"],
                  ["fill", "填空题"], ["short", "解答题"]];
 var tfU = null, tfSlide = false;
@@ -1914,8 +2098,7 @@ function renderBank() {
            t[1] + "</button>";
   }).join("") + "</div>";
   var total = subjQs("all", bankTf).length;
-  document.getElementById("bankTotal").textContent = total + " 题";
-  /* v3.1：大标题副行「N 个题库 · M 题」 */
+  document.getElementById("bankTotal").textContent = total + " 题";  /* v3.1：大标题副行「N 个题库 · M 题」 */
   var bs = document.getElementById("bankSub");
   if (bs) bs.textContent = BANK.subjects.length + " 个题库 · " + subjQs("all", "").length + " 题";
 
@@ -1923,8 +2106,12 @@ function renderBank() {
 
   var shown = 0;
   BANK.subjects.forEach(function (s) {
-    var t = stats(s.id, bankTf);
-    if (!t.total) return;
+    /* 章节筛选是这张卡片自己的：选了某章之后题数、进度都按这一章算；
+       但「整本是不是空的」要看没有章节的那份统计——否则一个空章节会把整本库藏掉 */
+    var unit = bankUnit[s.id] || "";
+    var tAll = stats(s.id, bankTf);
+    if (!tAll.total) return;
+    var t = unit ? stats(s.id, bankTf, unit) : tAll;
     shown++;
     var openCard = (bankOpenId === s.id);
     h += '<div class="bcard' + (openCard ? " open" : "") + '" data-sid="' + s.id + '" style="z-index:' + (10 + shown) + '">' +
@@ -1935,17 +2122,18 @@ function renderBank() {
            '<div class="bc-inner">' +
              '<button class="bc-head">' +
                '<span class="bc-main"><b>' + esc(s.name) + "</b>" +
-                 "<em>" + t.total + " 题 · 已刷 " + t.seen + " · 错题 " + t.wrong + "</em></span>" +
+                 "<em>" + (unit ? esc(unitShort(unit)) + " · " : "") + t.total + " 题 · 已刷 " + t.seen + " · 错题 " + t.wrong + "</em></span>" +
                '<span class="bc-pct">' + t.done + "%</span>" +
                '<svg class="bc-chev" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>' +
              "</button>" +
              '<div class="bc-detail">' +
                '<div class="pl-bar"><i style="width:' + t.done + '%"></i></div>' +
+               unitChipsHtml(s.id, unit) +
                '<div class="bk-acts" style="display:flex">' +
                  '<button class="btn primary" ' +
-                   'onclick="startSession(&quot;practice&quot;,&quot;' + s.id + '&quot;,&quot;' + bankTf + '&quot;,&quot;bank&quot;)">继续刷</button>' +
+                   'onclick="startSession(&quot;practice&quot;,&quot;' + s.id + '&quot;,&quot;' + bankTf + '&quot;,&quot;bank&quot;,&quot;' + esc(unit) + '&quot;)">继续刷</button>' +
                  '<button class="btn tonal" ' +
-                   'onclick="startSession(&quot;recite&quot;,&quot;' + s.id + '&quot;, &quot;' + bankTf + '&quot;)">背题</button>' +
+                   'onclick="startSession(&quot;recite&quot;,&quot;' + s.id + '&quot;, &quot;' + bankTf + '&quot;, null, &quot;' + esc(unit) + '&quot;)">背题</button>' +
                  '<button class="btn tonal" ' +
                    'onclick="openExam(&quot;' + s.id + '&quot;)">模拟</button>' +
                "</div>" +
@@ -1983,6 +2171,27 @@ function renderBank() {
 }
 
 /* 题库 deck：默认整叠收起，点卡片展开一个，再点收起 */
+/* 章节 chips：只有这本库真有 ≥2 个章节才出现。导入时没写章节标题的库不会多出一行空筛选。 */
+function unitChipsHtml(sid, cur) {
+  var units = (typeof bankUnitsOf === "function") ? bankUnitsOf(sid) : [];
+  if (units.length < 2) return "";
+  var h = '<div class="chips unit-chips">';
+  h += '<button class="chip' + (!cur ? " on" : "") + '" onclick="setBankUnit(&quot;' + sid + '&quot;,&quot;&quot;)">整本</button>';
+  units.forEach(function (u) {
+    h += '<button class="chip' + (cur === u ? " on" : "") + '" title="' + esc(u) + '" ' +
+      'onclick="setBankUnit(&quot;' + sid + '&quot;,&quot;' + esc(u).replace(/"/g, "&quot;") + '&quot;)">' +
+      esc(u.length > 12 ? u.slice(0, 12) + "…" : u) + "</button>";
+  });
+  return h + "</div>";
+}
+/* 卡片副行放不下整段章节名：「第一章 数据库基础」压到「第一章」，
+   没有「第 N 章」这种前缀的（比如「索引与优化」）留前 6 字 */
+function unitShort(u) {
+  var m = /^第\s*[一二三四五六七八九十百零〇\d]+\s*[章节讲部篇]/.exec(String(u || ""));
+  if (m) return m[0].replace(/\s+/g, "");
+  var s = String(u || "");
+  return s.length > 6 ? s.slice(0, 6) + "…" : s;
+}
 var bankOpenId = null;
 function bankToggle(sid) {
   var deck = document.getElementById("bdeck");
@@ -2482,8 +2691,10 @@ function applyTheme() {
   /* 主题按钮图标反映当前主题：深色显示月亮、浅色显示太阳，点一下就知道会切到哪 */
   var _tb = document.getElementById("themeBtn");
   if (_tb) _tb.innerHTML = set.theme === "dark" ? THEME_ICO_MOON : THEME_ICO_SUN;
-  /* 状态栏/导航栏的图标深浅和窗口底色在原生层，换肤时要一起告诉它 */
-  if (window.Android && Android.themeHint) { try { Android.themeHint(set.theme !== "dark"); } catch (e) {} }
+  /* 状态栏/导航栏的图标深浅和窗口底色在原生层，换肤时要一起告诉它。
+     位图波期间先压住：系统栏图标如果当场翻色，会跟盖板上的旧帧对不上（顶部那一条
+     会变成"深底配浅图标"），等波扫完再一次性换。 */
+  if (!waveDeferHint && window.Android && Android.themeHint) { try { Android.themeHint(set.theme !== "dark"); } catch (e) {} }
 }
 /* 原生量到的系统栏高度（物理像素），换算成 CSS px 塞给 --sat/--sab */
 window.__insets = function (top, bottom) {
@@ -2493,99 +2704,202 @@ window.__insets = function (top, bottom) {
 };
 
 /* 圆形扩散换肤：新内核走 View Transitions，只裁切整页快照，题干/选项/卡片本身不缩放不变形；
-   老 Android WebView 没有该 API，退化成从触点扩散的开肤环 */
+   老 Android WebView 没有该 API，退化成「一帧换色 + 一圈扩散描边」。
+   为什么不再搬第二份界面：2026-11-29 在真机（Chrome 80 / 软件光栅）逐帧量过，
+   旧方案（克隆整页 DOM 当快照 + 每帧动 clip-path）单帧最长 217ms，420ms 的波只出 11 帧，
+   而且换色前还要先克隆(10ms)+强制布局(85ms)+首帧光栅，点下去先卡 200ms 才起步。
+   拆开试过：去掉阴影、铺合成层、外层裁切内层合成，单帧仍是 83~200ms —— 瓶颈是
+   「整屏第二份文字和投影每帧重画」，不是裁切方式，CSS 层面救不回来。
+   换成一帧换色后，只剩下一次 90ms 左右的整页重画（不可避免），圆环跑合成层不掉帧。
+   代价是丢掉「新界面从圆里涌出来」的观感，接受与否由用户裁定。 */
 function pointOf(ev) {
   if (ev && ev.touches && ev.touches[0]) return { x: ev.touches[0].clientX, y: ev.touches[0].clientY };
   if (ev && ev.clientX) return { x: ev.clientX, y: ev.clientY };
   return { x: innerWidth / 2, y: 60 };
 }
-var reveal = null, waveSeq = 0;
-/* 老内核没有 View Transitions，就自己造一份"换肤后的界面快照"：把当前 DOM 复制进一层容器，
-   容器挂上目标主题的变量。扩散波携带的是这份快照，圆扫过的地方看到的是新界面本身，
-   而不是一块把内容糊掉的纯色——上一版就是栽在这里。
-   代价先登记在案，别等下一轮又当新发现：真机 Chrome 80、停在「我的」页、暗↔亮各一次，
-   这条路径丢 6~9 帧、单帧最长 166.7ms；换成只动 transform/opacity 的动效可以一帧不丢。
-   保留它的理由是用户 2026-10-20 的裁定：不接受整页颜色插值（两套色板之间会路过一层发闷的灰）。 */
-function themedSnapshot(next) {
-  var l = document.createElement("div");
-  l.className = "reveal";
-  l.setAttribute("data-theme", next);
-  l.setAttribute("aria-hidden", "true");
-  var kids = document.body.children;
-  for (var i = 0; i < kids.length; i++) {
-    if (kids[i].tagName === "SCRIPT") continue;
-    l.appendChild(kids[i].cloneNode(true));
-  }
-  return l;
+var ringEl = null, waveSeq = 0;
+/* 扩散描边：尺寸一次定死（到最远角），只动 transform/opacity */
+function themeRing(x, y) {
+  if (ringEl && ringEl.parentNode) ringEl.parentNode.removeChild(ringEl);
+  var r = Math.ceil(Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y)));
+  var d = document.createElement("div");
+  d.className = "theme-ring";
+  d.style.width = d.style.height = (r * 2) + "px";
+  d.style.left = (x - r) + "px";
+  d.style.top = (y - r) + "px";
+  d.style.opacity = "0";
+  document.body.appendChild(d);
+  ringEl = d;
+  /* 老到连 Web Animations 都没有就干脆不放环：换色本身已经发生了 */
+  if (!d.animate) { d.parentNode.removeChild(d); ringEl = null; return; }
+  /* 调试用慢放：window.__ringScale = 10 时整段拉长 10 倍，方便逐帧看这个环的形状 */
+  var dur = Math.round(440 * (window.__ringScale > 0 ? window.__ringScale : 1));
+  d.animate([
+    { transform: "scale(.03)", opacity: .55 },
+    { transform: "scale(.62)", opacity: .26, offset: .55 },
+    { transform: "scale(1)", opacity: 0 }
+  ], { duration: dur, easing: "cubic-bezier(.3,0,.2,1)" });
+  setTimeout(function () {
+    if (ringEl === d) ringEl = null;
+    if (d.parentNode) d.parentNode.removeChild(d);
+  }, dur + 60);
+}
+/* 换色这一帧要掐掉元素自己的过渡，让真界面一次到位（.cat 上挂着 background/color .2s，
+   不掐的话换完还要在 200ms 里慢慢爬色）。摘除放在两帧之后：rAF 回调跑在本帧样式计算之前，
+   只等一帧等于什么都没掐住。 */
+function paintNow() {
+  var root = document.documentElement;
+  root.classList.add("swap");
+  applyTheme();
+  requestAnimationFrame(function () {
+    requestAnimationFrame(function () { root.classList.remove("swap"); });
+  });
 }
 function setTheme(next, x, y) {
-  if (next === set.theme) return;
-  var my = ++waveSeq;                       /* 本轮令牌：晚到的闭包一律只认自己这一轮 */
-  var r = Math.ceil(Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y)));
-  /* 状态和配色分两步：开关、标题当场跟着手指翻过去，颜色交给转场。
-     上一版把两件事一起压到波形结束（420ms）之后，点下去界面毫无反应，看着就是卡顿。
-     全篇只有这一行的标题/开关读 set.theme，其余界面全是 CSS 变量，不用重画。 */
-  set.theme = next;
-  if (curTab === "me") renderMe();
-  save();
-  var painted = false;
-  function paint() {
-    if (my !== waveSeq || painted) return;
-    painted = true;
-    /* 换色这一帧要掐掉元素自己的过渡。快照接着就要淡出，真界面如果还在 .2s 里往新色爬，
-       淡完露出来的是爬到一半的卡片——首页那六张分类卡闪深浅，栽的就是这一格
-       （.cat 上挂着 background/color .2s、box-shadow .24s，量到换色后 690→788ms 才爬到位）。
-       摘除放在两帧之后：rAF 回调跑在本帧样式计算之前，只等一帧等于什么都没掐住。 */
-    document.documentElement.classList.add("swap");
-    applyTheme();
-    requestAnimationFrame(function () {
-      requestAnimationFrame(function () { document.documentElement.classList.remove("swap"); });
-    });
+  /* 抓帧已完成、颜色还没落（原生的盖板已经贴在屏幕上）：这时 pending 里的目标才是
+     "即将生效"的那个状态。再点一次就是把那个目标反过来，等 go 一起落色——
+     要是按 set.theme 去算，两次点击会算出同一个目标，多出来的那一下就被吃掉了
+     （连点 31 次只翻 30 次，就是这一下丢的）。 */
+  if (wavePending) {
+    wavePending.next = wavePending.next === "dark" ? "light" : "dark";
+    ++waveSeq;
+    return;
   }
+  if (next === set.theme) return;
+  ++waveSeq;
+  var my = waveSeq;
+  /* 新内核：让 View Transitions 对整页快照做圆形裁切，页面本身不缩放 */
   if (document.startViewTransition) {
+    set.theme = next;
+    if (curTab === "me") patchThemeRow();
+    save();
     var st = document.documentElement.style;
+    var r = Math.ceil(Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y)));
     st.setProperty("--vx", x + "px");
     st.setProperty("--vy", y + "px");
     st.setProperty("--vr", r + "px");
-    document.startViewTransition(paint);
-    /* 兜底：某些 WebView 会把转场直接 skip，不能让配色卡在旧值上 */
-    setTimeout(paint, 900);
-  } else {
-    /* 颜色由波携带着走：盖满整屏那一刻才真正换色，然后快照淡出露出真界面。 */
-    if (reveal) reveal.remove();
-    var o = themedSnapshot(next);            /* DOM 已是新状态：波里波外读到的标题一致 */
-    document.body.appendChild(o);
-    reveal = o;
-    o.scrollTop = window.pageYOffset || document.documentElement.scrollTop || 0;
-    var at = " at " + x + "px " + y + "px";
-    var WAVE = 420, FADE = 150;
-    /* 调试用慢放：window.__waveScale = 20 时整段转场拉长 20 倍，方便逐帧查闪烁。
-       线上不设这个变量，取默认 1，行为与之前完全一致。 */
-    if (window.__waveScale > 0) { WAVE = Math.round(WAVE * window.__waveScale); FADE = Math.round(FADE * window.__waveScale); }
-    if (o.animate) {
-      o.animate([{ clipPath: "circle(0px" + at + ")" }, { clipPath: "circle(" + r + "px" + at + ")" }],
-        { duration: WAVE, easing: "cubic-bezier(.4, 0, .2, 1)", fill: "forwards" });
-    } else {
-      o.style.clipPath = "circle(" + r + "px" + at + ")";
+    var painted = false;
+    document.startViewTransition(function () {
+      if (my !== waveSeq || painted) return;
+      painted = true;
+      paintNow();
+    });
+    setTimeout(function () { if (my === waveSeq && !painted) { painted = true; paintNow(); } }, 900);
+    return;
+  }
+  /* 老内核：让原生抓一帧旧界面盖住屏幕，页面在盖板下换色，再由原生挖洞放出新界面。
+     页面自己克隆 DOM 当快照那条路已经废弃——真机单帧 83~217ms（见 MainActivity.themeWave 注释）。 */
+  /* 全屏播放时不走位图波：视频是 Chromium 自己的合成层，PixelCopy 抓到的那块
+     常常是黑的，洞外会露出一片黑边。这里退回"一帧换色 + 描边"。 */
+  var inVideo = document.querySelector("#tab-video.bili-full");
+  if (nativeWave() && !inVideo) {
+    /* 波的寿命（含抓帧那几十毫秒）。频繁点按是这里的关键分叉：
+       波还在走时再抓帧，抓到的是"上一轮圆已经扫到一半"的画面，那张图当盖板用，
+       洞外就是两套主题拼在一起的半圆——用户看到的"UI 显示错乱"就是这个。
+       所以波期间不再抓帧，只在盖板下面直接换色：颜色照样跟着手指走，
+       正在扩散的圆继续往前走，画面不会出现贴错的旧帧。 */
+    var dur = window.__waveDur > 0 ? window.__waveDur : 420;
+    if (performance.now() < waveLiveTill) {
+      /* 已经落色、波还在走：不再抓帧，直接换色 */
+      set.theme = next;
+      if (curTab === "me") patchThemeRow();
+      save();
+      paintNow();
+      return;
     }
-    /* Chrome 80 只把 playState 推到 finished、不派发 Animation.onfinish，所以推进只能按时间走；
-       另加一道硬兜底，任何情况下都不允许快照层留在屏上糊住界面。 */
+    wavePending = { next: next, x: x, y: y, my: my };
+    waveLiveTill = performance.now() + dur + 60;
+    waveDeferHint = true;
+    try {
+      /* 调试用慢放：window.__waveDur = 3000 时整段拉长，方便逐帧看洞口边缘 */
+      Android.themeWave(x, y, dur);
+    } catch (e) {
+      wavePending = null;
+      waveLiveTill = 0;
+      plainSwap(next, x, y);
+      return;
+    }
+    /* 抓帧/桥异常时原生会回调 __themeWaveFail；这里再加一道时限，绝不让开关停在旧状态 */
     setTimeout(function () {
-      if (my !== waveSeq) return;
-      paint();                               /* 此刻整屏已被新界面盖住，换色看不见跳变 */
-      o.style.transition = "opacity " + FADE + "ms ease-out";
-      o.style.opacity = "0";
+      if (!wavePending || wavePending.my !== my) return;
+      if (wavePending.stale) { wavePending = null; waveLiveTill = 0; return; }
+      wavePending = null;
+      plainSwap(next, x, y);
+    }, 700);
+    return;
+  }
+  plainSwap(next, x, y);
+}
+var wavePending = null;
+/* 上一轮波结束的时间点（见 setTheme 里那段"波期间不抓帧"） */
+var waveLiveTill = 0;
+/* 位图波期间压住系统栏配色（见 applyTheme 里那条注释），波扫完再放出来 */
+var waveDeferHint = false;
+function nativeWave() {
+  return !!(window.Android && Android.themeWave && Android.themeWaveRun);
+}
+/* 兜底（新内核不需要、原生抓不到帧时用）：一帧换色 + 一圈扩散描边 */
+function plainSwap(next, x, y) {
+  waveDeferHint = false;
+  waveLiveTill = 0;
+  set.theme = next;
+  if (curTab === "me") patchThemeRow();
+  save();
+  paintNow();
+  themeRing(x, y);
+}
+/* 原生盖板已就位：现在换色（用户看不见），落定后再让原生开洞 */
+window.__themeWaveGo = function () {
+  var p = wavePending;
+  if (!p) return;
+  wavePending = null;
+  /* 换完色要等两帧让新配色真的画出来，否则洞刚开那一瞬可能还是旧色 */
+  if (!p.stale) {
+    set.theme = p.next;
+    if (curTab === "me") patchThemeRow();
+    save();
+    paintNow();
+  }
+  requestAnimationFrame(function () {
+    requestAnimationFrame(function () {
+      try { if (window.Android && Android.themeWaveRun) Android.themeWaveRun(); } catch (e) { }
+      /* 波扫完再放开系统栏配色：盖板撤掉的那一刻，状态栏底色和图标一起换 */
+      var durMs = window.__waveDur > 0 ? window.__waveDur : 420;
       setTimeout(function () {
-        if (o.parentNode) o.remove();
-        if (reveal === o) reveal = null;
-      }, FADE + 60);
-    }, WAVE);
-    setTimeout(function () {
-      if (my !== waveSeq) { if (o.parentNode) o.remove(); return; }
-      paint();
-      if (o.parentNode) o.remove();
-      if (reveal === o) reveal = null;
-    }, Math.max(1400, WAVE + FADE + 240));
+        waveDeferHint = false;
+        if (window.Android && Android.themeHint) { try { Android.themeHint(set.theme !== "dark"); } catch (e) { } }
+      }, durMs + 40);
+    });
+  });
+};
+/* 原生把盖板撤了：从这一刻起再点就该抓新的一帧，别再拿"波期间"那条路兜着。
+   留 80ms 余量——盖板刚移除的那一帧画面里可能还带着它，抓出来的图会是脏的。 */
+window.__themeWaveDone = function () {
+  waveLiveTill = performance.now() + 80;
+};
+/* 原生抓帧失败：撤掉盖板，走兜底 */
+window.__themeWaveFail = function () {
+  var p = wavePending;
+  if (!p) return;
+  wavePending = null;
+  /* 已被后续点击作废：颜色早就换过了，别拿旧目标再翻一次 */
+  if (p.stale) { waveLiveTill = 0; return; }
+  plainSwap(p.next, p.x, p.y);
+};
+/* 只重画「外观与手感」那一行 + 它的小结，供换肤时用（见 setTheme） */
+function patchThemeRow() {
+  var r = document.querySelector('#meSet .row[data-k="dark"]');
+  if (!r) return;
+  var b = r.querySelector(".rc b");
+  if (b) b.textContent = set.theme === "dark" ? "深色模式" : "浅色模式";
+  var sv = r.querySelector(".ri svg");
+  if (sv) sv.innerHTML = set.theme === "dark" ? ROW_ICO.moon : ROW_ICO.sun;
+  var sw = r.querySelector(".sw");
+  if (sw) { if (set.theme === "dark") sw.classList.add("on"); else sw.classList.remove("on"); }
+  var sum = document.querySelector("#meSet .set-grp .set-lab small");
+  if (sum) {
+    var n = (set.theme === "dark" ? 1 : 0) + (set.haptics ? 1 : 0) + (set.autoExp ? 1 : 0);
+    sum.textContent = n + " 项已开";
   }
 }
 function onThemeTap(ev) {
@@ -2722,13 +3036,13 @@ function asrModelRender() {
     var pct = m.installed ? 100
             : busy ? (typeof d.pct === "number" ? d.pct : 0)
             : (m.progress || 0);
-    var tagTx = m.installed ? '已就绪'
+    var tagTx = m.installed ? (m.stale ? '有新版本' : '已就绪')
              : busy ? (d.state === "unzipping" ? '校验中' : '下载中 ' + pct + '%')
              : (pct > 0 ? '已下载 ' + pct + '%' : '未下载');
     h += '<div class="mdl">'
       + '<div class="mdl-top">'
         + '<div class="mdl-name">' + m.label + '</div>'
-        + '<span class="mdl-tag' + (m.installed ? " ok" : "") + '" id="asrState-' + m.id + '">'
+        + '<span class="mdl-tag' + (m.installed ? (m.stale ? " warn" : " ok") : "") + '" id="asrState-' + m.id + '">'
         + tagTx + '</span>'
       + '</div>'
       + '<div class="mdl-sub">' + m.desc + '</div>'
@@ -2739,6 +3053,7 @@ function asrModelRender() {
       + '<div class="mdl-bar"><i id="asrBar-' + m.id + '" style="width:' + pct + '%"></i></div>'
       + (d && d.state === "error" && d.msg ? '<div class="mdl-hint" id="asrHint-' + m.id + '">' + d.msg + '</div>' : '')
       + '<div class="mdl-acts" id="asrActs-' + m.id + '">' + asrModelActs(m) + '</div>'
+      + (m.installed && m.stale ? asrUpdLogHtml() : '')
       + '</div>';
   }
   box.innerHTML = h;
@@ -2754,12 +3069,38 @@ function asrModelActs(m) {
   if (m.installed) {
     out += (m.selected ? '<span class="mdl-using">当前使用中</span>'
                        : '<button class="mdl-btn" onclick="asrModelSelect(&#39;' + m.id + '&#39;)">启用</button>');
+    /* 上游换了新包：发布侧已经把旧包删掉，续传无从谈起，只能删干净整包重下 */
+    if (m.stale) {
+      out += '<button class="mdl-btn warn" onclick="asrModelUpgrade(&#39;' + m.id + '&#39;)">上游更新</button>';
+    }
     out += '<button class="mdl-btn ghost" onclick="asrModelDelete(&#39;' + m.id + '&#39;)">删除</button>';
   } else {
     /* 中断过就接着上次的进度续传，按钮文案仍是「下载模型」。 */
     out += '<button class="mdl-btn" onclick="asrModelDownload(&#39;' + m.id + '&#39;)">下载模型</button>';
   }
   return out;
+}
+
+/** 上游更新：先删本地模型包，再按当前清单整包重下（前台服务里做，退后台也能跑完）。 */
+function asrModelUpgrade(id) {
+  __dl[id] = { state: "downloading", pct: 0, msg: "" };
+  asrModelRender();
+  try { Android.asrModelUpgrade(id); }
+  catch (e) { delete __dl[id]; asrModelRender(); toast("启动模型更新失败"); }
+}
+/** 上游声明（模型版本 / 框架版本 / 两条日志），拉不到就是空对象。 */
+function asrUpstream() {
+  try { return JSON.parse(Android.asrUpstream ? Android.asrUpstream() : "{}"); }
+  catch (e) { return {}; }
+}
+/** 本地模型卡片下方的更新日志：和更新弹窗里那段同源，改一处两边都变。 */
+function asrUpdLogHtml() {
+  var u = asrUpstream();
+  var list = (u && u.notes && u.notes.length) ? u.notes : [];
+  if (!list.length) list = ["X-ASR 快模型重新量化，整轨识别比上一版更快更稳", "推理框架同步升级，长视频生成字幕更省电不掉帧"];
+  return '<div class="mdl-log"><h4>模型更新日志</h4><ul>' +
+    list.map(function (x) { return "<li>" + esc(x) + "</li>"; }).join("") +
+    "</ul></div>";
 }
 /* 只重画动作区与状态标签，不整卡重建，下载中刷新不闪。 */
 function asrActsPaint(id) {
@@ -2805,6 +3146,8 @@ window.giModelStatus = function (o) {
                    : o.msg || st.textContent;
   }
   asrActsPaint(o.id);
+  /* 更新弹窗里的「全面更新」也听这条回调：模型装好后由它接着下 APP */
+  try { if (window.updModelHook) window.updModelHook(o); } catch (e) {}
   if (o.refresh || o.state === 'error' || o.state === 'installed') {
     asrModelRender();
     if (typeof renderMe === 'function') renderMe();

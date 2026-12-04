@@ -19,12 +19,22 @@ final class XasrNative {
 
     private XasrNative() { }
 
-    /** 加载 Rust 库与 ORT。失败时返回原因，成功后返回 null。 */
+    /**
+     * 加载 Rust 库与 ORT。失败时返回原因，成功后返回 null。
+     *
+     * <p><b>可重试</b>：只有成功才置 {@code sLoaded = true}；失败只记录原因，下次调用会重新尝试
+     * （适用于「先启动、后补 .so / 修权限 / 换 nativeLibraryDir」）。注意 ORT 环境在原生侧是
+     * 进程级 {@code Once}：.so 已加载但 ORT 初始化失败时，进程内重试仍会失败，需要重启进程。
+     */
     static synchronized String ensureLoaded(Context ctx) {
         if (sLoaded) return null;
-        if (sLoadError != null) return sLoadError;
         try {
             System.loadLibrary("xasr_jni");
+        } catch (Throwable t) {
+            sLoadError = "加载 libxasr_jni 失败: " + t;
+            return sLoadError;
+        }
+        try {
             /* extractNativeLibs=false 时 nativeLibraryDir 可能为空目录，
                此时退回库名让动态加载器从 APK 内解析。 */
             String abs = ctx.getApplicationInfo().nativeLibraryDir + "/libonnxruntime.so";
@@ -34,16 +44,22 @@ final class XasrNative {
                 sLoadError = "ORT 初始化失败: " + r;
                 return sLoadError;
             }
-            sLoaded = true;
-            return null;
         } catch (Throwable t) {
-            sLoadError = "加载 libxasr_jni 失败: " + t;
+            sLoadError = "ORT 初始化异常: " + t;
             return sLoadError;
         }
+        sLoaded = true;
+        sLoadError = null;
+        return null;
     }
 
     static boolean available() {
         return sLoaded;
+    }
+
+    /** 最近一次 {@link #ensureLoaded} 的失败原因；成功或从未加载过时为 null。 */
+    static String lastLoadError() {
+        return sLoadError;
     }
 
     /* ---- 复用会话：长视频按 10 分钟分段，每段都 create/destroy 会白付一次加载

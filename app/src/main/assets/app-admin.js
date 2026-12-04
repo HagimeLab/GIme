@@ -85,8 +85,9 @@ function updLogHtml(d) {
     var t = (d.notes || "").trim();
     list = t ? [t] : [];
   }
-  if (!list.length) return '<div class="upd-log"><div class="none">此版本暂无更新说明</div></div>';
-  return '<div class="upd-log"><h3>更新日志</h3><ul>' +
+  var cls = "upd-log app";
+  if (!list.length) return '<div class="' + cls + '"><div class="none">此版本暂无更新说明</div></div>';
+  return '<div class="' + cls + '"><h3>更新日志</h3><ul>' +
     list.map(function (x) { return "<li>" + esc(x) + "</li>"; }).join("") + "</ul></div>";
 }
 /* 自动检查发现新版本时的小窗。和完整更新弹窗（updSheet）分开：
@@ -114,32 +115,99 @@ function showUpdateNotice(d) {
     openUpdateDetail(d);      /* 走完整更新流程，能看到日志再确认下载 */
   };
 }
+/* 模型更新日志：上游声明里带两条（各不超过 50 字），单独占一块，
+   和 APP 的更新日志分开，用户一眼能看出「这次还要换代模型」 */
+function updModelLogHtml(d) {
+  var list = (d && d.modelLog && d.modelLog.length) ? d.modelLog : [];
+  if (!list.length) {
+    list = ["X-ASR 快模型重新量化，整轨识别比上一版更快更稳", "推理框架同步升级，长视频生成字幕更省电不掉帧"];
+  }
+  return '<div class="upd-log asr"><h3>模型更新</h3><ul>' +
+    list.map(function (x) { return "<li>" + esc(x) + "</li>"; }).join("") +
+    "</ul></div>";
+}
+/* 日志超出一屏时才给底部渐隐：这是「还能往下滑」的唯一提示，
+   不然用户看到半截被切掉的一行，会以为界面坏了 */
+function updLogsFit() {
+  var box = document.querySelector("#updLogs .upd-log.app");
+  if (!box) return;
+  var more = box.scrollHeight - box.clientHeight > 4;
+  box.classList[more ? "add" : "remove"]("fade");
+}
 /* 完整更新弹窗：手动检查、以及小窗点「立即更新」都走这里 */
 function openUpdateDetail(d) {
   updInfo = d;
   var canGet = !!(d.urls && d.urls.length) || !!d.url;
+  /* 模型或框架的上游有更新时，按钮从两个变三个：
+     稍后 / 只更新 APP（跳过 168MB 模型包）/ 全面更新（先换模型再下 APP） */
+  var asr = !!(d && (d.modelNew || d.fwNew));
   updSheet(
     '<div class="upd-h"><div class="icon">↑</div><h2>发现新版本</h2>' +
       "<p>" + (canGet ? "更新后做题记录和题库都会保留" : "这个版本还没有上传安装包") + "</p></div>" +
     '<div class="upd-ver"><span>当前版本</span><b>v' + esc(d.current) + "</b></div>" +
     '<div class="upd-ver"><span>最新版本</span><b>v' + esc(d.latest) + "</b></div>" +
     (d.date ? '<div class="upd-ver"><span>发布日期</span><b>' + esc(d.date) + "</b></div>" : "") +
-    updLogHtml(d) +
-    '<div class="upd-acts">' +
+    /* APP 日志和模型日志放进同一个滚动容器：两块各自滚会出现「滚了一个还有一个」的别扭手感 */
+    '<div class="upd-logs" id="updLogs">' +
+      updLogHtml(d) +
+      (asr ? updModelLogHtml(d) : "") +
+    "</div>" +
+    '<div class="upd-acts' + (asr ? " three" : "") + '">' +
       '<button class="sec" id="upLater">稍后</button>' +
-      '<button class="pri" id="upNow"' + (canGet ? "" : " disabled") + ">立即更新</button>" +
+      (asr ? '<button class="mid" id="upAppOnly"' + (canGet ? "" : " disabled") + ">只更新 APP</button>" : "") +
+      '<button class="pri" id="upNow"' + (canGet ? "" : " disabled") + ">" +
+        (asr ? "全面更新" : "立即更新") + "</button>" +
     "</div>", "upd");
+  /* 日志超出可视高度时才加渐隐：没超出去还压一条白边，看着像内容没画完 */
+  setTimeout(updLogsFit, 30);
   document.getElementById("upLater").onclick = function () {
     /* 从完整弹窗里点「稍后」同样记一笔，免得下次进「我的」又弹一遍 */
     upd.dismissed = d.latest;
     updSave();
     closeTop();
   };
+  if (asr) {
+    document.getElementById("upAppOnly").onclick = function () {
+      if (!canGet) return;
+      /* 只要 APP：模型先不动，用户下次进字幕设置还能点「上游更新」补上 */
+      startDownload(d);
+    };
+  }
   document.getElementById("upNow").onclick = function () {
     if (!canGet) return;
-    startDownload(d);
+    if (asr) startAsrUpgrade(d);
+    else startDownload(d);
   };
 }
+
+/* 「全面更新」的串联：先删旧模型包再下新的，模型装好自动接着下 APP。
+   顺序不能反 —— 两个 168MB 级下载一起跑只会互相拖慢，还容易一起超时 */
+var updAfterModel = null;
+function startAsrUpgrade(d) {
+  updAfterModel = d;
+  updSheet('<div class="icon">↓</div><div class="big" id="upPct">0%</div>' +
+    "<h2>正在更新本地模型</h2>" +
+    '<div class="track" style="margin:14px 0 8px"><i id="upBar"></i></div>' +
+    "<p>先清掉旧模型再整包重下，装好后会自动接着下载 APP 安装包</p>");
+  try { Android.asrModelUpgrade("xasr"); }
+  catch (e) { updAfterModel = null; onUpdateError("启动模型更新失败"); }
+}
+/* 原生侧的模型进度回调落到这里：更新弹窗开着就同时喂进度条 */
+window.updModelHook = function (o) {
+  if (!updAfterModel) return;
+  var pct = typeof o.pct === "number" ? Math.max(0, Math.min(100, o.pct)) : 0;
+  var b = document.getElementById("upBar"), t = document.getElementById("upPct");
+  if (b) b.style.width = pct + "%";
+  if (t) t.textContent = pct + "%";
+  if (o.state === "installed") {
+    var d = updAfterModel;
+    updAfterModel = null;
+    startDownload(d);
+  } else if (o.state === "error") {
+    updAfterModel = null;
+    onUpdateError(o.msg || "本地模型更新失败");
+  }
+};
 window.onUpdateInfo = function (s) {
   var silent = upd.silent;
   upd.req = false;
@@ -214,12 +282,14 @@ window.onUpdateError = function (m) {
   /* 下载走的是 GitHub 的 release 资产域名，国内网络经常连不上。
      只给「重试」等于让用户在一个注定失败的按钮上反复点，
      所以同时给一条能走通的路：打开发布页手动下载。 */
+  /* 四个动作一行放不下（"GitHub 发布页"会折成两行压到隔壁），改成两列两行：
+     上排是"要不要继续"（关闭 / 重试），下排是"换条路走"（发布页 / 镜像）。 */
   updSheet('<div class="icon">!</div><h2>更新失败</h2><p>' + esc(m) + "</p>" +
-    '<div class="upd-acts">' +
-      '<button class="sec" id="upClose">关闭</button>' +
-      '<button class="sec" id="upPage">GitHub 发布页</button>' +
-      '<button class="sec" id="upGitee">Gitee 下载</button>' +
-      '<button class="pri" id="upRetry">重试</button>' +
+    '<div class="upd-acts grid">' +
+      '<button id="upClose">关闭</button>' +
+      '<button id="upRetry">重试</button>' +
+      '<button id="upPage">GitHub 发布页</button>' +
+      '<button id="upGitee">Gitee 下载</button>' +
     "</div>", "upd");
   document.getElementById("upClose").onclick = function () { closeTop(); };
   document.getElementById("upPage").onclick = function () {
@@ -496,6 +566,13 @@ function startPaper() {
 function layerNeedsScrim(el) {
   return !!el && !el.classList.contains("fs");
 }
+/* 点遮罩收最上层。带 data-lock="1" 的面板（大肥鱼的授权/询问）例外：
+   手滑点到外面只当没点，必须自己选一项、写一句或按关闭才算回答。 */
+function overlayTap() {
+  var top = openLayers[openLayers.length - 1];
+  if (top && top.getAttribute && top.getAttribute("data-lock") === "1") return;
+  closeTop();
+}
 function syncLayerScrim() {
   var ov = document.getElementById("overlay");
   if (!ov) return;
@@ -561,8 +638,10 @@ function ensureSheetClose(el) {
     if (!d) return;
     var sh = d.sh, dy = d.dy, ms = Date.now() - d.t0;
     var H = sh.getBoundingClientRect().height || 1;
-    var fast = ms < 260 && dy / Math.max(1, ms) > 0.55;    /* 甩上去也算 */
-    if (dy > H * 0.25 || fast) {
+    /* 锁住的面板（授权/询问）不吃下滑关闭：甩得再快也只回弹，必须按里面那颗按钮做决定 */
+    var locked = sh.getAttribute("data-lock") === "1";
+    var fast = !locked && ms < 260 && dy / Math.max(1, ms) > 0.55;    /* 甩上去也算 */
+    if (!locked && (dy > H * 0.25 || fast)) {
       sh.style.transition = "transform .2s ease-in";
       sh.style.transform = "translateY(100%)";
       setTimeout(function () {
@@ -709,6 +788,8 @@ window.onBack = function () {
   }
   var fs = document.getElementById("fs");
   if (fs.classList.contains("on")) { closeFS(); return true; }
+  /* 解答题全屏书写时：返回只把输入框缩回，不该一按就退出整场练习 */
+  if (typeof qInCollapse === "function" && qInCollapse()) return true;
   if (document.getElementById("quiz").classList.contains("on")) { exitQuiz(); return true; }
   return false;
 };
@@ -970,7 +1051,9 @@ function openQuestion(id) {
       var el = d.el;
       el.style.transition = "";
       el.style.transform = "";
-      if (p.clientY - d.y0 > Math.max(90, d.h * 0.2)) closeLayer(el);
+      /* 锁住的面板（授权/询问）拖到底也不关：必须按里面那颗按钮做决定 */
+      if (p.clientY - d.y0 > Math.max(90, d.h * 0.2) &&
+          el.getAttribute("data-lock") !== "1") closeLayer(el);
     } else if (d.swipe && d.axis === "x") {
       var dx = p.clientX - d.x0;
       if (Math.abs(dx) > 62) go(dx < 0 ? 1 : -1);
@@ -986,281 +1069,16 @@ function openQuestion(id) {
   });
 })();
 
-/* ================= 导入题库：正文 → 题目 ================= */
-var NUM_RE = /^\s*(\d{1,4})\s*[、.．)）]\s*([\s\S]*)$/;
-/* 「第1题」式标题：题号夹在「第 … 题」中间，行首式的「1、」认不了它。
-   用户报的那份 ICT 题源（md / pdf 同一份稿子）整篇都是这种排版，之前一道题都认不出。 */
-var QHEAD_RE = /^\s*第\s*(\d{1,4})\s*[题題]\s*[:：、.．]?\s*([\s\S]*)$/;
-/* 带标签的行：「题目：」「题干：」「选项：」。标签是排版记号，不该留在题干里 */
-var QLABEL_RE = /^\s*(?:题目|题干|内容|选项)\s*[:：]\s*([\s\S]*)$/;
-function unlabel(s) {
-  var m = QLABEL_RE.exec(s);
-  return nz(m ? m[1] : s);
-}
-var QOPT_RE = /^\s*([A-G])\s*[、.．)）]\s*([\s\S]*)$/;
-var QOPT_LOOSE_RE = /^\s*([A-G])\s+(\S[\s\S]*)$/;
-var QANS_RE = /答\s*案\s*[:：]\s*([\s\S]*)/;
-/* 主观题常写「参考答案：」，必须排在 QANS_RE 前面判断，
-   否则「答案：」会在「参考答案：」里先命中，把「参考」两个字留在题干里 */
-var QREF_RE = /参\s*考\s*答\s*案\s*[:：]\s*([\s\S]*)/;
-var QEXPL_RE = /解\s*析\s*[:：]\s*([\s\S]*)/;
-/* 题型标记：（多选题）（填空题）（解答题）这类，方括号圆括号都认 */
-var QKIND_RE = /[（(【]\s*(单选题|多选题|判断题|填空题|解答题|简答题|问答题|填空|简答|问答|单选|多选|判断)\s*题?\s*[)）】]/;
-var QKIND_MAP = {
-  "单选题": "single", "单选": "single",
-  "多选题": "multi", "多选": "multi",
-  "判断题": "judge", "判断": "judge",
-  "填空题": "fill", "填空": "fill",
-  "解答题": "short", "简答题": "short", "问答题": "short", "简答": "short", "问答": "short"
-};
-/* 填空题的作答位：连续下划线，或一对空括号 */
-var BLANK_RE = /_{2,}|＿{2,}|[（(]\s*[)）]/;
-function kindOf(stem) {
-  var m = QKIND_RE.exec(stem);
-  return m ? (QKIND_MAP[m[1]] || "") : "";
-}
-var LET = "ABCDEFG";
-var OPT_INLINE_RE = [];
-for (var _i = 0; _i < 7; _i++) {
-  /* 分隔符后面那一档空格必须吃掉：西文写法是「A. \du  B. dr」，点号后面带空格。
-     少了这个 \s*，(?=\S) 会卡在空格上，一行四个选项就只拆出一个。
-     带点号的允许停在行末：PDF 会把「… C.」和选项正文断在两行，行末那个
-     「C.」仍是选项标记，正文从下一行接着写。空格分隔的写法不允许，
-     否则正文里行末的「选项 C」会被当成空选项。 */
-  OPT_INLINE_RE.push(new RegExp("(?:^|(?<=\\s))" + LET.charAt(_i)
-    + "(?:\\s*[.、．)）]\\s*(?=\\S|$)|\\s+(?=\\S))"));
-}
-
-function nz(s) { return String(s == null ? "" : s).replace(/\s+/g, " ").trim(); }
-/* PDF 是按行断的，中文词会被切在两行：「序」在行末、「列等对象」在下一行。
-   逐行拼接时如果两边都是汉字就不要补空格，否则会拼出「序 列」；英文单词之间照旧留空。 */
-var CJK_TAIL = /[\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef\ufe30-\ufe4f]$/;
-var CJK_HEAD = /^[\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef\ufe30-\ufe4f]/;
-function joinText(parts) {
-  var out = "";
-  for (var i = 0; i < parts.length; i++) {
-    var s = String(parts[i] == null ? "" : parts[i]).trim();
-    if (!s) continue;
-    out = out ? out + (CJK_TAIL.test(out) && CJK_HEAD.test(s) ? "" : " ") + s : s;
-  }
-  return out;
-}
-/* 抽正文时红字被包在 \u0001 \u0002 里：出题库时去掉，判答案时要用它。
-   markdown 的两个排版记号也在这里落地：行内代码的反引号、**加粗**——
-   界面按纯文本渲染题干，留着就会在题里看到一排 ` 和 * */
-function plain(s) {
-  return nz(String(s).replace(/[\u0001\u0002]/g, "")
-    .replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`/g, ""));
-}
-function redRatio(s) {
-  var tot = 0, red = 0, on = false;
-  for (var i = 0; i < s.length; i++) {
-    var c = s.charAt(i);
-    if (c === "\u0001") { on = true; continue; }
-    if (c === "\u0002") { on = false; continue; }
-    if (c === " ") continue;
-    tot++;
-    if (on) red++;
-  }
-  return tot ? red / tot : 0;
-}
-function answerLetters(v) {
-  var t = String(v || "").replace(/[\s,，、.。;；:：/()（）{}【】]/g, "");
-  if (!t || t.length > 8) return [];
-  var up = t.toUpperCase(), out = [], i;
-  for (i = 0; i < up.length; i++) if (LET.indexOf(up.charAt(i)) < 0) return [];
-  for (i = 0; i < up.length; i++) if (out.indexOf(up.charAt(i)) < 0) out.push(up.charAt(i));
-  return out.sort();
-}
-function judgeLetters(v) {
-  var t = String(v || "").replace(/[\s.。]/g, "");
-  if (t === "正确" || t === "对" || t === "√" || t === "是") return ["A"];
-  if (t === "错误" || t === "错" || t === "×" || t === "X" || t === "否") return ["B"];
-  return [];
-}
-/* 一行里塞了多个选项："A、x B、y C、z" */
-function inlineOptions(text, want) {
-  var idx = LET.indexOf(want), pos = 0, bounds = [], guard = 0;
-  while (idx < LET.length && guard++ < 12) {
-    var rest = text.slice(pos), m = OPT_INLINE_RE[idx].exec(rest);
-    if (!m) break;
-    bounds.push([pos + m.index, pos + m.index + m[0].length, LET.charAt(idx)]);
-    pos = pos + m.index + m[0].length;
-    idx++;
-  }
-  var out = [];
-  for (var i = 0; i < bounds.length; i++) {
-    var nxt = i + 1 < bounds.length ? bounds[i + 1][0] : text.length;
-    out.push([bounds[i][2], nz(text.slice(bounds[i][1], nxt))]);
-  }
-  return out;
-}
-
-function parseBankText(text) {
-  var raw = String(text).replace(/\r/g, "\n").split("\n");
-  var qs = [], cur = null, expect = 1;
-  function close() { if (cur) qs.push(cur); cur = null; }
-
-  for (var li = 0; li < raw.length; li++) {
-    var line = nz(raw[li]);
-    if (!line) continue;
-    /* markdown 的代码围栏是排版记号，不是题干；里面的代码行照旧收进题干 */
-    if (/^[`~]{3,}/.test(line)) continue;
-    var head, answer = null, explain = null, ref = null;
-    var me = QEXPL_RE.exec(line);
-    if (me) { explain = me[1].trim(); line = nz(line.slice(0, me.index)); }
-    /* 先认「参考答案：」再认「答案：」，顺序不能反 */
-    var mr = QREF_RE.exec(line);
-    if (mr) { ref = mr[1].trim(); line = nz(line.slice(0, mr.index)); }
-    else {
-      var ma = QANS_RE.exec(line);
-      if (ma) { answer = ma[1].trim(); line = nz(line.slice(0, ma.index)); }
-    }
-    /* 「正确答案：A」「答案解析：X」这类带前缀/后缀的标签，切完会剩下一截光杆标签
-       （「正确」「答案」）。它不是题干也不是选项，留着会被当成选项的续行拼到最后一个选项上。 */
-    if (/^\s*(?:参考|正确|标准|答案|题目|题干|选项|解析|答案解析)*\s*[:：]?\s*$/.test(line)) line = "";
-    head = unlabel(line);
-
-    var mn = NUM_RE.exec(head) || QHEAD_RE.exec(head);
-    /* 「第N题」这种标题没有歧义，不受连续号限制：从中间截一份题集（第12题起）也认得出来。
-       行首「1、」就不行——题干里以数字开头的行太多，必须靠连续性挡误判。 */
-    if (mn && (+mn[1] >= expect && +mn[1] <= expect + 3 || QHEAD_RE.test(head))) {
-      close();
-      cur = { num: +mn[1], stem: [unlabel(mn[2])], options: [], answer_text: "", ref_text: "",
-              explain: [], in_expl: false };
-      expect = cur.num + 1;
-    } else if (cur && head) {
-      if (cur.in_expl) {
-        cur.explain.push(head);
-      } else {
-        var want = LET.charAt(cur.options.length);
-        var mo = QOPT_RE.exec(head) || QOPT_LOOSE_RE.exec(head);
-        if (mo && mo[1] === "A" && cur.options.length && !cur.answer_text) {
-          // 第二次从 A 开始，说明上一批 A/B/C 是题干里的子项，不是选项
-          for (var k = 0; k < cur.options.length; k++) {
-            cur.stem.push(cur.options[k][0] + "、" + cur.options[k][1]);
-          }
-          cur.options = [];
-          want = "A";
-        }
-        if (mo && mo[1] === want) {
-          /* 已经收过前几个选项，这一行以 C. 开头也不代表 C 是最后一个：
-             PDF 换行后同一行里可能还塞着 D. */
-          var multi = inlineOptions(head, want);
-          if (multi.length > 1) {
-            for (var m2 = 0; m2 < multi.length; m2++) {
-              cur.options.push([multi[m2][0], multi[m2][1], redRatio(multi[m2][1])]);
-            }
-          } else {
-            cur.options.push([mo[1], nz(mo[2]), redRatio(mo[2])]);
-          }
-        } else if (!cur.options.length) {
-          cur.stem.push(head);
-        } else {
-          /* 选项整段是连续的「A. … B. … C. …」，PDF 换行会从中间切断：
-             「… C. 数据」在行末，剩下的「在存储时加密 D. …」落到下一行。
-             续行里再出现的 C. / D. 不拆开，就会被并进上一个选项，
-             答案字母（D）也就对不上任何选项，整题变成「无答案」。 */
-          var more = cur.options.length < LET.length ? inlineOptions(head, LET.charAt(cur.options.length)) : [];
-          var last = cur.options[cur.options.length - 1];
-          if (more.length) {
-            var cut = OPT_INLINE_RE[cur.options.length].exec(head);
-            var keep = head.slice(0, cut.index);
-            if (keep.trim()) {
-              last[1] = nz(joinText([last[1], keep]));
-              last[2] = Math.max(last[2], redRatio(keep));
-            }
-            for (var m3 = 0; m3 < more.length; m3++) {
-              cur.options.push([more[m3][0], more[m3][1], redRatio(more[m3][1])]);
-            }
-          } else {
-            last[1] = nz(joinText([last[1], head]));
-            last[2] = Math.max(last[2], redRatio(head));
-          }
-        }
-      }
-    }
-    if (cur) {
-      if (answer !== null) cur.answer_text = nz(cur.answer_text + " " + answer);
-      if (ref !== null) cur.ref_text = nz(cur.ref_text + " " + ref);
-      if (explain !== null) { cur.in_expl = true; cur.explain.push(explain); }
-    }
-  }
-  close();
-
-  var out = [];
-  for (var i = 0; i < qs.length; i++) {
-    var q = qs[i], stem = nz(joinText(q.stem)), opts = [];
-    for (var j = 0; j < q.options.length; j++) opts.push([q.options[j][0], plain(q.options[j][1])]);
-    var letters = answerLetters(q.answer_text);
-    var ans = letters.length ? letters : judgeLetters(q.answer_text);
-    var type = "single";
-    /* 显式题型标记优先级最高：写了「填空题」就是填空题，后面所有靠答案形态
-       猜出来的结论都不能把它改回客观题——那正是「把主观题伪装成自动对错」 */
-    var kind = kindOf(stem);
-    if (!letters.length && ans.length && kind !== "fill" && kind !== "short") {
-      type = "judge";
-      if (!opts.length) {
-        opts = [["A", "正确"], ["B", "错误"]];
-        stem = nz(stem.replace(/(\s*(正确|错误|对|错)){1,2}$/, ""));
-      }
-    }
-    if (ans.length > 1 && kind !== "fill" && kind !== "short") type = "multi";
-    if (!ans.length && kind !== "fill" && kind !== "short") {
-      var red = [];
-      for (j = 0; j < q.options.length; j++) if (q.options[j][2] > 0.3) red.push(q.options[j][0]);
-      if (red.length) { ans = red; type = red.length > 1 ? "multi" : "single"; }
-    }
-    if (/[（(【]\s*多选/.test(stem) && kind !== "fill" && kind !== "short") type = "multi";
-    if (/[（(【]\s*单选/.test(stem) && kind !== "fill" && kind !== "short") type = "single";
-    if (type === "single" && opts.length === 2) {
-      var pair = opts[0][1] + "|" + opts[1][1];
-      if (pair === "正确|错误" || pair === "对|错") type = "judge";
-    }
-    if (kind === "fill" || kind === "short") {
-      /* 主观题：选项不是选项，是正文的一部分（有些题库会把「要点」排成 A/B/C） */
-      if (opts.length) {
-        var extra = opts.map(function (o) { return o[0] + "、" + o[1]; }).join(" ");
-        stem = nz(joinText([stem, extra]));
-        opts = [];
-      }
-      type = kind;
-      ans = [];
-    } else if (!opts.length && !ans.length && BLANK_RE.test(stem)) {
-      /* 没写题型标记，但题干里有作答横线：按填空题收，总比当成无答案的选择题丢掉好 */
-      type = "fill";
-    } else if (!opts.length && !ans.length && q.ref_text) {
-      /* 有参考答案、没选项、也没有可判的字母：这是解答题 */
-      type = "short";
-    }
-    ans = ans.filter(function (a) {
-      for (var n = 0; n < opts.length; n++) if (opts[n][0] === a) return true;
-      return false;
-    }).sort();
-    var refText = plain(q.ref_text);
-    if ((type === "fill" || type === "short") && !refText) refText = plain(q.answer_text);
-    out.push({
-      num: q.num, pnum: q.num,
-      stem: plain(stem.replace(/[（(【]\s*(多选|单选|判断|填空|解答|简答|问答)[题]?\s*[)）】]/g, " ")),
-      type: type, options: opts, answer: ans, ans_raw: q.answer_text,
-      ref: (type === "fill" || type === "short") ? refText : "",
-      explain: plain(joinText(q.explain)), note: "", flag: ""
-    });
-  }
-
-  var seen = {}, ded = [], dup = 0;
-  out.forEach(function (x) {
-    var k = qKey(x);
-    if (seen[k]) { dup++; return; }
-    seen[k] = 1;
-    ded.push(x);
-  });
-  ded.report = { raw: out.length, dup: dup };
-  return ded;
-}
+/* ================= 导入题库：正文 → 题目（已抽到 bank-parse.js） =================
+   识别规则、报告、去重判据只有 bank-parse.js 那一份实现；这里只留同名转发，
+   页面里老的调用点（parseBankText / qKey / stemNorm / stemDice）一个都不用改。 */
+var STEM_SIM_MERGE = GimeParse.STEM_SIM_MERGE;
+function qKey(x) { return GimeParse.qKey(x); }
+function stemNorm(s) { return GimeParse.stemNorm(s); }
+function stemDice(a, b) { return GimeParse.stemDice(a, b); }
+function parseBankText(text) { return GimeParse.parse(text); }
 
 /* ================= 导入流程与进度 ================= */
-var IMPORT_STAGES = { pick: .06, read: .22, extract: .5, parse: .72, save: .92, done: 1 };
 var importName = "";
 
 function openImport() {
@@ -1279,6 +1097,9 @@ function openImport() {
     '</div>' +
     '<ul class="imp-tips">' +
       '<li><span class="k">带解析</span>的文档会一起导入；红字标答案也能识别。</li>' +
+      '<li>题号写「1、」「第1题」「（1）」「Q1」都行；选项用 A/B/C 或 ①②③ 都认。</li>' +
+      '<li>解析完先给你一屏核对：能逐题勾选，未收录的会写明原因，确认后才写进题库。</li>' +
+      '<li>撞上同名题库会先问你：新建副本 / 追加进去 / 覆盖同名（覆盖不可恢复）。</li>' +
       '<li>PDF 需有文字层：扫描件、图片版、加密文件读不出会明确提示，不会当成导入成功。</li>' +
       '<li>微信里长按文件 →「用其他应用打开」→ 选「GIme」。</li>' +
     '</ul>' +
@@ -1298,7 +1119,16 @@ function pickFile() {
   importStage("pick");
   Android.pickFile();
 }
-function importStage(k) {
+/* 进度条只用一条刻度：整条 0–100，各阶段占一段，原生和页面都往这里报百分比。
+   原来的 IMPORT_STAGES 是一组写死的阶段常量，界面永远走「6% → 22% → 50%」，
+   文件多大都一样——看起来在动，其实什么都没测。 */
+var IMPORT_SPAN = { pick: [0, 4], read: [4, 12], extract: [12, 55], parse: [55, 88], save: [88, 100] };
+var IMPORT_LABEL = {
+  pick: "等待选择文件…", read: "读取文件…", extract: "提取正文…",
+  parse: "识别题目和解析…", save: "生成题库…", done: "完成"
+};
+/* pct 是这一阶段自己的百分比（0–100），不传就停在阶段起点 */
+function importStage(k, pct, note) {
   var sh = document.getElementById("sheet3");
   /* 微信「用其他应用打开」直接递文件进来时面板还没打开；上一次的成功页也会顶掉进度条。
      两种情况都得先把导入面板重建出来，否则进度和结果都写在看不见的地方。 */
@@ -1307,71 +1137,429 @@ function importStage(k) {
       msg = document.getElementById("impMsg");
   if (!bar) return;
   bar.style.display = "block";
-  fill.style.width = Math.round((IMPORT_STAGES[k] || 0) * 100) + "%";
-  msg.textContent = ({
-    pick: "等待选择文件…", read: "读取文件…", extract: "提取正文…",
-    parse: "识别题目和解析…", save: "生成题库…", done: "完成"
-  })[k] || "处理中…";
+  var sp = IMPORT_SPAN[k];
+  var local = pct == null ? 0 : Math.max(0, Math.min(100, +pct || 0));
+  var p = k === "done" ? 100 : (sp ? sp[0] + (sp[1] - sp[0]) * local / 100 : 0);
+  fill.style.width = Math.round(p) + "%";
+  msg.textContent = note || IMPORT_LABEL[k] || "处理中…";
 }
 window.importStage = importStage;
+/* 原生层回传的真实进度：抽正文时按字节 / 按页报，不再靠 JS 猜。
+   参数和 importStage 一致，单独开一个入口是怕原生拿到旧包时调不到函数。 */
+window.importProgress = function (k, pct, note) { importStage(k, pct, note); };
 /* 原生层出错时要能给用户一句提示，得有个挂到 window 上的入口 */
 window.toast = toast;
 
-/* 同一道题的判据：题干（去掉标点空格）+ 选项正文。本地解析去重和模型分批出题都用它，
-   两份口径不能各写一遍——一边算重复、另一边不算，题数就对不上了。 */
-function qKey(x) {
-  return String(x.stem || "").replace(/[^0-9A-Za-z一-鿿]/g, "") +
-         "||" + (x.options || []).map(function (o) { return o[1]; }).join("|");
-}
-/* 题干相似度：只用来兜「同一题被改写一两个字」这种，阈值 0.95。
-   实测同一份 253 题的库里，两道**不同**的题最高能到 0.898，
-   所以阈值放低会把真题并掉——宁可漏合并，不能误合并。 */
-var STEM_SIM_MERGE = 0.95;
-function stemNorm(s) { return String(s || "").replace(/[^0-9A-Za-z一-鿿]/g, ""); }
-function stemDice(a, b) {
-  if (a === b) return 1;
-  if (a.length < 6 || b.length < 6) return 0;
-  var i, hit = 0, ca = {};
-  for (i = 0; i < a.length - 1; i++) ca[a.substr(i, 2)] = (ca[a.substr(i, 2)] || 0) + 1;
-  for (i = 0; i < b.length - 1; i++) {
-    var g = b.substr(i, 2);
-    if (ca[g]) { ca[g]--; hit++; }
-  }
-  return (2 * hit) / ((a.length - 1) + (b.length - 1));
-}
 /* 一道题能不能进题库：客观题要有答案且至少两个选项；
    主观题只要有题干就行（参考答案缺失也收，界面会标「未提供参考答案」，
    总比默默丢掉强）。判分与否交给 isObjective，不在这里一刀切。 */
 function usableQ(x) {
   if (isSubjective(x.type)) return !!x.stem;
-  return x.answer.length > 0 && x.options.length >= 2;
+  /* 选项够两道就能收：答案缺失不再拦人——刷的时候按「未标注答案 · 不判分」处理，
+     总比整份没答案的题库导进来一道题都不剩强 */
+  return !!x.stem && x.options.length >= 2;
+}
+/* 给人导入用的口径宽松（无答案也收），模型写题用的口径不放宽 */
+function usableQStrict(x) {
+  if (isSubjective(x.type)) return !!x.stem;
+  return !!x.stem && x.answer.length > 0 && x.options.length >= 2;
 }
 
 window.onImportText = function (name, text) { runImport(name, text); };
+/* 一份正文最多这么多字：300 万字 ≈ 一本教材，再大本机解析会吃掉几百 MB 内存，
+   用户在手机上只会看到「转圈然后闪退」。超了就在门口拦住，说清楚怎么拆。 */
+var IMPORT_MAX_CHARS = 3000000;
+/* 解析完先出一屏「识别结果」：逐题可勾选、未收录与告警能看，
+   点「导入 N 题」才落盘——导错文件不再等于凭空多一个垃圾题库。
+   解析走分片（每 400 行让一次主线程），进度条跟着真实行数走。 */
 function runImport(name, text) {
   importName = name || "未命名题库";
-  importStage("parse");
-  setTimeout(function () {
-    var qs;
-    try { qs = parseBankText(text); }
-    catch (e) { onImportError("解析失败：" + e.message); return; }
-    var ok = qs.filter(usableQ);
-    if (!qs.length) { onImportError("没在文件里认出题目（题号要像 1、2、3 这样连续编号）"); return; }
-    importStage("save");
-    setTimeout(function () { importWithName(qs, ok); }, 30);
-  }, 60);
+  var body = String(text == null ? "" : text);
+  if (body.length > IMPORT_MAX_CHARS) {
+    onImportError("这份正文有 " + Math.round(body.length / 10000) + " 万字，超过本机解析上限 "
+      + (IMPORT_MAX_CHARS / 10000) + " 万字。\n请按章节拆成几份分别导入，或者改用「交给大肥鱼」分批认题。");
+    return;
+  }
+  importStage("parse", 0);
+  GimeParse.parseChunked(body, {
+    chunkLines: 400,
+    onProgress: function (f) { importStage("parse", Math.round(f * 100)); },
+    onError: function (e) { onImportError("解析失败：" + (e && e.message ? e.message : e)); }
+  }, function (qs) {
+    if (!qs.length) { onImportError(importZeroHint(body)); return; }
+    importStage("save", 6);
+    setTimeout(function () { openImportPreview(qs); }, 20);
+  });
 };
+/* 一道题都没认出来时，把「为什么」说成一句能动手改的话：
+   是答案本来就没有文字，还是题号写法没被认，别只丢一句「没认出题目」。 */
+function importZeroHint(text) {
+  var lines = String(text || "").split("\n"), ans = 0, sample = "", i;
+  for (i = 0; i < lines.length; i++) {
+    var s = nz(lines[i]);
+    if (QANS_RE.test(s) || QREF_RE.test(s)) {
+      ans++;
+      if (!sample) sample = "第 " + (i + 1) + " 行：" + s.slice(0, 40);
+    }
+  }
+  if (ans) {
+    return "读到 " + ans + " 行答案，但没有一行像题号。题号要单独起行：「1、」「第1题」「（1）」「Q1」。\n" + sample;
+  }
+  return "既没读到答案行，也没认出题号。若答案是红字、截图或批注，本机认不出来；"
+    + "请把答案写成单独一行「答案：A」，或换一份带文字层的稿子。";
+}
+/* ---------------- 识别结果面板：勾选 / 未收录 / 告警 ---------------- */
+var importPending = null, impPicked = {}, impTab = "all";
+/* 逐题清单是分片渲染的：几百上千道题不一次塞进 DOM，先来 60 条，
+   滚到底再往下续。impShown 是「这一栏已经画了多少条」。 */
+var IMP_PAGE = 60, impShown = IMP_PAGE;
+/* impSame：这次导入撞上的同名题库（没有就是空数组）；impDest：用户选的存法，
+   null = 还没选（撞名时不设默认），"new" / "append:<sid>" / "over:<sid>" */
+var impSame = null, impDest = "new";
+function impSplit(qs) {
+  var ok = [], miss = [], i;
+  for (i = 0; i < qs.length; i++) {
+    if (usableQ(qs[i])) ok.push(qs[i]);
+    else miss.push({ q: qs[i], why: impMissWhy(qs[i]) });
+  }
+  return { ok: ok, miss: miss };
+}
+function impMissWhy(q) {
+  if (!q.stem) return "没有题干";
+  if (!isSubjective(q.type) && q.options.length < 2) return "选项没认出来";
+  return "不合规";
+}
+function impTypeName(t) {
+  return ({ single: "单选", multi: "多选", judge: "判断", fill: "填空", short: "解答" })[t] || "客观题";
+}
+function impCount() {
+  var n = 0;
+  for (var k in impPicked) if (impPicked[k]) n++;
+  return n;
+}
+function impSumLine(rep) {
+  var b = rep.by || {}, parts = [];
+  if (b.single) parts.push("单选 " + b.single);
+  if (b.multi) parts.push("多选 " + b.multi);
+  if (b.judge) parts.push("判断 " + b.judge);
+  if (b.fill) parts.push("填空 " + b.fill);
+  if (b.short) parts.push("解答 " + b.short);
+  var s = "可收录 " + rep.usable + " 题";
+  if (parts.length) s += " · " + parts.join(" · ");
+  var bad = [];
+  /* 无答案是「能刷但不判分」，不是「丢掉」——两者在统计里必须分开说 */
+  if (rep.noans) bad.push("无答案 " + rep.noans + "（可作答、不判分）");
+  if (rep.dropped) bad.push("收不进来 " + rep.dropped);
+  if (rep.dup) bad.push("重复 " + rep.dup);
+  if (bad.length) s += " · " + bad.join(" · ");
+  return s;
+}
+function openImportPreview(qs) {
+  var split = impSplit(qs);
+  importPending = { all: qs, ok: split.ok, miss: split.miss, name: importName };
+  impPicked = {};
+  split.ok.forEach(function (q, i) { impPicked[i] = true; });
+  impTab = "all";
+  impShown = IMP_PAGE;
+  /* 同名题库：不替用户决定，先把三种存法摆出来，但一个都不预选 */
+  impSame = sameNameOf(bankName(importName));
+  impDest = impSame.length ? null : "new";
+  var sh = document.getElementById("sheet3");
+  sh.innerHTML = impPreviewHtml();
+  impBindScroll();
+  openLayer(sh);
+}
+/* 同名判定按「忽略空格、忽略大小写」比：手机上多敲一个空格不该被当成两个题库 */
+function nameKey(n) { return String(n == null ? "" : n).replace(/\s+/g, "").toLowerCase(); }
+function sameNameOf(name) {
+  var k = nameKey(name);
+  return BANK.subjects.filter(function (s) { return nameKey(s.name) === k; });
+}
+/* 章节 / 题型之外的一层：同一份题按章刷。unit 存在题目对象上，老题库没有就是空串。 */
+function bankUnitsOf(sid) {
+  var seen = {}, out = [];
+  BANK.questions.forEach(function (q) {
+    if (q.subject !== sid || !q.unit) return;
+    if (seen[q.unit]) return;
+    seen[q.unit] = 1;
+    out.push(q.unit);
+  });
+  return out;
+}
+function impPreviewHtml() {
+  var p = importPending;
+  if (!p) return "";
+  var rep = importReport(p.all, p.ok);
+  var st = (p.all.report && p.all.report.stats) || {};
+  var iss = (p.all.report && p.all.report.issues) || [];
+  var scan = "";
+  if (st.numLines || st.ansLines) {
+    scan = '<div class="imp-scan">题号 ' + (st.numLines || 0) + " 行 · 答案 " + (st.ansLines || 0) + " 行 · 选项 "
+      + (st.optLines || 0) + " 行" + (st.skipped ? " · 跳过页眉页码 " + st.skipped + " 行" : "") + "</div>";
+  }
+  var warn = "";
+  if (st.numLines && st.ansLines && st.ansLines / st.numLines < 0.5) {
+    warn = '<div class="note" style="margin:10px 0 0">答案只匹配到 ' + st.ansLines + " / " + st.numLines
+      + " 道题。若答案本来是红字或图片，本机认不出来——建议先改成「答案：A」这种整行写法。</div>";
+  }
+  /* 跨库重复只提示不拦截：新建副本是用户的明确选择，替他丢掉反而更意外 */
+  var xd = crossBankDup(p.ok);
+  if (xd) {
+    warn += '<div class="note" style="margin:10px 0 0">其中 ' + xd + " 题在已有题库里能找到同样的题干。"
+      + ((impSame && impSame.length) ? "如果只是想加进原来那本，用下面「追加」比新建更合适。"
+        : "同一道题分在两条题库里，进度会各记一半。") + "</div>";
+  }
+  var h = '<div class="handle"></div>' +
+    '<div class="imp-head"><div class="imp-title">识别结果</div>' +
+      '<button class="imp-close" type="button" onclick="closeImport()">' +
+        '<svg class="ico" viewBox="0 0 24 24" style="width:18px;height:18px"><path d="M6 6l12 12M18 6L6 18"/></svg>' +
+      "</button></div>" +
+    '<div class="imp-sum"><b>认出 ' + rep.total + ' 题</b><em>' + esc(impSumLine(rep)) + '</em></div>' + scan + warn +
+    impDestHtml() +
+    '<div class="imp-tabs">' +
+      impTabBtn("all", "逐题", p.ok.length) +
+      impTabBtn("miss", "未收录", p.miss.length) +
+      impTabBtn("issue", "告警", iss.length) +
+    "</div>" +
+    '<div class="imp-bar" id="impCountBar">' +
+      (p.ok.length > 20 && impTab === "all" ? impBarHtml()
+        : '<span class="imp-bar-n">共 ' + p.ok.length + " 题 · 已选 " + impCount() + "</span>") +
+    "</div>" +
+    '<div class="imp-list' + (impDense() ? " dense" : "") + '" id="impList">' + impListHtml() + "</div>" +
+    '<div class="imp-foot">' +
+      '<button class="imp-ghost" type="button" onclick="closeImport()">返回改稿</button>' +
+      '<button class="imp-primary" type="button" onclick="impConfirm()">导入 <i id="impN">' + impCount() + "</i> 题</button>" +
+    "</div>";
+  return h;
+}
+function impTabBtn(k, label, n) {
+  return '<button class="imp-tab' + (impTab === k ? " on" : "") + '" type="button" onclick="impSetTab(&quot;' + k + '&quot;)">'
+    + label + "<i>" + n + "</i></button>";
+}
+/* 同名题库的三种存法。只有撞上同名才出现，而且一个都不预选——
+   「默认追加」会让用户以为自己在新建，事后多出 80 道题还找不到是谁加的。 */
+/* 预览阶段只报数、不动手：同一份题在别的题库里已经有了，先说清楚；
+   真要合并成一库，用户自己会选「追加」——不替他删题，也不替他合并。 */
+function crossBankDup(list) {
+  var seen = {}, n = 0, i;
+  BANK.questions.forEach(function (q) { seen[qKey(q)] = 1; });
+  for (i = 0; i < list.length; i++) if (seen[qKey(list[i])]) n++;
+  return n;
+}
+function impDestHtml() {
+  if (impSame == null || !impSame.length) return "";
+  var rows = impSame.map(function (s) {
+    var n = BANK.questions.filter(function (q) { return q.subject === s.id; }).length;
+    return '<button class="imp-dchip' + (impDest === "append:" + s.id ? " on" : "") + '" type="button" ' +
+        'onclick="impDestSet(&quot;append:' + s.id + '&quot;)">追加到「' + esc(s.name) + '」· 现有 ' + n + ' 题</button>' +
+      '<button class="imp-dchip warn' + (impDest === "over:" + s.id ? " on" : "") + '" type="button" ' +
+        'onclick="impDestSet(&quot;over:' + s.id + '&quot;)">覆盖「' + esc(s.name) + '」· 替换 ' + n + ' 题</button>';
+  }).join("");
+  /* 选中追加时先算一遍重复：全重的话提前说清「这次不会加题」，别等落完盘才显示 0 */
+  var dupTxt = "";
+  if (impDest && impDest.indexOf("append:") === 0) {
+    var dsid = impDest.slice(7), ds = subjectOf(dsid), picked = [], i;
+    var p0 = importPending;
+    if (ds && p0) {
+      for (i = 0; i < p0.ok.length; i++) if (impPicked[i]) picked.push(p0.ok[i]);
+      var dd = picked.length ? crossDup(picked, dsid) : { dup: 0, list: [] };
+      if (dd.dup && !dd.list.length) dupTxt = '<div class="imp-dnote">这 ' + picked.length + ' 题都在「' + esc(ds.name) + "」里，追加不会加题</div>";
+      else if (dd.dup) dupTxt = '<div class="imp-dnote">其中 ' + dd.dup + " 题已在「" + esc(ds.name) + "」里，追加时会跳过</div>";
+    }
+  }
+  return '<div class="imp-dest' + (impDest == null ? " need" : "") + '">' +
+    '<div class="imp-dest-t">已有同名题库，选一种存法' +
+      (impDest == null ? '<i>（还没选）</i>' : "") + "</div>" +
+    '<button class="imp-dchip' + (impDest === "new" ? " on" : "") + '" type="button" ' +
+      'onclick="impDestSet(&quot;new&quot;)">新建一个副本</button>' + rows + dupTxt +
+    "</div>";
+}
+function impDestSet(v) {
+  impDest = v;
+  impRepaint();
+}
+window.impDestSet = impDestSet;
+/* 一行一题：题号定宽、题干一行截断（题多的库里靠题号和类型认题就够了，
+   要读全文点进题库看）。原来是每道题一张圆角卡片，1000 题就是 1000 张卡、
+   七万像素高的 DOM——滚动卡、渲染也卡。 */
+function impRowHtml(q, i) {
+  var t = impTypeName(q.type);
+  return '<div class="imp-q' + (impPicked[i] ? " on" : "") + '" data-i="' + i + '" onclick="impPick(' + i + ')">' +
+    '<span class="ck"></span>' +
+    '<b class="no">' + (q.num || i + 1) + "</b>" +
+    '<span class="tx">' + esc(String(q.stem || "").slice(0, 80)) + "</span>" +
+    (isSubjective(q.type) ? "" :
+      (q.answer && q.answer.length ? "" : '<i class="imp-na">无答</i>')) +
+    '<em class="ty">' + t + "</em></div>";
+}
+/* 当前这一栏一共多少条 */
+function impTabLen() {
+  var p = importPending;
+  if (!p) return 0;
+  if (impTab === "miss") return p.miss.length;
+  if (impTab === "issue") return ((p.all.report && p.all.report.issues) || []).length;
+  return p.ok.length;
+}
+/* 只画 [a, b) 这一段：滚到底续下一页时也只拼新增的那几条，不重画整张表 */
+function impRowsRange(a, b) {
+  var p = importPending, h = "", i, q;
+  var iss = (p.all.report && p.all.report.issues) || [];
+  if (impTab === "miss") {
+    for (i = a; i < b; i++) {
+      q = p.miss[i].q;
+      h += '<div class="imp-q off" data-i="' + i + '">' +
+        '<b class="no">' + (q.num || "?") + "</b>" +
+        '<span class="tx">' + esc(String(q.stem || "（无题干）").slice(0, 80)) + "</span>" +
+        '<em class="ty">' + p.miss[i].why + "</em></div>";
+    }
+    return h;
+  }
+  if (impTab === "issue") {
+    for (i = a; i < b; i++) {
+      h += '<div class="imp-iss"><b>第 ' + iss[i].line + " 行</b>" + esc(iss[i].text) + "</div>";
+    }
+    return h;
+  }
+  for (i = a; i < b; i++) h += impRowHtml(p.ok[i], i);
+  return h;
+}
+function impMoreHtml(n) {
+  if (impShown >= n) return "";
+  return '<div class="imp-more" id="impMore">已显示 ' + impShown + " / " + n + " 题 · 继续下滑加载</div>";
+}
+function impListHtml() {
+  var p = importPending, n = impTabLen();
+  if (impTab === "all" && !p.ok.length) return '<div class="imp-empty">没有可收录的题，看「未收录」那一栏的说明。</div>';
+  if (impTab === "miss" && !p.miss.length) return '<div class="imp-empty">没有未收录的题。</div>';
+  if (impTab === "issue" && !n) return '<div class="imp-empty">没有解析告警。</div>';
+  return impRowsRange(0, Math.min(n, impShown)) + impMoreHtml(n);
+}
+/* 题多时把题干压成单行，题少时给两行——同一套行样式，只换行高 */
+function impDense() {
+  var p = importPending;
+  return !!p && p.ok.length > 120;
+}
+/* 已选 / 总数：勾选只改这一行和这行字，不重画整张表 */
+function impPickLine() {
+  var p = importPending, el = document.getElementById("impCountBar");
+  if (!p || !el) return;
+  el.innerHTML = impBarHtml();
+}
+function impBarHtml() {
+  var p = importPending, n = impCount(), all = p.ok.length;
+  return '<span class="imp-bar-n">已选 <b id="impBarc">' + n + "</b> / " + all + "</span>" +
+    '<button class="imp-bar-btn" type="button" onclick="impToggleAll()">' +
+    (n >= all ? "全不选" : "全选") + "</button>";
+}
+function impToggleAll() {
+  var p = importPending;
+  if (!p) return;
+  var all = impCount() >= p.ok.length;
+  for (var i = 0; i < p.ok.length; i++) {
+    if (all) delete impPicked[i];
+    else impPicked[i] = true;
+  }
+  var list = document.getElementById("impList");
+  if (list) list.innerHTML = impListHtml();
+  impPickLine();
+  var n = document.getElementById("impN");
+  if (n) n.textContent = String(impCount());
+}
+/* 滚到底就续下一页；用 insertAdjacentHTML 只追加新行，滚动位置不动 */
+function impBindScroll() {
+  var list = document.getElementById("impList");
+  if (!list || list.dataset.bound === "1") return;
+  list.dataset.bound = "1";
+  list.addEventListener("scroll", function () {
+    var n = impTabLen();
+    if (impShown >= n) return;
+    if (list.scrollTop + list.clientHeight < list.scrollHeight - 240) return;
+    var from = impShown;
+    impShown = Math.min(n, impShown + IMP_PAGE);
+    var more = document.getElementById("impMore");
+    var add = impRowsRange(from, impShown);
+    if (more) more.insertAdjacentHTML("beforebegin", add);
+    else list.insertAdjacentHTML("beforeend", add);
+    if (more) {
+      if (impShown >= n) more.parentNode.removeChild(more);
+      else more.textContent = "已显示 " + impShown + " / " + n + " 题 · 继续下滑加载";
+    }
+  }, { passive: true });
+}
+function impRepaint() {
+  var sh = document.getElementById("sheet3");
+  if (sh && importPending) {
+    sh.innerHTML = impPreviewHtml();
+    impBindScroll();
+  }
+}
+function impSetTab(k) {
+  impTab = k;
+  if (importPending) impShown = IMP_PAGE;   /* 换栏从头看，不沿用上一栏的进度 */
+  impRepaint();
+}
+/* 勾一道：只翻这一行的 class 和顶上的计数，整张表不重画（几百行的库重画一次肉眼可见地掉帧） */
+function impPick(i) {
+  if (!impPicked[i]) impPicked[i] = true;
+  else delete impPicked[i];
+  var list = document.getElementById("impList");
+  var el = list && list.querySelector('.imp-q[data-i="' + i + '"]');
+  if (el) {
+    if (impPicked[i]) el.classList.add("on");
+    else el.classList.remove("on");
+  } else if (list && impTab !== "miss") {
+    list.innerHTML = impListHtml();
+  }
+  impPickLine();
+  var n = document.getElementById("impN");
+  if (n) n.textContent = String(impCount());
+}
+function impConfirm() {
+  var p = importPending;
+  if (!p) return;
+  var chosen = [], i;
+  for (i = 0; i < p.ok.length; i++) if (impPicked[i]) chosen.push(p.ok[i]);
+  if (!chosen.length) { toast("至少勾选一道题"); return; }
+  /* 撞上同名题库时不给默认：没选就当场说一句，比默默追加出 80 道题强 */
+  if (impSame && impSame.length && impDest == null) {
+    impRepaint();
+    toast("先选一种存法：新建副本 / 追加 / 覆盖");
+    return;
+  }
+  var all = p.all, dest = impDest, name = bankName(importName);
+  if (dest && dest.indexOf("over:") === 0) {
+    var osid = dest.slice(5), os = subjectOf(osid);
+    var oldN = BANK.questions.filter(function (q) { return q.subject === osid; }).length;
+    /* 覆盖会连旧题的做题记录一起清掉，且按约定不留备份：必须在动手前把后果写清楚 */
+    glass({ title: "覆盖「" + (os ? os.name : name) + "」？",
+      desc: "会替换成这次勾选的 " + chosen.length + " 题，原来的 " + oldN
+        + " 题连同做题记录、错题、收藏一起清掉，无法恢复。",
+      ok: ["确认覆盖", function () {
+        importPending = null; impPicked = {};
+        finishOver(osid, all, chosen, name);
+      }] });
+    return;
+  }
+  importPending = null;
+  impPicked = {};
+  if (dest && dest.indexOf("append:") === 0) finishAppend(dest.slice(7), all, chosen, name);
+  else importWithName(all, chosen, name);
+}
+window.impSetTab = impSetTab;
+window.impPick = impPick;
+window.impConfirm = impConfirm;
+
 /* 落盘前先过名字那道闸：超过 30 字就让人改名，改完带着新名字继续导入。
    文件名（题源）保持原样，只改显示名。 */
-function importWithName(qs, ok) {
-  var want = bankName(importName);
+function importWithName(qs, ok, name) {
+  var want = name || bankName(importName);
   if (bankNameTooLong(want)) {
     askBankNameThen(want, "这份题库的名字有 " + want.length + " 字", function (n) {
       finishImport(qs, ok, n);
     });
     return;
   }
-  finishImport(qs, ok);
+  finishImport(qs, ok, want);
 }
 
 /* ================= 外部打开（微信「用其他应用打开」） =================
@@ -1444,14 +1632,17 @@ function importReport(all, usable) {
     if (by[x.type] !== undefined) by[x.type]++;
     if (isSubjective(x.type) && !String(x.ref || "").trim()) noRef++;
   });
-  var noans = all.filter(function (x) {
+  /* 无答案只在「收进来的题」里数：它是「能刷但不判分」，不是「没收」 */
+  var noans = usable.filter(function (x) {
     return !isSubjective(x.type) && !x.answer.length;
   }).length;
   return {
     total: all.length,
+    /* usable 含「无答案」：它们能进库、能刷，只是不判分 */
     usable: usable.length,
     noans: noans,
-    dropped: all.length - usable.length - noans,
+    /* dropped 是彻底没进来的（没题干 / 选项没认出来），和「无答案」不是一回事 */
+    dropped: Math.max(0, all.length - usable.length),
     noRef: noRef,
     by: by,
     dup: (all.report && all.report.dup) || 0
@@ -1469,12 +1660,14 @@ function importLine(rep) {
   if (b.short) parts.push("解答 " + b.short);
   var s = "认出 " + rep.total + " 题，收录 " + rep.usable + " 题";
   if (parts.length) s += "（" + parts.join("、") + "）";
-  var bad = [];
-  if (rep.noans) bad.push("无答案 " + rep.noans);
-  if (rep.dropped) bad.push("缺选项 " + rep.dropped);
+  var bad = [], soft = [];
+  /* 无答案不丢题，只是刷的时候不判分：放在「另外」里说，不混进「未收录」 */
+  if (rep.noans) soft.push("无答案 " + rep.noans + "（可作答、不判分）");
+  if (rep.dropped) bad.push("未收录 " + rep.dropped);
   if (rep.noRef) bad.push("缺参考答案 " + rep.noRef);
   if (rep.dup) bad.push("重复 " + rep.dup);
   if (bad.length) s += "；未收录或待补：" + bad.join("、");
+  if (soft.length) s += "；" + soft.join("、");
   return esc(s);
 }
 /* 落盘只有这一处实现：导入卡和大肥鱼的附件确认共用，免得两份口径慢慢漂开。 */
@@ -1499,21 +1692,218 @@ function saveImportBank(displayName, usable, sourceName) {
   }
   return { ok: ok, sid: sid, subj: subj };
 }
+/* 一个题库的题，按题库里的顺序（题号）排好——重写文件、去重、撤销都走它 */
+function bankQs(sid) {
+  return BANK.questions.filter(function (q) { return q.subject === sid; })
+    .sort(function (a, b) { return (a.num || 0) - (b.num || 0); });
+}
+/* 把题库整包写回磁盘；内存不成功就不写，避免两边对不上。
+   Android.saveBank 是原子替换（tmp→bak→rename），失败会返回 false。 */
+function persistBank(sid) {
+  var s = subjectOf(sid);
+  if (!s) return false;
+  var qs = bankQs(sid);
+  s.count = qs.length;
+  if (!(window.Android && Android.saveBank)) return true;
+  try { return !!Android.saveBank(sid, JSON.stringify({ subject: s, questions: qs })); }
+  catch (e) { return false; }
+}
+/* 导入批次记在题库的 meta 上：撤销时要知道「这一次加了哪些题」，
+   而不是把整库回滚——用户可能在上一次导入之后已经刷过这些题。 */
+function noteBatch(sid, kind, ids) {
+  var s = subjectOf(sid);
+  if (!s) return;
+  var m = s.meta || (s.meta = { batches: [] });
+  m.importedAt = Date.now();
+  m.batches = (m.batches || []).slice(-4);
+  m.batches.push({ at: Date.now(), kind: kind, added: ids.slice(0, 4000), n: ids.length });
+}
+/* 跨库去重：同一道题在别的库里已经有了，再收一遍只会让两边的进度各记一半。
+   先用 qKey 做精匹配；题库不大时再补一次题干相似度，兜「改了一两个字」的重复。
+   大库（>2000 题）只走 qKey——两两比一遍是 O(n²)，手机上会卡到没反应。 */
+function crossDup(list, sid) {
+  var seen = {}, stems = [], out = [], dup = 0, i, j, k;
+  var pool = [];
+  if (sid) pool = bankQs(sid);
+  else BANK.questions.forEach(function (q) { if (q.subject !== sid) pool.push(q); });
+  for (i = 0; i < pool.length; i++) {
+    k = qKey(pool[i]);
+    seen[k] = 1;
+    if (pool.length <= 2000) stems.push([k, stemNorm(pool[i].stem)]);
+  }
+  for (i = 0; i < list.length; i++) {
+    var q = list[i];
+    k = qKey(q);
+    if (seen[k]) { dup++; continue; }
+    var sn = stemNorm(q.stem), hit = false;
+    if (stems.length) {
+      for (j = 0; j < stems.length; j++) {
+        if (stems[j][1] && stemDice(sn, stems[j][1]) >= STEM_SIM_MERGE) { hit = true; break; }
+      }
+    }
+    if (hit) { dup++; continue; }
+    seen[k] = 1;
+    if (pool.length <= 2000) stems.push([k, sn]);
+    out.push(q);
+  }
+  return { list: out, dup: dup };
+}
+/* 追加到已有题库：保留原题、题号接着往后排，id 不复用 */
+function finishAppend(sid, all, usable, displayName) {
+  var s = subjectOf(sid);
+  if (!s) { finishImport(all, usable, displayName); return; }
+  var before = bankQs(sid).length;
+  var dd = crossDup(usable, sid);
+  var add = dd.list, taken = {}, maxNum = 0;
+  BANK.questions.forEach(function (q) {
+    if (q.subject !== sid) return;
+    taken[q.id] = 1;
+    if ((q.num || 0) > maxNum) maxNum = q.num || 0;
+  });
+  var ids = [], seq = 0;
+  add.forEach(function (x) {
+    while (taken[sid + "-" + seq]) seq++;
+    x.id = sid + "-" + seq;
+    taken[x.id] = 1;
+    x.num = ++maxNum;
+    x.subject = sid;
+    x.source = x.source || importName;
+    byId[x.id] = x;
+    ids.push(x.id);
+    BANK.questions.push(x);
+  });
+  noteBatch(sid, "append", ids);
+  var ok = persistBank(sid);
+  var rep = importReport(all, add);
+  rep.dup = dd.dup;
+  importStage("done");
+  if (!add.length) {
+    /* 一模一样重导一遍：不写盘、不出「撤销」，免得留下一次空批次。
+       统计按「文件里能收录几题」算，重复单独报，别把 9 道重复说成「缺选项 9」 */
+    var rep0 = importReport(all, usable);
+    rep0.dup = usable.length;
+    importDone({
+      ok: true, kind: "append", big: 0, title: "没有新增", icon: "—",
+      name: s.name, sub: "这 " + usable.length + " 题都已经在「" + s.name + "」里了，没有重复添加",
+      rep: rep0, undo: null, skipped: ""
+    });
+    renderAll();
+    return;
+  }
+  importDone({
+    ok: ok, kind: "append", big: ok ? add.length : 0, title: ok ? "已追加" : "没能保存",
+    name: s.name, sub: ok ? "新增 " + add.length + " 题，现在共 " + (before + add.length) + " 题"
+      : "写文件失败，这次追加没有生效，原题库未受影响",
+    rep: rep, undo: ok && ids.length ? { sid: sid, ids: ids } : null,
+    skipped: impSkipNote(all, usable)
+  });
+  if (!ok) { revertIds(ids); }
+  save();
+  renderAll();
+}
+/* 覆盖同名题库：题换掉，id 也换掉——旧题的做题记录跟着旧 id 一起消失，
+   「换个题号继续刷」不会把两道不同的题记成同一道。这一条按约定不保留旧版。 */
+function finishOver(sid, all, usable, displayName) {
+  var s = subjectOf(sid);
+  if (!s) { finishImport(all, usable, displayName); return; }
+  var olds = bankQs(sid), oldIds = olds.map(function (q) { return q.id; });
+  BANK.questions = BANK.questions.filter(function (q) { return q.subject !== sid; });
+  oldIds.forEach(function (id) { delete byId[id]; delete prog[id]; });
+  Object.keys(resume).forEach(function (k) { if (k.indexOf(sid + "|") === 0) delete resume[k]; });
+  var taken = {}, seq = 0, ids = [];
+  usable.forEach(function (x) {
+    while (taken[sid + "-" + seq]) seq++;
+    x.id = sid + "-" + seq;
+    taken[x.id] = 1;
+    x.subject = sid;
+    x.source = importName;
+    byId[x.id] = x;
+    ids.push(x.id);
+    BANK.questions.push(x);
+  });
+  usable.forEach(function (x, i) { x.num = i + 1; });
+  s.file = importName;
+  s.meta = { importedAt: Date.now(), overwritten: true, batches: [{ at: Date.now(), kind: "over", added: ids, n: ids.length }] };
+  var ok = persistBank(sid);
+  importStage("done");
+  importDone({
+    ok: ok, kind: "over", big: ok ? usable.length : 0, title: ok ? "已覆盖" : "没能保存",
+    name: s.name, sub: ok ? "原来的 " + olds.length + " 题已替换，无法恢复" : "写文件失败，原题库未受影响",
+    rep: importReport(all, usable), undo: null, skipped: impSkipNote(all, usable)
+  });
+  save();
+  renderAll();
+}
+/* 撤销刚才那一次导入：只撤「这一次新增的题」，之前的题和进度不动。
+   新建的库直接整库删掉；追加的按 id 摘掉再重排题号。 */
+var lastImport = null;
+function undoImport() {
+  var L = lastImport;
+  if (!L) return;
+  lastImport = null;
+  if (L.kind === "new") {
+    if (removeBank(L.sid)) toast("已撤销：题库已删除");
+    closeTop();
+    return;
+  }
+  var drop = {}, i;
+  for (i = 0; i < L.ids.length; i++) drop[L.ids[i]] = 1;
+  BANK.questions = BANK.questions.filter(function (q) { return !drop[q.id]; });
+  for (i = 0; i < L.ids.length; i++) { delete byId[L.ids[i]]; delete prog[L.ids[i]]; }
+  var keep = bankQs(L.sid);
+  keep.forEach(function (q, k) { q.num = k + 1; });
+  persistBank(L.sid);
+  save();
+  renderAll();
+  closeTop();
+  toast("已撤销：移除了这次导入的 " + L.ids.length + " 题");
+}
+window.undoImport = undoImport;
+function revertIds(ids) {
+  var drop = {};
+  ids.forEach(function (id) { drop[id] = 1; });
+  BANK.questions = BANK.questions.filter(function (q) { return !drop[q.id]; });
+  ids.forEach(function (id) { delete byId[id]; });
+}
+/* 预览里被取消勾选的题要单独报一句：不然「认出 152 / 导入 140」看着像丢题 */
+function impSkipNote(all, usable) {
+  var okTotal = all.filter(usableQ).length;
+  return okTotal > usable.length
+    ? "本次按勾选导入 " + usable.length + " 题，另有 " + (okTotal - usable.length) + " 题没有勾选。" : "";
+}
+/* 结果页只有这一个版式：新建 / 追加 / 覆盖共用，避免三种流程写出三种口径 */
+function importDone(o) {
+  document.getElementById("sheet3").innerHTML =
+    '<div class="handle"></div><div class="glass" style="position:static;transform:none;opacity:1;visibility:visible;max-width:none;width:auto;box-shadow:none">' +
+      '<div class="icon">' + (o.icon || (o.ok ? "✓" : "!")) + "</div>" +
+      '<div class="big">' + o.big + "</div>" +
+      "<h2>" + esc(o.title) + "</h2><p>" + esc(o.name) + "　" + esc(o.sub) + "</p></div>" +
+    '<div class="legend" style="margin:0 0 8px">' + importLine(o.rep) + "</div>" +
+    (o.skipped ? '<div class="legend" style="margin:0 0 16px">' + esc(o.skipped) + "</div>" : "") +
+    (o.ok
+      ? '<button class="sheet-act" onclick="closeTop();goTab(&quot;bank&quot;)">去看这个题库</button>' +
+        (o.undo
+          ? '<button class="imp-ghost" style="width:100%;margin:10px 0 0" ' +
+            'onclick="undoImport()">撤销这次导入</button>'
+          : o.kind === "over"
+            ? '<div class="sl-hint" style="margin:12px 0 0">覆盖是不可撤销的：旧题已经被替换，只能重新导一份。</div>'
+            : "")
+      : '<button class="sheet-act" onclick="openImport()">重新导入</button>');
+  lastImport = o.undo ? { kind: o.undo.kind || (o.undo.ids ? "append" : "new"), sid: o.undo.sid, ids: o.undo.ids || [] } : null;
+}
 function finishImport(all, usable, displayName) {
   var r = saveImportBank(displayName || importName, usable, importName);
   var saved = r.ok, subj = r.subj;
+  if (saved) noteBatch(r.sid, "new", usable.map(function (q) { return q.id; }));
   importStage("done");
-  var rep = importReport(all, usable);
-  document.getElementById("sheet3").innerHTML =
-    '<div class="handle"></div><div class="glass" style="position:static;transform:none;opacity:1;visibility:visible;max-width:none;width:auto;box-shadow:none">' +
-      '<div class="icon">' + (saved ? "✓" : "!") + "</div>" +
-      '<div class="big">' + (saved ? usable.length : 0) + "</div>" +
-      "<h2>" + (saved ? "导入成功" : "没能保存") + "</h2><p>" + esc(subj.name) + "　" +
-      (saved ? "已存到本机" : "写文件失败，题库未加入列表，请检查存储空间后重试") + "</p></div>" +
-    '<div class="legend" style="margin:0 0 16px">' + importLine(rep) + "</div>" +
-    (saved
-      ? '<button class="sheet-act" onclick="closeTop();goTab(&quot;bank&quot;)">去看这个题库</button>'
-      : '<button class="sheet-act" onclick="openImport()">重新导入</button>');
+  importDone({
+    ok: saved, kind: "new", big: saved ? usable.length : 0, title: saved ? "导入成功" : "没能保存",
+    name: subj.name,
+    sub: saved ? "已存到本机" : "写文件失败，题库未加入列表，请检查存储空间后重试",
+    rep: importReport(all, usable),
+    undo: saved ? { kind: "new", sid: r.sid, ids: [] } : null,
+    skipped: impSkipNote(all, usable)
+  });
   save();
   renderAll();
 }
@@ -1552,10 +1942,15 @@ function bankNameOk() {
 }
 window.onImportError = function (msg) {
   var sh = document.getElementById("sheet3");
-  if (!sh || !sh.classList.contains("on")) { toast(msg); return; }
+  if (!sh || !sh.classList.contains("on")) { toast(String(msg).split("\n")[0]); return; }
+  /* 失败原因可能带一行「原文片段」，分行显示才看得清是哪一句话 */
+  var body = esc(msg).replace(/\n/g, "<br>");
   sh.innerHTML = '<div class="handle"></div><h2>导入失败</h2>' +
-    '<div class="note" style="margin:0 0 18px">' + esc(msg) + "</div>" +
-    '<button class="sheet-act" onclick="openImport()">重试</button>';
+    '<div class="note" style="margin:0 0 18px;line-height:1.65">' + body + "</div>" +
+    '<div class="sheet-pair">' +
+      '<button class="sheet-act" onclick="openImport()">重新选择</button>' +
+      '<button class="sheet-act2" onclick="openFS(&quot;sample&quot;)">看格式举例</button>' +
+    "</div>";
 };
 
 /* ================= 已导入 / 已隐藏题库的注册表 ================= */
@@ -1981,7 +2376,9 @@ function mcpEditQuestions(args) {
     throw new Error("add 要带 question：{type, stem, options?, answer?, explain?, ref?}");
   var nq = agentQuestion(item);
   if (!nq) throw new Error("这道题不合格：题型不认识、题干为空，或客观题缺答案或缺选项；原文没有的不要自己补");
-  if (!usableQ(nq)) throw new Error("缺答案或缺选项，不能收进题库");
+  /* 大肥鱼写入这一路要更严：导入是「原样收下用户的文件」，模型写题则必须自带答案，
+     否则它会把没答案的题一路塞进题库 */
+  if (!usableQStrict(nq)) throw new Error("缺答案或缺选项，不能收进题库");
   var dup = null;
   qs.forEach(function (q) { if (!dup && qKey(q) === qKey(nq)) dup = q; });
   if (dup) throw new Error("题库里已经有这道题（id " + dup.id + "），没有重复添加");

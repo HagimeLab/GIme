@@ -25,7 +25,7 @@ const CSS_FILE = path.join(ASSETS, "style.css");
    ui/openui-signatures.js 是构建时从 bundle 导出的小文件（约 3.5KB），
    系统提示靠它拿组件签名，因此必须同步加载。 */
 const CORE_JS = "ui/openui-core.js";
-const JS_FILES = ["ui/openui-signatures.js", "ui/openui-ui.js", "app-core.js", "app-admin.js", "app-plan.js", "app-chat.js", "app-bili.js"];
+const JS_FILES = ["ui/openui-signatures.js", "ui/openui-ui.js", "app-core.js", "bank-parse.js", "app-admin.js", "app-plan.js", "app-chat.js", "app-bili.js", "app-douyin.js", "gap-fix.js"];
 
 let pass = 0;
 const fails = [];
@@ -43,6 +43,12 @@ const skeletonHtml = fs.readFileSync(HTML, "utf8");
 const cssSource = fs.readFileSync(CSS_FILE, "utf8");
 const coreSource = fs.readFileSync(path.join(ASSETS, CORE_JS), "utf8");
 const jsSources = JS_FILES.map((f) => fs.readFileSync(path.join(ASSETS, f), "utf8"));
+/* 按文件名取源码，别用下标：脚本清单里插一个文件就会把后面全部错位
+   （v1.2.0 抽出 bank-parse.js 时，直接按下标取的 HITL 断言当场假红 18 条） */
+const SRC_UI = jsSources[JS_FILES.indexOf("ui/openui-ui.js")];
+const SRC_CORE = jsSources[JS_FILES.indexOf("app-core.js")];
+const SRC_ADMIN = jsSources[JS_FILES.indexOf("app-admin.js")];
+const SRC_CHAT = jsSources[JS_FILES.indexOf("app-chat.js")];
 
 section("[1] 页面脚本语法");
 try {
@@ -104,11 +110,27 @@ function makeElement(id) {
       }
     },
     setAttribute: (k, v) => { el["attr_" + k] = v; },
-    getAttribute: (k) => el["attr_" + k],
+    getAttribute: (k) => el["attr_" + k] === undefined ? null : el["attr_" + k],
+    /* 真 DOM 的属性三件套要被完整实现：closeLayer 会 removeAttribute("data-lock")，
+       桩里少这一个方法，整条收面板路径在测试里直接抛异常，后面的用例全都跑不到。 */
+    removeAttribute: (k) => { delete el["attr_" + k]; },
+    hasAttribute: (k) => el["attr_" + k] !== undefined,
     appendChild: (c) => { el.children.push(c); if (c) c.parentNode = el; return c; },
     /* 渲染层用的是 append（多参），只实现 appendChild 的话卡片在测试里根本画不出来 */
     append: (...cs) => { for (const c of cs) if (c) { el.children.push(c); c.parentNode = el; } },
     remove: () => {},
+    /* 气泡/提示这类节点的收尾都走 parentNode.removeChild，桩里补上这个方法，
+       否则「答完滑走」这条路径在测试里直接抛 */
+    removeChild: (c) => {
+      const i = el.children.indexOf(c);
+      if (i >= 0) el.children.splice(i, 1);
+      if (c) c.parentNode = null;
+      return c;
+    },
+    insertBefore: (c) => { el.children.unshift(c); if (c) c.parentNode = el; return c; },
+    replaceChild: (n, o) => { const i = el.children.indexOf(o); if (i >= 0) el.children[i] = n; if (n) n.parentNode = el; return o; },
+    contains: (c) => c === el || el.children.indexOf(c) >= 0,
+    cloneNode: () => makeElement(el.id),
     querySelector: (sel) => stubWalk(el, String(sel || ""), [])[0] || null,
     querySelectorAll: (sel) => stubWalk(el, String(sel || ""), []),
     getBoundingClientRect: () => ({ top: 0, left: 0, bottom: 0, right: 0, width: 0, height: 0 }),
@@ -158,7 +180,10 @@ const doc = {
   createElementNS: (ns, t) => makeElement("svg-" + t),
   createDocumentFragment: () => makeElement("frag"),
   addEventListener: () => {},
-  documentElement: makeElement("html")
+  documentElement: makeElement("html"),
+  /* 页面多处在 document.body 上挂状态类（qinBig / drawer 等），桩里没有 body 的话
+     一进答题渲染就抛，后面的用例全被挡住 */
+  body: makeElement("body")
 };
 const storage = new Map();
 const sandbox = {
@@ -178,7 +203,10 @@ const sandbox = {
   clearTimeout: () => {},
   setInterval: () => 0,
   clearInterval: () => {},
-  alert: () => {}
+  alert: () => {},
+  /* 动画收尾会读当前 opacity；桩里返回元素自身的 style，读不到就给空串 */
+  getComputedStyle: (el) => (el && el.style) || {},
+  matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} })
 };
 sandbox.window = sandbox;
 sandbox.globalThis = sandbox;
@@ -283,10 +311,10 @@ ok("第 2 题识别为判断题", parsed[1] && parsed[1].type === "judge", parse
 ok("第 3 题无答案", parsed[2] && parsed[2].answer.length === 0);
 const usable = parsed.filter(sandbox.usableQ);
 const rep = sandbox.importReport(parsed, usable);
-ok("可判分 2 题", rep.usable === 2, "实际 " + rep.usable);
+ok("可收录 3 题（含 1 道无答案）", rep.usable === 3, "实际 " + rep.usable);
 ok("无答案 1 题（不再恒为 0）", rep.noans === 1, "实际 " + rep.noans);
-ok("统计三项相加等于总数", rep.usable + rep.noans + rep.dropped === rep.total,
-   [rep.usable, rep.noans, rep.dropped, rep.total].join("+"));
+ok("可收录 + 收不进来 = 总数（无答案算在可收录里）", rep.usable + rep.dropped === rep.total,
+   [rep.usable, rep.dropped, rep.total].join("+"));
 
 /* 主观题：题型标记优先，参考答案单独存 ref，永远不进自动判分 */
 const subjSample = [
@@ -316,6 +344,19 @@ ok("客观题不受影响（第 3 题仍是单选 B）", sp[2] && sp[2].type ===
    sp[2] && (sp[2].type + "/" + sp[2].answer.join("")));
 ok("没写题型标记但有横线也按填空收", sp[3] && sp[3].type === "fill", sp[3] && sp[3].type);
 
+/* 4a01. 「判断题：……」写在题干最前面、又没有答案：仍是判断题，选项补正确/错误 */
+const jd = sandbox.parseBankText([
+  "1、判断题：容器共享宿主机内核。",
+  "2、判断题：Pod 是最小调度单元。",
+  "答案：对"
+].join("\n"));
+ok("题干开头的「判断题：」也算题型标签", jd[0] && jd[0].type === "judge", jd[0] && jd[0].type);
+ok("无答案的判断题补上正确/错误两项，答案留空",
+   jd[0] && jd[0].options.length === 2 && jd[0].options[0][1] === "正确" && jd[0].answer.length === 0 &&
+   sandbox.usableQ(jd[0]), JSON.stringify(jd[0] && jd[0].options));
+ok("有答案的判断题照旧判对错", jd[1] && jd[1].type === "judge" && jd[1].answer.join("") === "A",
+   jd[1] && (jd[1].type + "/" + jd[1].answer.join("")));
+
 const spUsable = sp.filter(sandbox.usableQ);
 const spRep = sandbox.importReport(sp, spUsable);
 ok("主观题计入收录数", spRep.usable === 4, "实际 " + spRep.usable);
@@ -325,6 +366,44 @@ ok("分题型统计：单选 1", spRep.by.single === 1, "实际 " + spRep.by.sin
 ok("主观题不算「无答案」", spRep.noans === 0, "实际 " + spRep.noans);
 ok("缺参考答案单独计数", spRep.noRef === 0, "实际 " + spRep.noRef);
 ok("结果统计行包含题型明细", sandbox.importLine(spRep).indexOf("填空 2") >= 0);
+
+/* 4a0. 无答案题库：整份稿子没有一个「答案：」也要能收进来，能刷但不判分 */
+const noAnsDoc = [
+  "1、下列哪个是容器编排平台？",
+  "A、Docker",
+  "B、Kubernetes",
+  "2、进程与线程的主要区别是什么？",
+  "A、有没有独立地址空间",
+  "B、能不能并发",
+  "3、HTTP 默认端口是 ______。",
+  "4、简述 TCP 三次握手的过程。"
+].join("\n");
+const naQs = sandbox.parseBankText(noAnsDoc);
+const naOk = naQs.filter(sandbox.usableQ);
+const naRep = sandbox.importReport(naQs, naOk);
+ok("无答案题库整份都能收进来", naQs.length === 4 && naRep.usable === 4,
+   naQs.length + "/" + naRep.usable);
+ok("无答案只算「不判分」，不算「没收」", naRep.dropped === 0 && naRep.noans === 2,
+   JSON.stringify(naRep));
+ok("无答案的客观题在答题侧认得出来", naQs[0] &&
+   (naQs[0].type === "single" || naQs[0].type === "multi") && naQs[0].answer.length === 0 &&
+   naQs[2].type === "fill" && String(naQs[2].ref || "") === "",
+   JSON.stringify([naQs[0] && naQs[0].type, naQs[2] && naQs[2].type]));
+ok("统计行说清「可作答、不判分」，不写成未收录",
+   sandbox.importLine(naRep).indexOf("无答案 2（可作答、不判分）") >= 0 &&
+   sandbox.importLine(naRep).indexOf("收不进来") < 0, sandbox.importLine(naRep));
+
+/* 4a00. 选择题只认出一个选项：题型多半认错了（其实是填空），降级而不是丢掉 */
+const oneOpt = sandbox.parseBankText([
+  "1、容器的镜像仓库地址 ______",
+  "A、harbor.example.com"
+].join("\n"));
+ok("单选只认出一个选项时降级成填空题", oneOpt[0] && oneOpt[0].type === "fill",
+   oneOpt[0] && oneOpt[0].type);
+ok("降级后唯一的选项并回题干，答案清空，仍然收得进来",
+   oneOpt[0] && oneOpt[0].options.length === 0 && oneOpt[0].answer.length === 0 &&
+   oneOpt[0].stem.indexOf("harbor.example.com") >= 0 && sandbox.usableQ(oneOpt[0]),
+   JSON.stringify(oneOpt[0]));
 
 /* 4a. 用户 2026-10-20 报的那份 ICT 题源排版（图一，md 与 pdf 是同一份稿子）：
    「第N题」标题 + 「题目：」标签 + 四个选项挤在一行 + 代码块。
@@ -382,11 +461,297 @@ ok("「选项：」标签行也能拆出四个选项", lb[2] && lb[2].options.le
 ok("「答案解析：」整条进解析，不留光杆标签", lb[2] && lb[2].explain.indexOf("lpad") >= 0
    && lb[2].options[3][1].indexOf("答案") < 0, lb[2] && JSON.stringify([lb[2].explain, lb[2].options[3]]));
 ok("**加粗** 星号不进解析", lb[2] && lb[2].explain.indexOf("**") < 0, lb[2] && lb[2].explain);
-ok("第 4 题没答案 → 不算可判分", lb[3] && lb[3].answer.length === 0 && !sandbox.usableQ(lb[3]));
+ok("第 4 题没答案也照样收录（进库不判分）", lb[3] && lb[3].answer.length === 0 && sandbox.usableQ(lb[3]));
 const lbRep = sandbox.importReport(lb, lb.filter(sandbox.usableQ));
-ok("这份稿子可判分 3 题", lbRep.usable === 3, "实际 " + lbRep.usable);
+ok("这份稿子可收录 4 题", lbRep.usable === 4, "实际 " + lbRep.usable);
 ok("题号从中间开始也认（第12题起的截稿）", sandbox.parseBankText(
    "第12题\n题目：下列哪个是集群？\nA、x B、y\n答案：A").length === 1);
+
+/* ---------- 4c. v1.2：题号 / 选项 / 答案三个族的扩展，以及解析报告 ----------
+   这一批全部来自「排版不同就整份认不出」的真实痛点：括号题号、①式选项、
+   【答案】B、纯数字答案、页码与页眉混在正文里、章节标题被拼进上一题。 */
+section("[4c] 导入解析增强：题号族 / 序号选项 / 答案变形 / 章节页码 / 报告");
+
+/* 括号题号 + ①式选项 + 【答案】外壳 */
+const famAText = [
+  "（1）以下哪个是可靠传输协议？",
+  "①UDP ②TCP ③ICMP",
+  "【答案】②",
+  "（2）HTTP 默认端口是 80。",
+  "答案：正确"
+].join("\n");
+const famA = sandbox.parseBankText(famAText);
+ok("「（1）」式题号认得出 2 题", famA.length === 2, "实际 " + famA.length);
+ok("①式选项映射成 A/B/C 三项", famA[0] && famA[0].options.length === 3
+   && famA[0].options[1][0] === "B" && famA[0].options[1][1] === "TCP",
+   famA[0] && JSON.stringify(famA[0].options));
+ok("【答案】② 解成 B", famA[0] && famA[0].answer.join("") === "B", famA[0] && famA[0].answer.join(""));
+ok("【答案】那一行没混进选项正文", famA[0] && famA[0].options.every((o) => o[1].indexOf("答案") < 0));
+
+/* Q 前缀题号 + 纯数字答案（有选项时才按序号解） */
+const famB = sandbox.parseBankText([
+  "Q1 以下哪项是容器编排平台？",
+  "A. Docker",
+  "B. Kubernetes",
+  "答案：2",
+  "Q2 下列哪个是传输层协议？",
+  "A. TCP B. HTTP",
+  "答案 1"
+].join("\n"));
+ok("Q1/Q2 题号认得出 2 题", famB.length === 2, "实际 " + famB.length);
+ok("「答案：2」按序号解成 B", famB[0] && famB[0].answer.join("") === "B", famB[0] && famB[0].answer.join(""));
+ok("「答案 1」（无冒号）也认", famB[1] && famB[1].answer.join("") === "A", famB[1] && famB[1].answer.join(""));
+
+/* 页码 / 页眉 / 章节标题 */
+const famC = sandbox.parseBankText([
+  "ICT 省赛题库",
+  "第一章 数据库基础",
+  "1、以下哪个命令列出数据库角色？",
+  "A、\\du B、dr",
+  "答案：A",
+  "ICT 省赛题库",
+  "12",
+  "2、以下哪个是范围分区关键字？",
+  "A、RANGE B、LIST",
+  "答案：A",
+  "ICT 省赛题库"
+].join("\n"));
+ok("重复页眉与页码不制造新题（正文 2 题）", famC.length === 2, "实际 " + famC.length);
+ok("章节标题记成 unit，不并进题干", famC[0] && famC[0].unit.indexOf("第一章") === 0
+   && famC[0].stem.indexOf("第一章") < 0, famC[0] && (famC[0].unit + " / " + famC[0].stem));
+ok("页码行没被拼进题干", famC[0] && famC[0].stem.indexOf("12") < 0, famC[0] && famC[0].stem);
+ok("报告里记了页眉页码的跳过行数", famC.report && famC.report.stats.skipped >= 2,
+   famC.report && JSON.stringify(famC.report.stats));
+ok("报告里题号行 / 答案行计数对得上", famC.report && famC.report.stats.numLines === 2
+   && famC.report.stats.ansLines === 2, famC.report && JSON.stringify(famC.report.stats));
+ok("报告里列了章节清单", famC.report && famC.report.units.length === 1
+   && famC.report.units[0].indexOf("第一章") === 0, famC.report && JSON.stringify(famC.report.units));
+
+/* 跳号：靠前瞻到「答案行」把它认回来 */
+const famD = sandbox.parseBankText([
+  "1、第一题？", "A、甲", "B、乙", "答案：A",
+  "17、突然跳到十七题？", "A、甲", "B、乙", "答案：B"
+].join("\n"));
+ok("跳号 16 行但后面有答案 → 仍当成新题", famD.length === 2 && famD[1].num === 17,
+   famD.length + " / " + (famD[1] && famD[1].num));
+
+/* 题干里出现「答案：」不能被截断 */
+const famE = sandbox.parseBankText([
+  "1、下列关于答案：这一说法正确的是？", "A、是", "B、否", "答案：A"
+].join("\n"));
+ok("题干里的「答案：」不再截断题干", famE[0] && famE[0].stem.indexOf("答案：这一说法") >= 0,
+   famE[0] && famE[0].stem);
+
+/* 全角点与冒号作分隔符 */
+const famF = sandbox.parseBankText([
+  "第1题", "题目：下列哪项属于字符处理函数？", "A．lpad", "B．bitand", "答案：A",
+  "第2题", "题目：哪个是位运算函数？", "A：bitand", "B：lpad", "答案：A"
+].join("\n"));
+ok("「A．」「A：」两种分隔符都能拆出选项", famF.length === 2
+   && famF[0].options.length === 2 && famF[1].options.length === 2,
+   JSON.stringify(famF.map((q) => q.options.length)));
+
+/* 判断词的扩展 */
+const famG = sandbox.parseBankText([
+  "1、TCP 是可靠传输协议。", "答案：对",
+  "2、UDP 提供可靠传输。", "答案：F"
+].join("\n"));
+ok("「答案：对」判成判断题且为 A", famG[0] && famG[0].type === "judge" && famG[0].answer.join("") === "A",
+   famG[0] && famG[0].type + "/" + famG[0].answer.join(""));
+ok("「答案：F」判成判断题且为 B", famG[1] && famG[1].type === "judge" && famG[1].answer.join("") === "B",
+   famG[1] && famG[1].type + "/" + famG[1].answer.join(""));
+
+/* 多选的 ①③ 写法 */
+const famH = sandbox.parseBankText([
+  "1、以下哪些是传输层协议？", "A、TCP", "B、UDP", "C、IP", "答案：①③"
+].join("\n"));
+ok("「答案：①③」解成多选 A、C", famH[0] && famH[0].type === "multi"
+   && famH[0].answer.join("") === "AC", famH[0] && famH[0].type + "/" + famH[0].answer.join(""));
+
+/* 无答案题进 issues，且带行号 */
+ok("无答案题在报告里点名到行", (() => {
+  const iss = parsed.report.issues || [];
+  return iss.some((x) => x.kind === "no-answer" && x.line > 0);
+})(), JSON.stringify((parsed.report.issues || []).slice(0, 3)));
+ok("像题号却接不上答案时给 num-suspect 告警", (() => {
+  const bad = sandbox.parseBankText(["1、第一题？", "A、甲", "B、乙", "答案：A",
+    "9）这一行像题号，但后面既没选项也没答案"].join("\n"));
+  return (bad.report.issues || []).some((x) => x.kind === "num-suspect");
+})());
+
+/* 识别结果面板：解析完先给勾选清单，点「导入」才落盘 */
+sandbox.runImport("增强样本.md", famAText);   // 只为走一遍面板渲染
+const impPrevHtml = String(sandbox.document.getElementById("sheet3").innerHTML);
+ok("解析后先出「识别结果」面板", impPrevHtml.indexOf("识别结果") >= 0 && impPrevHtml.indexOf("imp-q") >= 0,
+   impPrevHtml.slice(0, 120));
+ok("面板上写明认出多少题、可收录多少题", impPrevHtml.indexOf("认出") >= 0 && impPrevHtml.indexOf("可收录") >= 0);
+ok("面板有三栏：逐题 / 未收录 / 告警", impPrevHtml.indexOf("未收录") >= 0 && impPrevHtml.indexOf("告警") >= 0);
+while (sandbox.openLayers.length) sandbox.closeTop();
+
+/* 4e. 几百上千道题时的逐题清单：分片渲染 + 全选（一次性铺 1000 张卡片会滚不动） */
+section("[4e] 大题库的逐题清单");
+const bigText = Array.from({ length: 300 }, (_, i) =>
+  `${i + 1}、第 ${i + 1} 道题干（　）。\nA、甲\nB、乙\n答案：A`).join("\n");
+sandbox.openImportPreview(sandbox.parseBankText(bigText));
+const bigHtml = String(sandbox.document.getElementById("sheet3").innerHTML);
+const bigRows = (bigHtml.match(/class="imp-q/g) || []).length;
+ok("300 题的清单先只画 60 行", bigRows === 60 && bigHtml.indexOf("已显示 60 / 300") >= 0,
+   bigRows + " 行");
+ok("题多的库题干压成单行（dense）", /class="imp-list dense"/.test(bigHtml));
+ok("清单上方有「已选 / 总数」和全选按钮",
+   bigHtml.indexOf("imp-bar") >= 0 && /全(不)?选/.test(bigHtml));
+ok("计数条不叫 impBar（那是顶部进度条的 id，重名会把进度条弄丢）",
+   bigHtml.indexOf('id="impCountBar"') >= 0 && bigHtml.indexOf('id="impBar"') < 0);
+ok("续页只拼新增的那 60 行",
+   (sandbox.impRowsRange(60, 120).match(/class="imp-q/g) || []).length === 60);
+ok("换一栏回到第一页", (() => { sandbox.impSetTab("miss"); return sandbox.impShown === 60; })());
+sandbox.impSetTab("all");
+/* 默认全选，头一下就全不选，再点一下全选回来 */
+ok("点一下全不选 → 0", (() => { sandbox.impToggleAll(); return sandbox.impCount() === 0; })(),
+   String(sandbox.impCount()));
+ok("再点一下全选 → 300 题全选中", (() => { sandbox.impToggleAll(); return sandbox.impCount() === 300; })(),
+   String(sandbox.impCount()));
+ok("行高是「一行一题」：不再给每道题套卡片",
+   //\.imp-q\s*\{[^}]*border-bottom: 1px solid/.test(cssSource) &&
+   /\.imp-list\.dense \.imp-q \.tx\s*\{[^}]*nowrap/.test(cssSource));
+while (sandbox.openLayers.length) sandbox.closeTop();
+
+
+/* ---------- 4d. P1/P2：分片解析 / 真实进度 / 入库方式 / 跨库去重 / 撤销 / 章节 ---------- */
+section("[4d] 分片解析 / 真实进度 / 入库方式 / 跨库去重 / 撤销 / 章节筛选");
+
+/* 解析器只有一份实现：app-admin 里只剩转发，换行数/性能问题不会两边各修一遍 */
+ok("解析器只在 bank-parse.js 里实现，app-admin 只有转发",
+   SRC_ADMIN.indexOf("function createParser") < 0 && /GimeParse\.parse\(/.test(SRC_ADMIN)
+   && SRC_ADMIN.indexOf("function parseChunked") < 0);
+ok("index.html 先加载 bank-parse.js 再加载 app-admin.js",
+   skeletonHtml.indexOf("bank-parse.js") >= 0
+   && skeletonHtml.indexOf("bank-parse.js") < skeletonHtml.indexOf("app-admin.js"));
+
+/* 分片 = 同步：同一份稿子两条路必须给出同一批题 */
+const manyQ = Array.from({ length: 40 }, (_, i) =>
+  [(i + 1) + "、第" + (i + 1) + "题题干", "A、甲", "B、乙", "答案：A"].join("\n")).join("\n");
+const chunkRun = (() => {
+  let out = null, lastP = -1, mono = true, calls = 0;
+  sandbox.GimeParse.parseChunked(manyQ, {
+    chunkLines: 50,
+    onProgress: (f) => { calls++; if (f < lastP) mono = false; lastP = f; }
+  }, (qs) => { out = qs; });
+  return { out, lastP, mono, calls };
+})();
+const syncQs = sandbox.parseBankText(manyQ);
+ok("分片解析和同步解析结果一致",
+   chunkRun.out && chunkRun.out.length === syncQs.length
+   && chunkRun.out.map((q) => q.stem).join("|") === syncQs.map((q) => q.stem).join("|"),
+   chunkRun.out && chunkRun.out.length + "/" + syncQs.length);
+ok("分片进度单调递增并收在 100%",
+   chunkRun.mono && chunkRun.lastP === 1 && chunkRun.calls > 1,
+   JSON.stringify([chunkRun.calls, chunkRun.lastP, chunkRun.mono]));
+
+/* 进度条：阶段区间折算，不再是一组写死的常量 */
+sandbox.importStage("extract", 50);
+const pExtract = sandbox.document.getElementById("impFill").style.width;
+sandbox.importStage("read");
+const pRead = sandbox.document.getElementById("impFill").style.width;
+sandbox.importStage("done");
+const pDone = sandbox.document.getElementById("impFill").style.width;
+ok("进度条按阶段区间折算（extract 50% → 34%）", pExtract === "34%", pExtract);
+ok("阶段起点也有刻度（read → 4%）", pRead === "4%", pRead);
+ok("done 收到 100%", pDone === "100%", pDone);
+
+/* 大稿闸门：超上限在门口拒绝，并告诉人怎么拆 */
+(() => {
+  const keep = sandbox.onImportError;
+  let msg = "";
+  sandbox.onImportError = (m) => { msg = m; };
+  sandbox.runImport("太大.md", "答".repeat(3000001));
+  sandbox.onImportError = keep;
+  ok("超过 300 万字的稿子挡在门外并给拆法", msg.indexOf("300") >= 0 && msg.indexOf("拆") >= 0, msg.slice(0, 80));
+})();
+
+/* 同名判定：忽略空格与大小写 */
+BANK.subjects.push({ id: "dupx", name: "真题 库", file: "a.md", count: 1, custom: true });
+ok("同名题库按「忽略空格/大小写」判定", sandbox.sameNameOf("真题库").length === 1
+   && sandbox.sameNameOf("真题库")[0].id === "dupx");
+ok("名字不一样就不算同名", sandbox.sameNameOf("真题集").length === 0);
+
+/* 追加：接着原题号排、跨库重复不收、撤销只退这一次 */
+const AP = "apbank";
+BANK.subjects.push({ id: AP, name: "追加库", file: "b.md", count: 2, custom: true });
+BANK.questions.push(
+  { id: AP + "-0", subject: AP, num: 1, stem: "老题一", type: "single", unit: "第一章",
+    options: [["A", "甲"], ["B", "乙"]], answer: ["A"], explain: "", ref: "" },
+  { id: AP + "-1", subject: AP, num: 2, stem: "老题二", type: "single", unit: "第二章",
+    options: [["A", "甲"], ["B", "乙"]], answer: ["B"], explain: "", ref: "" }
+);
+ok("章节清单按题目上的 unit 汇总", sandbox.bankUnitsOf(AP).join("/") === "第一章/第二章",
+   sandbox.bankUnitsOf(AP).join("/"));
+ok("subjQs 能只取某一章", sandbox.subjQs(AP, "", "第一章").length === 1);
+
+const addOnes = [
+  { num: 1, stem: "老题一", type: "single", options: [["A", "甲"], ["B", "乙"]], answer: ["A"], explain: "", ref: "" },
+  { num: 2, stem: "新题三", type: "single", options: [["A", "甲"], ["B", "乙"]], answer: ["B"], explain: "", ref: "" },
+  { num: 3, stem: "新题四", type: "judge", options: [["A", "正确"], ["B", "错误"]], answer: ["A"], explain: "", ref: "" }
+];
+sandbox.finishAppend(AP, addOnes, addOnes, "追加库");
+const apQs = sandbox.bankQs(AP);
+ok("追加只收不重复的题（重复 1 题被跳过）", apQs.length === 4, "n=" + apQs.length);
+ok("追加的题号接着原来的往后排", apQs.map((q) => q.num).join(",") === "1,2,3,4", apQs.map((q) => q.num).join(","));
+ok("追加后题库计数跟着更新", sandbox.subjectOf(AP).count === 4, String(sandbox.subjectOf(AP).count));
+ok("导入批次记在 meta 上（撤销要用）",
+   (sandbox.subjectOf(AP).meta.batches || []).some((b) => b.kind === "append" && b.n === 2));
+ok("结果页给「撤销这次导入」", String(sandbox.document.getElementById("sheet3").innerHTML).indexOf("撤销这次导入") >= 0);
+sandbox.undoImport();
+ok("撤销只摘掉这一次加的题", sandbox.bankQs(AP).length === 2, String(sandbox.bankQs(AP).length));
+ok("撤销后题号重排回 1、2", sandbox.bankQs(AP).map((q) => q.num).join(",") === "1,2");
+
+/* 追加：整本都是重复题时不写盘、不谎报「已追加」 */
+const allDup = [
+  { num: 1, stem: "老题一", type: "single", options: [["A", "甲"], ["B", "乙"]], answer: ["A"], explain: "", ref: "" },
+  { num: 2, stem: "老题二", type: "single", options: [["A", "甲"], ["B", "乙"]], answer: ["B"], explain: "", ref: "" }
+];
+sandbox.finishAppend(AP, allDup, allDup, "追加库");
+const dupHtml = String(sandbox.document.getElementById("sheet3").innerHTML);
+ok("全是重复题时不说「已追加」，改说「没有新增」",
+   dupHtml.indexOf("没有新增") >= 0 && dupHtml.indexOf("已追加") < 0);
+ok("全是重复题时一题不加、题数不动",
+   sandbox.bankQs(AP).length === 2 && sandbox.subjectOf(AP).count === 2,
+   sandbox.bankQs(AP).length + "/" + sandbox.subjectOf(AP).count);
+ok("没新增就不给撤销按钮，也不提覆盖不可撤销",
+   dupHtml.indexOf("撤销这次导入") < 0 && dupHtml.indexOf("覆盖是不可撤销") < 0);
+
+/* 覆盖：整本换掉、题号从 1 开始、不给撤销入口 */
+sandbox.finishOver(AP, addOnes.slice(1), addOnes.slice(1), "追加库");
+ok("覆盖后只剩这次导入的题", sandbox.bankQs(AP).length === 2, String(sandbox.bankQs(AP).length));
+ok("覆盖后题号从 1 重新排", sandbox.bankQs(AP).map((q) => q.num).join(",") === "1,2");
+ok("覆盖结果页写明不可恢复、不给撤销按钮",
+   String(sandbox.document.getElementById("sheet3").innerHTML).indexOf("无法恢复") >= 0
+   && String(sandbox.document.getElementById("sheet3").innerHTML).indexOf("撤销这次导入") < 0);
+ok("覆盖会清掉旧题（byId 里不留孤儿）", !sandbox.byId[AP + "-0"] || sandbox.byId[AP + "-0"].stem === "新题三");
+
+/* 章节筛选：只有 ≥2 章才出现，选章后题数跟着变 */
+sandbox.bankOpenId = AP;
+sandbox.setBankUnit(AP, "第一章");
+ok("选中章节后题数为该章题数", sandbox.stats(AP, "", "第一章").total === sandbox.subjQs(AP, "", "第一章").length);
+sandbox.setBankUnit(AP, "");
+
+sandbox.removeBank(AP);
+sandbox.removeBank("dupx");
+
+/* 旧内核的 flex gap 兜底：只碰 flex、只在量出「真没 gap」时才注入 */
+const GAPSRC = jsSources[JS_FILES.indexOf("gap-fix.js")] || "";
+const HTMLSRC = fs.readFileSync(path.join(ASSETS, "index.html"), "utf8");
+ok("gap-fix.js 在 JS_FILES 里且被 index.html 最后加载",
+   GAPSRC.length > 0
+   && /<script src="gap-fix\.js"><\/script>\s*<\/body>|gap-fix\.js"><\/script>/.test(HTMLSRC)
+   && HTMLSRC.lastIndexOf("gap-fix.js") > HTMLSRC.lastIndexOf("app-interactions.js"));
+ok("先量再改：新内核量出 gap 生效就直接 return，不叠双倍留白",
+   /flexGapWorks\(\)/.test(GAPSRC) && /if \(flexGapWorks\(\)\) return;/.test(GAPSRC));
+ok("只翻 display:flex 的规则（grid 本来支持 gap，别多compensate）",
+   /indexOf\("flex"\) < 0\) return ""/.test(GAPSRC) && !/display:grid[\s\S]{0,40}margin-left/.test(GAPSRC));
+ok("列方向补 margin-top、行方向补 margin-left",
+   /margin-top:" \+ g\.row/.test(GAPSRC) && /margin-left:" \+ g\.col/.test(GAPSRC));
+
 
 /* ---------- 4b. 装入一套测试题库，后面的练习/考试流程才有题可出 ---------- */
 section("[4b] 装入测试题库");
@@ -890,7 +1255,7 @@ ok("学习资料动作降为次操作（通栏/描边/非实心）",
    /\.study-card \.sc-go\s*\{[^}]*width:\s*100%/.test(cssSource) &&
    /\.study-card \.sc-go\s*\{[^}]*border:\s*1px solid/.test(cssSource) &&
    !/\.study-card \.sc-go\s*\{[^}]*background:\s*var\(--ink\)/.test(cssSource));
-ok("学习资料卡已从页面脚本移除", !/class="sc-go"/.test(jsSources[2]));
+ok("学习资料卡已从页面脚本移除", !/class="sc-go"/.test(SRC_CORE));
 ok("对话头部按钮热区补到 44px", /\.chat-head \.chat-cfg::before\s*\{[^}]*top:\s*-7px[^}]*bottom:\s*-7px/.test(cssSource));
 ok("联网开关用描边表示开启（不再是一颗实心块）",
    /\.chat-head \.chat-cfg\.chat-ico\.on\s*\{[^}]*border-color:\s*var\(--ink\)/.test(cssSource) &&
@@ -1010,13 +1375,13 @@ ok("原生桥里的举例文件名就是随包那个",
    javaSrc.indexOf('SAMPLE_ASSET = "' + path.basename(SAMPLE_MD) + '"') >= 0, path.basename(SAMPLE_MD));
 
 const ss = sandbox.parseBankText(sampleSrc);
-ok("举例自身解析出 8 道题", ss.length === 8, "实际 " + ss.length);
+ok("举例自身解析出 10 道题", ss.length === 10, "实际 " + ss.length);
 const ssRep = sandbox.importReport(ss, ss.filter(sandbox.usableQ));
-ok("举例里可判分 7 题", ssRep.usable === 7, "实际 " + ssRep.usable);
+ok("举例里可收录 10 题（无答案那道也算）", ssRep.usable === 10, "实际 " + ssRep.usable);
 ok("举例演示 1 道无答案", ssRep.noans === 1, "实际 " + ssRep.noans);
 ok("举例一道都没被静默丢掉", ssRep.dropped === 0, "实际 " + ssRep.dropped);
-ok("举例三项相加等于总数", ssRep.usable + ssRep.noans + ssRep.dropped === ssRep.total,
-   [ssRep.usable, ssRep.noans, ssRep.dropped, ssRep.total].join("+"));
+ok("举例可收录 + 丢掉 = 总数", ssRep.usable + ssRep.dropped === ssRep.total,
+   [ssRep.usable, ssRep.dropped, ssRep.total].join("+"));
 const types = ss.map((q) => q.type);
 ok("举例覆盖五种题型",
    ["single", "multi", "judge", "fill", "short"].every((t) => types.indexOf(t) >= 0), types.join(","));
@@ -1028,9 +1393,11 @@ ok("举例里填空题带参考答案",
    types.indexOf("fill") >= 0 ? String(ss[types.indexOf("fill")].ref) : "没有填空题");
 const dirty = ss.filter((q) => /题目\s*[:：]|题干\s*[:：]|选项\s*[:：]|```/.test(q.stem)).map((q) => q.stem);
 ok("题干里没有标签行或代码块围栏残留", dirty.length === 0, JSON.stringify(dirty));
-const noAns = ss[ss.length - 1];
-ok("举例最后一题就是那道无答案示范", noAns && noAns.answer.length === 0 && !sandbox.usableQ(noAns),
+const noAns = ss.filter((q) => !q.answer.length && sandbox.isObjective(q.type))[0];
+ok("举例里留了一道无答案示范", !!noAns && noAns.answer.length === 0,
    JSON.stringify(noAns && noAns.answer));
+ok("举例演示了①式选项与【答案】写法", ss.some((q) => q.options.length === 3
+   && q.options[0][1] === "TCP" && q.answer.join("") === "A"), "没有那道①式示范");
 
 W.openImport();
 const impHtml = String(W.document.getElementById("sheet3").innerHTML);
@@ -1181,10 +1548,10 @@ delete W.Android;
    把 initialize / tools/list / 四个工具 / 错误路径都走真实现。 */
 section("[14] v1.0.6：MCP 工具层");
 /* T1：schema 的真源在 Java ToolRegistry；桌面没有 Android 桥，
-   用一份 10 工具的最小 fixture 喂给页面缓存，验的是分发与顺序，不是 schema 内容。 */
+   用一份 12 工具的最小 fixture 喂给页面缓存，验的是分发与顺序，不是 schema 内容。 */
 const registryFixture = { tools: [
-  "list_banks", "import_bank", "list_questions", "write_explanations", "write_answers",
-  "create_plan", "update_plan", "delete_plan", "list_plans", "notify_phone"
+  "list_banks", "import_bank", "list_questions", "write_explanations", "write_answers", "edit_questions",
+  "ask_user", "create_plan", "update_plan", "delete_plan", "list_plans", "notify_phone"
 ].map((name) => ({
   name,
   description: name === "write_answers" || name === "write_explanations"
@@ -1209,9 +1576,9 @@ ok("未知协议版本回退到本机支持的版本",
    mcp(2, "initialize", { protocolVersion: "1999-01-01" }).result.protocolVersion);
 const mcpList = mcp(3, "tools/list");
 const toolNames = mcpList.result.tools.map((t) => t.name);
-ok("题库五个工具仍在（与方案工具合计 10 个）",
-   ["list_banks", "import_bank", "list_questions", "write_explanations", "write_answers"]
-     .every((n) => toolNames.indexOf(n) >= 0) && toolNames.length === 10,
+ok("题库六个工具仍在（含询问，与方案工具合计 12 个）",
+   ["list_banks", "import_bank", "list_questions", "write_explanations", "write_answers", "edit_questions", "ask_user"]
+     .every((n) => toolNames.indexOf(n) >= 0) && toolNames.length === 12,
    toolNames.join(","));
 ok("tools/list 顺序 = Registry 固定顺序",
    toolNames.join(",") === registryFixture.tools.map((t) => t.name).join(","),
@@ -1229,14 +1596,14 @@ let mcpSaved = null;
 W.Android = { saveBank: (id, json) => { mcpSaved = [id, JSON.parse(json)]; return true; } };
 const dry = mcp(6, "tools/call", { name: "import_bank", arguments: { text: sampleSrc, dryRun: true } })
   .result.structuredContent;
-ok("dryRun 返回识别统计", dry.report.usable === 7 && dry.report.total === 8, JSON.stringify(dry.report));
+ok("dryRun 返回识别统计", dry.report.usable === 10 && dry.report.total === 10, JSON.stringify(dry.report));
 ok("dryRun 不写盘", mcpSaved === null);
 ok("dryRun 给前三题预览", dry.preview.length === 3 && dry.preview[0].options.length > 0);
 
 const imp = mcp(7, "tools/call", { name: "import_bank", arguments: { name: "MCP测试库", text: sampleSrc } })
   .result.structuredContent;
 ok("导入写盘一次且带完整题",
-   mcpSaved && mcpSaved[0] === imp.bank.id && mcpSaved[1].questions.length === 7,
+   mcpSaved && mcpSaved[0] === imp.bank.id && mcpSaved[1].questions.length === 10,
    mcpSaved && mcpSaved[1].questions.length);
 ok("导入后题库出现在 BANK",
    W.subjectOf(imp.bank.id) && W.subjectOf(imp.bank.id).name === "MCP测试库");
@@ -1254,7 +1621,7 @@ ok("单题结果带答案与解析字段",
    Array.isArray(single.questions[0].answer) && typeof single.questions[0].explain === "string");
 const many = mcp(9, "tools/call", { name: "list_questions", arguments: { bank: "MCP测试库", limit: 2, offset: 1 } })
   .result.structuredContent;
-ok("按名称分页提取", many.total === 7 && many.questions.length === 2, many.total + "/" + many.questions.length);
+ok("按名称分页提取", many.total === 10 && many.questions.length === 2, many.total + "/" + many.questions.length);
 
 mcpSaved = null;
 const w1 = mcp(10, "tools/call", { name: "write_explanations", arguments: {
@@ -1305,6 +1672,68 @@ if (subjQ) {
 } else {
   ok("主观题拒绝改选项答案", true);
 }
+
+/* 增删题目：edit_questions 一个工具两个动作，落盘都走同一份题库文件 */
+W.Android = { saveBank: (id, json) => { mcpSaved = [id, JSON.parse(json)]; return true; } };
+mcpSaved = null;
+const addQ = { type: "single", stem: "MCP 追加的一道题", options: ["甲", "乙", "丙"], answer: ["C"],
+               explain: "新加的解析" };
+const addPrev = mcp(20, "tools/call", { name: "edit_questions",
+  arguments: { bank: imp.bank.id, action: "add", question: addQ, dryRun: true } }).result.structuredContent;
+ok("新增 dryRun 只预览不写盘",
+   addPrev.dryRun === true && addPrev.action === "add" && addPrev.count === 11 && mcpSaved === null,
+   JSON.stringify(addPrev).slice(0, 140));
+const added = mcp(21, "tools/call", { name: "edit_questions",
+  arguments: { bank: imp.bank.id, action: "add", question: addQ } }).result.structuredContent;
+ok("新增写盘一次，题目进了文件与内存",
+   mcpSaved && mcpSaved[1].questions.length === 11 &&
+   mcpSaved[1].questions.some((q) => q.id === added.added.id && q.stem === addQ.stem) &&
+   W.BANK.questions.some((q) => q.id === added.added.id) && !!W.byId[added.added.id],
+   JSON.stringify(added).slice(0, 160));
+ok("新增题 id 唯一、题号接在末尾、题源跟着题库文件",
+   String(added.added.id).indexOf(imp.bank.id + "-") === 0 && added.added.num === 11 &&
+   W.byId[added.added.id].answer.join("") === "C" &&
+   W.byId[added.added.id].source === (W.subjectOf(imp.bank.id).file || "大肥鱼"),
+   JSON.stringify({ id: added.added.id, num: added.added.num, src: W.byId[added.added.id].source }));
+const dupAdd = mcp(22, "tools/call", { name: "edit_questions",
+  arguments: { bank: imp.bank.id, action: "add", question: addQ } }).result;
+ok("同一道题重复添加被拒", dupAdd.isError === true, JSON.stringify(dupAdd).slice(0, 140));
+const badAdd = mcp(23, "tools/call", { name: "edit_questions", arguments: {
+  bank: imp.bank.id, action: "add", question: { type: "single", stem: "没答案的题", options: ["甲", "乙"] } } }).result;
+ok("缺答案的新题不收", badAdd.isError === true, JSON.stringify(badAdd).slice(0, 140));
+
+/* 删除：做题记录 / 错题 / 收藏（都挂在 prog）与正在做的那一组一起清 */
+W.prog[added.added.id] = { n: 1, w: 1, last: 0, b: 1, t: 0, x: 0, in: 1 };
+W.S = { subject: imp.bank.id, mode: "practice", order: [added.added.id, qid], idx: 0, tf: "",
+        picks: {}, graded: {}, text: {}, self: {}, state: "", title: "", dur: 0 };
+mcpSaved = null;
+const delPrev = mcp(24, "tools/call", { name: "edit_questions",
+  arguments: { bank: imp.bank.id, action: "delete", id: added.added.id, dryRun: true } }).result.structuredContent;
+ok("删除 dryRun 先给出要删的题与剩余数量",
+   delPrev.dryRun === true && delPrev.action === "delete" && delPrev.count === 10 &&
+   delPrev.deleted.id === added.added.id && mcpSaved === null, JSON.stringify(delPrev).slice(0, 140));
+const del = mcp(25, "tools/call", { name: "edit_questions",
+  arguments: { bank: imp.bank.id, action: "delete", id: added.added.id } }).result.structuredContent;
+ok("删除写盘后文件里少一题",
+   mcpSaved && mcpSaved[1].questions.length === 10 &&
+   !mcpSaved[1].questions.some((q) => q.id === added.added.id), mcpSaved && mcpSaved[1].questions.length);
+ok("删除后内存、索引、做题记录一起清掉",
+   !W.BANK.questions.some((q) => q.id === added.added.id) &&
+   !W.byId[added.added.id] && !W.prog[added.added.id]);
+ok("删的是正在做的那题：会话跳到下一题，不清空整组",
+   W.S && W.S.order.length === 1 && W.S.order[0] === qid && W.S.idx === 0,
+   W.S && JSON.stringify({ n: W.S.order.length, i: W.S.idx }));
+const delOther = mcp(26, "tools/call", { name: "edit_questions",
+  arguments: { bank: imp.bank.id, action: "delete", id: "nb1-0" } }).result;
+ok("删别的题库的题被拒", delOther.isError === true, JSON.stringify(delOther).slice(0, 140));
+ok("action 只认 add / delete",
+   mcp(27, "tools/call", { name: "edit_questions",
+     arguments: { bank: imp.bank.id, action: "rename" } }).result.isError === true);
+W.Android = { saveBank: () => false };
+const delFail = mcp(28, "tools/call", { name: "edit_questions",
+  arguments: { bank: imp.bank.id, action: "delete", id: qid } }).result;
+ok("写盘失败返回工具错误，题还在内存里",
+   delFail.isError === true && !!W.byId[qid], JSON.stringify(delFail).slice(0, 140));
 
 /* 清理测试库：不碰 nb1，也不留题目/索引 */
 delete W.Android;
@@ -1398,6 +1827,17 @@ ok("执行回执写进对话",
 ok("待确认状态清空", !W.chatPendingTool);
 ok("工具结果同步到内存", W.byId["nb1-0"].explain === "agent 写的新解析", W.byId["nb1-0"].explain);
 
+/* 拍板搬到底部弹窗：卡片留着当依据，决定在弹窗里做 */
+const hitlSrc = SRC_CHAT;
+ok("预览之后会升起确认弹窗", /chatHitlAskSheet\(pend\);/.test(hitlSrc) && /function chatHitlAskSheet/.test(hitlSrc));
+ok("确认窗只有「按预览执行 / 先别执行」，外加自己写",
+   /options: \["按预览执行", "先别执行"\]/.test(hitlSrc));
+ok("自己写一句就交回模型重新准备变更（不落盘）",
+   /function chatHitlRedo/.test(hitlSrc) && /不按刚才那个预览执行/.test(hitlSrc));
+ok("点卡片按钮会先把弹窗收口，不会二次触发", /chatHitlClearSheet\(id\);/.test(hitlSrc));
+ok("面板没开时不弹确认（不把决定散到没人看着的地方）",
+   /function chatHitlAskSheet/.test(hitlSrc) && /panel\.classList\.contains\("on"\)\) return;/.test(hitlSrc));
+
 /* B. 只读工具：tool 结果回填后模型继续作答 */
 chatReqs = [];
 chatBankSave = null;
@@ -1433,6 +1873,42 @@ ok("题目上下文单独一条 system 消息", chatReqs[0].body.messages[1].rol
    && chatReqs[0].body.messages[1].content.indexOf("当前题目上下文") >= 0);
 ok("工具结果作为 tool 消息回填", chatReqs[1].body.messages.some((m) => m.role === "tool"
    && String(m.content).indexOf("questions") >= 0));
+
+/* C. 增删题目：同一个 HITL 闸——先出预览卡，批准后才动题库 */
+chatReqs = [];
+chatBankSave = null;
+chatReplies.length = 0;
+chatReplies.push({ choices: [{ message: { role: "assistant", content: "", tool_calls: [{
+  id: "te1", type: "function", function: { name: "edit_questions",
+  arguments: JSON.stringify({ action: "add",
+    question: { type: "single", stem: "对话里加的题", options: ["甲", "乙"], answer: ["B"] } }) } }] } }] });
+chatUserMsg();
+await W.chatRun(W.agentCfg());
+const ePend = W.chatPendingTool;
+ok("增删题目先出预览卡，预览阶段不落盘",
+   !chatBankSave && !!ePend && ePend.name === "edit_questions" && ePend.preview.action === "add",
+   JSON.stringify({ saved: !!chatBankSave, pend: ePend && ePend.name }));
+ok("确认卡写明往哪个题库加了哪道题",
+   W.chatMsgs.some((m) => m.role === "assistant" && String(m.text).indexOf("加一道题") >= 0 &&
+     String(m.text).indexOf("对话里加的题") >= 0));
+ok("增删题目进了大肥鱼的工具栏与 HITL 名单",
+   W.chatTools().some((t) => t.function.name === "edit_questions") && W.HITL_TOOLS.edit_questions === 1);
+const nb1Before = W.BANK.questions.filter((q) => q.subject === "nb1").length;
+W.chatHitlAction("ok:" + ePend.id);
+ok("批准后才把新题写进 nb1",
+   chatBankSave && chatBankSave[0] === "nb1" &&
+   chatBankSave[1].questions.some((q) => q.stem === "对话里加的题") &&
+   W.BANK.questions.filter((q) => q.subject === "nb1").length === nb1Before + 1,
+   chatBankSave && chatBankSave[0]);
+ok("执行结果写进对话",
+   W.chatMsgs.some((m) => m.role === "note" && String(m.text).indexOf("已添加 1 题") >= 0),
+   JSON.stringify(W.chatMsgs.slice(-2)));
+const chatAdded = W.BANK.questions.find((q) => q.stem === "对话里加的题");
+const chatDel = W.chatTool("edit_questions", { bank: "nb1", action: "delete", id: chatAdded.id });
+ok("大肥鱼也能删题，删完 nb1 回到原来的题量",
+   chatDel && chatDel.action === "delete" &&
+   W.BANK.questions.filter((q) => q.subject === "nb1").length === nb1Before && !W.byId[chatAdded.id],
+   JSON.stringify(chatDel).slice(0, 120));
 
 W.Android = { chatApi: (id) => W.onChatApi(id, 401, JSON.stringify({ error: { message: "invalid api key" } })) };
 let chatErr = null;
@@ -1566,10 +2042,13 @@ ok("思考链按 shownThink 截断显示", W.liveThink({ live: true, reasoning: 
 /* 摊帧引入过的回归：链已到但还没摊出字时，hasThink 若看全量就会用空盒子顶掉打字泡，
    用户看到的是「发出后一点反馈都没有」。 */
 ok("链还没摊出字时仍是「大肥鱼正在想…」打字泡，不给空盒", (() => {
-  const busy = W.chatBusy, title = W.chatWork.title;
-  W.chatBusy = false; W.chatWork.title = "";
+  const busy = W.chatBusy, work = W.chatWork;
+  /* 单独隔离这条：前面用例留下的已完成轮次会让内联过程块合法地出现，
+     这里要测的是「当前轮只有思考、正文还没摊出来」的 DOM。 */
+  W.chatBusy = false;
+  W.chatWork = { title: "", act: "", actState: "", rounds: [], steps: [], count: 0, round: 0 };
   const h = W.chatLiveHtml({ id: "tp1", live: true, reasoning: "想一想", text: "", shownThink: 0 });
-  W.chatBusy = busy; W.chatWork.title = title;
+  W.chatBusy = busy; W.chatWork = work;
   return h.indexOf('class="bubble typing"') >= 0 && h.indexOf("大肥鱼正在想") >= 0
       && h.indexOf("<details") < 0;
 })());
@@ -1590,7 +2069,7 @@ ok("读回来的消息不再带着 live", (() => {
   return cleared === true && hasLive === false;
 })());
 ok("三处读盘入口都过这道收口（启动两条分支 + 切会话）",
-   (jsSources[5].match(/chatSettleRestored\(/g) || []).length >= 4);
+   (SRC_CHAT.match(/chatSettleRestored\(/g) || []).length >= 4);
 ok("思考链收尾后给全文，不被 shownThink 卡住",
    W.liveThink({ live: false, reasoning: "abcdef", shownThink: 2 }) === "abcdef"
    && W.liveThink({ live: true, reasoning: "abcdef" }) === "abcdef");
@@ -2071,6 +2550,9 @@ section("[22] 防封号：Cookie/指纹、会话复用、节流");
 
 const webSrc = fs.readFileSync(path.join(ROOT, "app/src/main/java/com/fan/shuatiku/DeepSeekWeb.java"), "utf8");
 const bridgeSrc = fs.readFileSync(path.join(ROOT, "app/src/main/java/com/fan/shuatiku/DeepSeekBridge.java"), "utf8");
+/* 节流/取消的纯逻辑已抽到独立类：断言跟着实现走，不能还盯着桥里那段老代码。 */
+const sendThrottleSrc = fs.readFileSync(path.join(ROOT, "app/src/main/java/com/fan/shuatiku/SendThrottle.java"), "utf8");
+const bridgeReqSrc = fs.readFileSync(path.join(ROOT, "app/src/main/java/com/fan/shuatiku/BridgeReq.java"), "utf8");
 const loginSrc = fs.readFileSync(path.join(ROOT, "app/src/main/java/com/fan/shuatiku/DeepSeekLoginActivity.java"), "utf8");
 const cronetSrc = fs.readFileSync(path.join(ROOT, "app/src/main/java/com/fan/shuatiku/CronetNet.java"), "utf8");
 const httpSrc = fs.readFileSync(path.join(ROOT, "app/src/main/java/com/fan/shuatiku/HttpNet.java"), "utf8");
@@ -2109,17 +2591,29 @@ ok("桥接层把 Cookie 解密后传进去",
 
 /* ③ 会话复用：不再每问一句 create_session */
 ok("默认复用上游会话", /REUSE_SESSION = true/.test(bridgeSrc));
-ok("复用时只发最新一轮", /DeepSeekClient\.latestTurn\(messages\)/.test(bridgeSrc));
+ok("复用且规则没变时只发最新一轮",
+   /DeepSeekClient\.latestTurn\(messages, !sendRules\)/.test(bridgeSrc));
+ok("会话记录带规则指纹，老记录先补发一次",
+   /String rulesHash/.test(bridgeSrc) && /prev\.rulesHash\.isEmpty\(\)/.test(bridgeSrc) &&
+   /o\.put\("rh"/.test(bridgeSrc) && /optString\("rh"/.test(bridgeSrc));
 ok("会话有 TTL 会过期重建", /SESSION_TTL_MS/.test(bridgeSrc) && /t\.at < SESSION_TTL_MS/.test(bridgeSrc));
 ok("latestTurn 已有实现与用例",
    fs.readFileSync(path.join(ROOT, "app/src/main/java/com/fan/shuatiku/DeepSeekClient.java"), "utf8")
      .indexOf("static JSONArray latestTurn") >= 0);
 
+ok("ask 入口先登记取消状态再入队（排队中也能停）",
+   /new BridgeReq\(\);[\s\S]{0,60}?requests\.put\(id, r\);[\s\S]{0,100}?pool\.execute/.test(bridgeSrc));
+ok("建会话/正式生成/重试退避前都检查取消",
+   (bridgeSrc.match(/r\.check\(\)/g) || []).length >= 4 &&
+   /r\.sleep\(RETRY_DELAY_MS/.test(bridgeSrc) &&
+   /!throttle\.acquire\([\s\S]{0,120}?r::isCancelled/.test(bridgeSrc));
+ok("取消先到、attach 后到也会补掐连接", /if \(cancelled\.get\(\) && a != null\)/.test(bridgeReqSrc));
+
 /* ④ 节流：最小间隔 + 每分钟上限，且建会话与对话都过一遍 */
 ok("有最小间隔常量", /MIN_GAP_MS = \d+/.test(bridgeSrc));
 ok("有每分钟上限常量", /MAX_PER_MINUTE = \d+/.test(bridgeSrc));
 ok("建会话前过闸", /throttle\.acquire\([\s\S]{0,120}?createSession\(\)/.test(bridgeSrc));
-ok("对话前过闸", /throttle\.acquire\([^\n]*\);\s*\n\s*web\.stream\(/.test(bridgeSrc),
+ok("对话前过闸", /if \(!throttle\.acquire\([\s\S]{0,260}?web\.stream\(/.test(bridgeSrc),
    (bridgeSrc.match(/throttle\.acquire/g) || []).length + " 处 acquire");
 
 /* ⑤ 页面提示：节流与重试都不要静默 */
@@ -2221,16 +2715,32 @@ ok("正文增量走合并口，不再直接 js()",
    !/window\.onChatStream[\s\S]{0,80}quote\(d\)[\s\S]{0,40}onReasoning/.test(mainSrc));
 ok("思维链增量也走同一个合并口", /chatEmit\.push\(id, "think", d\);/.test(mainSrc));
 ok("flush 时才真正调 window.onChatStream",
-   /void flush\(\)[\s\S]{0,700}window\.onChatStream\(/.test(mainSrc));
+   /* 窗口从 700 放宽到 900：flush 现在还多一步「跳过已静音的 id」，行数变多但语义没变 */
+   /void flush\(\)[\s\S]{0,900}window\.onChatStream\(/.test(mainSrc));
 
 /* 收尾三处必须把缓冲推完，否则屏幕上少半句（这正是「掉字」的来源） */
 ok("收尾 finally 里先 flush 再回 onChatApi",
    /finally \{[\s\S]{0,200}chatEmit\.flush\(\);/.test(mainSrc));
 ok("上游报错也要先把已收到的那半句推出去",
    /ApiException ae\) \{[\s\S]{0,200}chatEmit\.flush\(\);/.test(mainSrc));
-ok("Activity 销毁前 flush", /onDestroy\(\)[\s\S]{0,220}chatEmit\.flush\(\);/.test(mainSrc));
+ok("Activity 销毁前 flush", /onDestroy\(\)[\s\S]{0,400}chatEmit\.flush\(\);/.test(mainSrc));
 ok("点停止先 drop 再 cancel（别让缓冲补上后半句）",
    /public void dsCancel\(String id\) \{[\s\S]{0,600}chatEmit\.drop\(id\);[\s\S]{0,120}dsBridge\.cancel\(id\)/.test(mainSrc));
+
+/* 停止必须真的掐断 API Key 通道：只停事件分发的话后台还在读流、照花额度 */
+ok("停止会中止外部 API 的流读取（不是只停页面分发）",
+   /public void dsCancel\(String id\) \{[\s\S]{0,900}abortChat\(id\)/.test(mainSrc) &&
+   /private void abortChat\(String id\)[\s\S]{0,160}cancel\(\)/.test(mainSrc));
+ok("连接与中止器在建连前交给调用方",
+   /binder\.bind\(c, cancel\)/.test(streamSrc) && /OpenAiStream\.Cancel/.test(mainSrc));
+ok("被停止的请求不再回抛迟到增量/回包",
+   /void mute\(final String id\)/.test(mainSrc) &&
+   /if \(!chatEmit\.isMuted\(id\)\) \{[\s\S]{0,120}onChatApi/.test(mainSrc));
+
+/* 真实 usage：用量帧没有 choices，旧实现整帧跳过 */
+ok("上游用量帧也被解析（不再按字符数估 token）",
+   /onUsage/.test(streamSrc) && /optJSONObject\("usage"\)/.test(streamSrc) &&
+   /resp\.put\("usage"/.test(mainSrc));
 
 /* 一次性回调不能跟着合并：早发一帧晚发一帧无所谓，但顺序必须保证 */
 ok("一次性回调仍然直发 js()",
@@ -2310,6 +2820,23 @@ ok("mcpReply 校验 id 并给未知 id 留日志",
 ok("mcpReply 回包有长度上限", /BridgeGuard\.reply\(json\)/.test(mainSrc));
 ok("dsCancel 也校验 id", /public void dsCancel\(String id\) \{[\s\S]{0,300}BridgeGuard\.okId\(id\)/.test(mainSrc));
 
+/* MCP 超时撤回 / 幂等：20s 超时后排队中的写操作还会执行，客户端重试就写两遍 */
+const mcpSrc = fs.readFileSync(path.join(ROOT, "app/src/main/java/com/fan/shuatiku/McpServer.java"), "utf8");
+ok("MCP 超时撤回：页面执行前先问 mcpAlive",
+   /public boolean mcpAlive\(String id\)/.test(mainSrc) &&
+   /Android\.mcpAlive\(String\(rid\)\)/.test(html));
+ok("页面明确不执行时回调 mcpSkip，账本不会挂死",
+   /public void mcpSkip\(String id\)/.test(mainSrc) && /Android\.mcpSkip/.test(html));
+ok("同一 MCP 操作只执行一次（操作键 singleflight）",
+   /mcpOpKey\(json\)/.test(mainSrc) && /mcpOps\.get\(opKey\)/.test(mainSrc) &&
+   /wait\(id, w\)|mcpWait\.put\(id, w\)/.test(mainSrc));
+ok("写操作超时重试拿已完成结果（幂等缓存）",
+   /mcpDonePut/.test(mainSrc) && /mcpDoneGet/.test(mainSrc) && /MCP_MUTATING/.test(mainSrc));
+ok("MCP 迟到回包留结果而不是丢掉", /mcpReply 迟到/.test(mainSrc));
+ok("MCP 连接线程有界（不再每连接 new Thread）",
+   /ArrayBlockingQueue/.test(mcpSrc) && /RejectedExecutionException/.test(mcpSrc)
+   && !/new Thread\(new Runnable\(\) \{\s*@Override public void run\(\) \{ serve\(sock\); \}/.test(mcpSrc));
+
 /* 拒绝必须留痕：页面 console 进不了 logcat（没装 WebChromeClient），
    现场排查全靠这一口。 */
 ok("被拒统一打 GImeBridge 日志",
@@ -2350,7 +2877,8 @@ ok("聊天请求里题目单独一条 system 消息",
 ok("方案进度作为独立 system 消息追加，固定段不掺方案",
    /var planMsg = typeof chatPlanMsg === "function" \? chatPlanMsg\(\) : "";/.test(html) &&
    /messages\.push\(\{ role: "system", content: planMsg \}\)/.test(html) &&
-   W.chatSysBase().indexOf("方案") < 0);
+   String(W.chatSysBase).indexOf("chatPlanMsg") < 0 &&
+   W.chatSysBase().indexOf("方案进度") < 0);
 
 /* ③ 省 token：窗口、轮次、schema、输出、工具结果 */
 ok("历史窗口缩到 8 条", /chatMsgs\.slice\(-8\)/.test(html));
@@ -2378,6 +2906,44 @@ ok("对话取题默认 5 条", /limit: args\.limit \|\| 5/.test(html));
 
 
 /* ---------- 26. 网页版防封更贴浏览器 ---------- */
+/* ---------- 25b. HITL 完成记账 / 固定规则前置 / 存档预算 ---------- */
+section("[25b] HITL 幂等按「真正执行成功」记账");
+
+W.agentBeginLocal(8, 30000);
+const hitlArgs = { bank: "b1", items: [{ id: "q1", answer: ["A"] }] };
+const pv = W.agentCall("check", { tool: "write_answers", args: hitlArgs });
+ok("写操作先 preview", pv.action === "preview", JSON.stringify(pv));
+W.agentCall("approve", { signature: pv.signature });
+const go = W.agentCall("check", { tool: "write_answers", args: hitlArgs });
+ok("批准后 allow（批准本身不记完成）", go.action === "allow", JSON.stringify(go));
+W.agentCall("toolResult", { tool: "write_answers", signature: go.signature, ok: false });
+const hitlRetry = W.agentCall("check", { tool: "write_answers", args: hitlArgs });
+ok("执行失败后同参数重试 → allow", hitlRetry.action === "allow", JSON.stringify(hitlRetry));
+W.agentCall("toolResult", { tool: "write_answers", signature: go.signature, ok: true });
+const after = W.agentCall("check", { tool: "write_answers", args: hitlArgs });
+ok("执行成功后同参数重放 → deny", after.action === "deny" && after.reason === "REPEAT_CALL", JSON.stringify(after));
+
+ok("固定规则（含组件签名）并进第一条 system，后面不再单独 push",
+   W.chatSysBase().indexOf("组件签名") >= 0 &&
+   W.chatSysBase() === W.chatSysBase() &&
+   html.indexOf('messages.push({ role: "system", content: chatAgentRules() })') < 0 &&
+   /messages = \[\{ role: "system", content: chatSysBase\(\) \}\]/.test(html));
+
+const saveFull = W.chatSaveMsg({ id: "m1", t: 1, role: "assistant", text: "正文", reasoning: "思考",
+  loopTrace: [{ round: 1, thinking: "t", calls: [] }], fileText: "附件全文", live: true,
+  tools: ["write_answers：改了 1 题"] }, true);
+const saveOld = W.chatSaveMsg({ id: "m1", t: 1, role: "assistant", text: "正文", reasoning: "思考",
+  loopTrace: [{ round: 1, thinking: "t", calls: [] }], fileText: "附件全文", live: true,
+  tools: ["write_answers：改了 1 题"] }, false);
+ok("存档白名单：最近消息保真，旧消息只留正文 + 工具摘要",
+   saveFull.loopTrace && saveFull.reasoning && saveFull.fileText &&
+   !saveOld.loopTrace && !saveOld.reasoning && !saveOld.fileText &&
+   saveOld.tools.length === 1 && saveFull.live === undefined && saveOld.live === undefined);
+ok("存档有字节预算与「先缩明细、再缩条数」的降档",
+   /var CHAT_SAVE_BUDGET = 1600000;/.test(html) &&
+   /pack = chatSavePayload\(keep, 60, 10\)/.test(html) &&
+   /pack = chatSavePayload\(keep, 20, 0\)/.test(html));
+
 section("[26] 网页版防封更贴浏览器");
 
 /* ⑥ Cookie 罐：上游轮换的 Set-Cookie 像浏览器一样吸收并落盘 */
@@ -2400,10 +2966,10 @@ ok("带 Sec-Fetch-*", /Sec-Fetch-Site/.test(webSrc) && /Sec-Fetch-Mode/.test(web
 ok("不复用中间缓存", /Cache-Control", "no-cache"/.test(webSrc));
 
 /* ⑧ 节流：间隔随机、窗口与上次发送跨重启保留 */
-ok("间隔有随机抖动", /JITTER_MS = \d+/.test(bridgeSrc) && /nextGap = MIN_GAP_MS \+ rnd\.nextInt/.test(bridgeSrc));
-ok("节流窗口可序列化", /windowCsv\(\)/.test(bridgeSrc));
+ok("间隔有随机抖动", /JITTER_MS = \d+/.test(bridgeSrc) && /nextGap = minGap \+ rnd\.nextInt/.test(sendThrottleSrc));
+ok("节流窗口可序列化", /windowCsv\(\)/.test(bridgeSrc) && /windowCsv\(\)/.test(sendThrottleSrc));
 ok("启动时恢复节流状态", /throttle\.restore\(prefs\.getLong\(PREF_SEND_LAST/.test(bridgeSrc));
-ok("每次发送后落盘", /persistThrottle\(\)/.test(bridgeSrc) && /onChange\.run\(\)/.test(bridgeSrc));
+ok("每次发送后落盘", /persistThrottle\(\)/.test(bridgeSrc) && /onChange\.run\(\)/.test(sendThrottleSrc));
 
 /* ⑨ 熔断与每日额度已删除：只剩「风险不重试」*/
 ok("没有递增惩罚", guardSrc.indexOf("cooldownFor") < 0);
@@ -2631,12 +3197,12 @@ ok("学习资料卡与今日待刷已从界面移除", !/id="studyCard"/.test(ht
    && !/function renderStudyCard/.test(html));
 ok("OpenUI 渲染器与表单读取器都已就位", typeof W.renderOpenUI === "function" && typeof W.readForm === "function");
 ok("OpenUI 表格包在横滑容器里（列排不下时滑，不被卡片裁掉）",
-   /make\('div', 'oui-tablewrap'\)/.test(jsSources[1]) && /wrap\.append\(t\)/.test(jsSources[1])
-   && /fold\.append\(sum, wrap\)/.test(jsSources[1]) && /return fold;/.test(jsSources[1]));
+   /make\('div', 'oui-tablewrap'\)/.test(SRC_UI) && /wrap\.append\(t\)/.test(SRC_UI)
+   && /fold\.append\(sum, wrap\)/.test(SRC_UI) && /return fold;/.test(SRC_UI));
 ok("OpenUI 表格默认折叠成「表格 · N 列 M 行」",
-   /make\('details', 'oui-fold'\)/.test(jsSources[1]) &&
-   /表格 · /.test(jsSources[1]) && /nCol \+ ' 列 '/.test(jsSources[1]) &&
-   !/make\('details', 'oui-fold'\);[\s\S]{0,200}fold\.setAttribute\('open'/.test(jsSources[1]) &&
+   /make\('details', 'oui-fold'\)/.test(SRC_UI) &&
+   /表格 · /.test(SRC_UI) && /nCol \+ ' 列 '/.test(SRC_UI) &&
+   !/make\('details', 'oui-fold'\);[\s\S]{0,200}fold\.setAttribute\('open'/.test(SRC_UI) &&
    /\.oui-fold > summary\s*\{[^}]*min-height:\s*44px/.test(cssSource));
 ok("表格单元格可折行且顶对齐",
    /\.oui-tablewrap\s*\{[^}]*overflow-x:\s*auto/.test(cssSource) &&
@@ -2669,19 +3235,19 @@ ok("OpenUI 组件签名来自 schema（参数顺序正确）", (() => {
   } catch (e) { return false; }
 })());
 ok("OpenUI 新组件已接渲染器", ["List", "Steps", "Callout", "Chart"].every((n) =>
-  new RegExp("case '" + n + "'").test(jsSources[1])));
+  new RegExp("case '" + n + "'").test(SRC_UI)));
 /* 22 个组件的第二批：Image / Link / Skeleton（schema + 渲染器 + 样式三处都要在） */
 ok("Image/Link/Skeleton 三处齐（schema 由 signatures 覆盖）", (() => {
-  const js = jsSources[1];
+  const js = SRC_UI;
   return /case 'Image'/.test(js) && /case 'Link'/.test(js) && /case 'Skeleton'/.test(js) &&
          /\.oui-img\s*\{[^}]*max-height/.test(cssSource) &&
          /\.oui-link\s*\{[^}]*underline/.test(cssSource) &&
          /\.oui-skel i\s*\{[^}]*animation/.test(cssSource);
 })());
 ok("Image 只放行 http(s)/data:image（卡片源码来自模型，不能塞 file://）",
-   jsSources[1].indexOf("^https?:\\/\\/") >= 0 && jsSources[1].indexOf("data:image\\/") >= 0);
+   SRC_UI.indexOf("^https?:\\/\\/") >= 0 && SRC_UI.indexOf("data:image\\/") >= 0);
 ok("Link 走宿主统一链接出口（data-md-href），WebView 不自己导航",
-   /setAttribute\('data-md-href'/.test(jsSources[1]) && /oui-link/.test(cssSource));
+   /setAttribute\('data-md-href'/.test(SRC_UI) && /oui-link/.test(cssSource));
 ok("提示块背景用 --surface-2（暗色下 --surface 与卡面几乎同色）",
    /\.oui-callout \{[^}]*background:\s*var\(--surface-2\)/.test(cssSource));
 /* ---------- 第五轮：大肥鱼点出的组件缺陷，逐条钉住 ----------
@@ -2844,7 +3410,7 @@ ok("签名里有 Tap / Chart.action / Table.rowAction", (() => {
          String(find("Table").signature).indexOf("rowAction?") >= 0;
 })());
 ok("四个 App 动词都接到 App 既有入口（bank/wrong/drill/redrill）", (() => {
-  const chat = jsSources[5];
+  const chat = SRC_CHAT;
   return /verb === "bank"/.test(chat) && /verb === "drill"/.test(chat) &&
          /verb === "redrill"/.test(chat) && /function ouiBankArg/.test(chat) &&
          /goTab\("bank"\)/.test(chat) && /openWrongPage\(\)/.test(chat) &&
@@ -2853,7 +3419,7 @@ ok("四个 App 动词都接到 App 既有入口（bank/wrong/drill/redrill）", 
          /wrongOpen\[pick\.sub\.id\] = true/.test(chat);
 })());
 ok("点可点区域不会顺手把整张卡展开（OUI_INNER 认得它们）",
-   /var OUI_INNER = "[^"]*\.oui-tap[^"]*\.oui-seg-tap[^"]*\.oui-row-tap/.test(jsSources[5]));
+   /var OUI_INNER = "[^"]*\.oui-tap[^"]*\.oui-seg-tap[^"]*\.oui-row-tap/.test(SRC_CHAT));
 ok("可点样式齐（.oui-tap / 段 / 行 + 按下反馈）", (() => {
   return /\.oui-tap\s*\{[^}]*cursor:\s*pointer/.test(cssSource) &&
          /\.oui-tap:active\s*\{[^}]*opacity/.test(cssSource) &&
@@ -2863,8 +3429,8 @@ ok("可点样式齐（.oui-tap / 段 / 行 + 按下反馈）", (() => {
          /\.oui-table tr\.oui-row-tap:active td\s*\{[^}]*background/.test(cssSource);
 })());
 ok("Button 的 copy: 在渲染层就地完成（不落到「动作不支持」）",
-   /\/\^copy:\/i\.test\(act\)/.test(jsSources[1]) && /function ouiCopy/.test(jsSources[1]) &&
-   /Android\.copyText/.test(jsSources[1]));
+   /\/\^copy:\/i\.test\(act\)/.test(SRC_UI) && /function ouiCopy/.test(SRC_UI) &&
+   /Android\.copyText/.test(SRC_UI));
 ok("没写 action 的 Button 不画成按钮（死按钮降级成纯文字，不再出现假按钮）", (() => {
   const dead = uiRender('root = Row([Button("我推完了，对答案"), Button("卡住了，给点提示")])');
   const live = uiRender('root = Button("继续", "send:继续")');
@@ -2924,7 +3490,7 @@ ok("长串不撑破卡片（URL / 英文术语）",
 ok("渲染器覆盖 signatures 里的每个组件", (() => {
   try {
     const sigs = W.OpenUI.signatures || [];
-    return sigs.length >= 19 && sigs.every((s) => new RegExp("case '" + s.name + "'").test(jsSources[1]));
+    return sigs.length >= 19 && sigs.every((s) => new RegExp("case '" + s.name + "'").test(SRC_UI));
   } catch (e) { return false; }
 })());
 ok("裸围栏兜底认得全部组件（名单从 signatures 现取，不手写）", (() => {
@@ -2938,7 +3504,7 @@ ok("裸围栏兜底认得全部组件（名单从 signatures 现取，不手写�
   } catch (e) { return false; }
 })());
 ok("Stack 的 gap 参数已接通（渲染器带 gap-sm，CSS 有对应档）",
-   /' gap-sm'/.test(jsSources[1]) &&
+   /' gap-sm'/.test(SRC_UI) &&
    /\.oui-stack\.gap-sm > \* \+ \* \{[^}]*margin-top:\s*6px/.test(cssSource));
 ok("卡片字号跟随「对话字号」与全局字号（.oui 用 calc，卡内文字用 em 不再写死 px）",
    /\.oui\s*\{[^}]*font-size:\s*calc\(\.875rem \* var\(--chat-fs, 1\)\)/.test(cssSource) &&
@@ -2964,20 +3530,20 @@ ok("每条围栏各占一个槽位（键为 消息id#序号）", (() => {
          h.indexOf('data-oui="multi_slot#1"') >= 0;
 })());
 ok("表格三行以内直接摊开，长表才折叠",
-   /rows\.length <= 3\) return wrap/.test(jsSources[1]) &&
-   /make\('details', 'oui-fold'\)/.test(jsSources[1]));
+   /rows\.length <= 3\) return wrap/.test(SRC_UI) &&
+   /make\('details', 'oui-fold'\)/.test(SRC_UI));
 ok("整列是数字时右对齐",
-   /const num = cols\.map/.test(jsSources[1]) && /'num' : null/.test(jsSources[1]) &&
+   /const num = cols\.map/.test(SRC_UI) && /'num' : null/.test(SRC_UI) &&
    /\.oui-table \.num\s*\{[^}]*text-align:\s*right/.test(cssSource));
 ok("按钮改成抬起才算点（从按钮起手也能滚动）",
-   /addEventListener\('touchstart'[\s\S]{0,300}passive: true/.test(jsSources[1]) &&
-   /addEventListener\('touchend'/.test(jsSources[1]) &&
-   /addEventListener\('touchcancel'/.test(jsSources[1]) &&
-   /now - lastFire < 450/.test(jsSources[1]));
+   /addEventListener\('touchstart'[\s\S]{0,300}passive: true/.test(SRC_UI) &&
+   /addEventListener\('touchend'/.test(SRC_UI) &&
+   /addEventListener\('touchcancel'/.test(SRC_UI) &&
+   /now - lastFire < 450/.test(SRC_UI));
 ok("提示块语义色走令牌（暗色单独提亮）",
    /\.oui-callout\.warn\s*\{[^}]*var\(--warn\)/.test(cssSource) &&
    /--warn:\s*#E8797A/.test(cssSource) && /--ok:\s*#63C08D/.test(cssSource));
-ok("OpenUI 按钮同一次点击只触发一次", /now - lastFire < 450/.test(jsSources[1]));
+ok("OpenUI 按钮同一次点击只触发一次", /now - lastFire < 450/.test(SRC_UI));
 ok("思考流重绘保持滚动到底", /atThinkBottom/.test(html) && /newThink\.scrollTop/.test(html));
 
 /* 三条：正文与围栏分开、源码不进正文、流式期把没收尾的围栏藏起来 */
@@ -3119,10 +3685,10 @@ ok("Math 组件画得出公式节点，KaTeX 未到也留可读字面量", (() =
   return !!n && uiCls(n).indexOf("disp") >= 0 && String(n.textContent).indexOf("\\frac{1}{2}") >= 0;
 })());
 ok("待排公式攒在渲染层，加载完由 ouiMathFlush 一次性补排", (() => {
-  return /const ouiMathPending = \[\]/.test(jsSources[1]) &&
-         /window\.ouiMathFlush = function/.test(jsSources[1]) &&
-         /ouiMathPending\.push\(\{ el: el/.test(jsSources[1]) &&
-         /if \(window\.ouiEnsureMath\) window\.ouiEnsureMath\(\)/.test(jsSources[1]);
+  return /const ouiMathPending = \[\]/.test(SRC_UI) &&
+         /window\.ouiMathFlush = function/.test(SRC_UI) &&
+         /ouiMathPending\.push\(\{ el: el/.test(SRC_UI) &&
+         /if \(window\.ouiEnsureMath\) window\.ouiEnsureMath\(\)/.test(SRC_UI);
 })());
 ok("公式契约写清：反斜杠必须双写（单反斜杠坏在字符串解析那一层）", (() => {
   const find = (n) => (W.OpenUI.signatures || []).find((x) => x.name === n) || {};
@@ -3135,10 +3701,10 @@ ok("公式报错走令牌色（不用 KaTeX 自带的 #cc0000，暗色底读不�
    /\.oui-math \.katex-error \{[^}]*color: var\(--warn\) !important/.test(cssSource));
 ok("KaTeX 与 core 一样按需注入，冷启动不引它", (() => {
   return !/katex/.test(skeletonHtml) &&
-         /function ouiEnsureMath\(\)/.test(jsSources[5]) &&
-         jsSources[5].indexOf('s.src = "ui/katex/katex.min.js"') >= 0 &&
-         jsSources[5].indexOf('link.href = "ui/katex/katex.min.css"') >= 0 &&
-         /ouiMathFlush/.test(jsSources[5].slice(jsSources[5].indexOf("function ouiEnsureMath")));
+         /function ouiEnsureMath\(\)/.test(SRC_CHAT) &&
+         SRC_CHAT.indexOf('s.src = "ui/katex/katex.min.js"') >= 0 &&
+         SRC_CHAT.indexOf('link.href = "ui/katex/katex.min.css"') >= 0 &&
+         /ouiMathFlush/.test(SRC_CHAT.slice(SRC_CHAT.indexOf("function ouiEnsureMath")));
 })());
 ok("Markdown 样式表已放宽给卡片共用（不再有只认气泡的 .bubble.md）", (() => {
   return !/\.bubble\.md/.test(cssSource) && /\.md p \{[^}]*margin: 0 0 8px/.test(cssSource) &&
@@ -3155,7 +3721,7 @@ ok("卡片 Markdown 容器带的是 md 类本身（气泡那套排版规则真�
   const li = String((n && n.innerHTML) || "").match(/<li>/g) || [];
   return !!n && li.length === 2 &&
          /\.md ul, \.md ol \{[^}]*padding-left: 1\.4em/.test(cssSource) &&
-         !/oui-md/.test(jsSources[1]) && !/\.oui-md/.test(cssSource);
+         !/oui-md/.test(SRC_UI) && !/\.oui-md/.test(cssSource);
 })());
 
 ok("卡片里的行内代码/代码块/表头不吃纯白 --surface（卡子树把它重定义成白底）",
@@ -3322,13 +3888,13 @@ ok("Toast 的 action 说明进了 Button / Tap 的描述（模型知道有这条
 section("[30b-3] OpenUI 第九轮（点击误触 / 可点标识）");
 
 ok("一击判定窗只有一个出处（8px / 350ms），旧的 12px/600ms 字面量已清干净", (() => {
-  return /var OUI_TAP_MOVE = 8, OUI_TAP_MS = 350;/.test(jsSources[1]) &&
-         /dt > OUI_TAP_MS/.test(jsSources[1]) && /OUI_TAP_MOVE\) return/.test(jsSources[1]) &&
-         /moved < OUI_TAP_MOVE && dt < OUI_TAP_MS/.test(jsSources[5]) &&
-         !/dt > 600/.test(jsSources[1]) && !/moved < 12/.test(jsSources[5]);
+  return /var OUI_TAP_MOVE = 8, OUI_TAP_MS = 350;/.test(SRC_UI) &&
+         /dt > OUI_TAP_MS/.test(SRC_UI) && /OUI_TAP_MOVE\) return/.test(SRC_UI) &&
+         /moved < OUI_TAP_MOVE && dt < OUI_TAP_MS/.test(SRC_CHAT) &&
+         !/dt > 600/.test(SRC_UI) && !/moved < 12/.test(SRC_CHAT);
 })());
 ok("卡片展开与卡内控件用同一对阈值（否则「卡里点不动、卡外却展开」）", (() => {
-  const ui = jsSources[1], chat = jsSources[5];
+  const ui = SRC_UI, chat = SRC_CHAT;
   return ui.indexOf("OUI_TAP_MOVE") >= 0 && chat.indexOf("OUI_TAP_MOVE") >= 0 &&
          chat.indexOf("var OUI_TAP_MOVE") < 0;
 })());
@@ -3387,11 +3953,11 @@ ok("Chart 的 names 仍是数组时照常当系列名", (() => {
   return !!lg && uiText(lg).indexOf("新学") >= 0 && uiText(lg).indexOf("复习") >= 0;
 })());
 ok("横滑提示：渲染层有 ouiMarkScrollX，挂载/展开/收回三处都重算", (() => {
-  const calls = (jsSources[5].match(/ouiMarkScrollX\(card\)/g) || []).length;
-  return /function ouiMarkScrollX\(root\)/.test(jsSources[1]) &&
-         /window\.ouiMarkScrollX = ouiMarkScrollX/.test(jsSources[1]) &&
-         /bindOuiOpen\(card, key\); ouiMarkScrollX\(card\)/.test(jsSources[5]) &&
-         /slot\.appendChild\(card\);\s*\r?\n\s*ouiMarkScrollX\(card\);/.test(jsSources[5]) &&
+  const calls = (SRC_CHAT.match(/ouiMarkScrollX\(card\)/g) || []).length;
+  return /function ouiMarkScrollX\(root\)/.test(SRC_UI) &&
+         /window\.ouiMarkScrollX = ouiMarkScrollX/.test(SRC_UI) &&
+         /bindOuiOpen\(card, key\); ouiMarkScrollX\(card\)/.test(SRC_CHAT) &&
+         /slot\.appendChild\(card\);\s*\r?\n\s*ouiMarkScrollX\(card\);/.test(SRC_CHAT) &&
          calls === 3;
 })());
 ok("横滑提示的样式与收掉都在（滑到尽头不再挡路）",
@@ -3585,8 +4151,8 @@ ok("展开走的是搬节点，不做第二份输入框", /body\.appendChild\(ta
    && !/function chatToggleInput/.test(html) && !/chat-expanded/.test(html)
    && /id="chatExpand"/.test(html) && /oninput="chatAutoGrow\(this\)"/.test(html));
 ok("浮窗无论从哪条路收，输入框都回原位",
-   /if \(el\.id === "bigIn" && typeof chatBigClosed === "function"\) chatBigClosed\(\);/.test(jsSources[3])
-   && /if \(el\.id === "chat" && typeof chatBigClose === "function"\) chatBigClose\(\);/.test(jsSources[3])
+   /if \(el\.id === "bigIn" && typeof chatBigClosed === "function"\) chatBigClosed\(\);/.test(SRC_ADMIN)
+   && /if \(el\.id === "chat" && typeof chatBigClose === "function"\) chatBigClose\(\);/.test(SRC_ADMIN)
    && /ta\.parentNode !== field\) field\.appendChild\(ta\);/.test(html));
 ok("浮窗占大屏、textarea 盖掉行内高度", /\.big-in \{[^}]*z-index: 998/.test(cssText)
    && /\.big-in-body textarea \{[^}]*height: auto !important/.test(cssText)
@@ -3715,7 +4281,7 @@ ok("拦截层压在对话（990）之上、窗口（995）之下，卡片按下�
 /* 撞名踩过一次：展开条本来叫 .oui-bar，正好是 Chart 柱子的类，
    被 `flex:1 / flex-direction:column` 压成一整列，按钮掉到卡片中间。 */
 ok("悬浮窗的类名不占用 OpenUI 组件已有的类", (() => {
-  const used = (jsSources[1].match(/['`]oui-[a-z0-9 -]+/g) || []).map((s) => s.slice(1));
+  const used = (SRC_UI.match(/['`]oui-[a-z0-9 -]+/g) || []).map((s) => s.slice(1));
   const mine = ["oui-scrim", "oui-win", "oui-win-head", "oui-win-body", "oui-win-t", "oui-win-btn"];
   return mine.every((c) => used.indexOf(c) < 0) &&
      used.indexOf("oui-bar") >= 0;
@@ -3945,12 +4511,11 @@ ok("questions 的题型只放行五种",
    JSON.stringify(attachTool.function.parameters.properties.questions.items.properties.type.enum)
      === JSON.stringify(["single", "multi", "judge", "fill", "short"]));
 ok("提示词里不再写死一次交几题（让模型一次全交，交不完自己接着交）",
-   !/最多\s*\d+\s*题/.test(attachTool.function.description) &&
-   !/最多\s*\d+\s*题/.test(W.EXT_AGENT_PROMPT) &&
-   W.EXT_AGENT_PROMPT.indexOf("全部识别") >= 0, W.EXT_AGENT_PROMPT.slice(0, 60));
+   !/最多\s*\d+\s*题/.test(attachTool.function.description));
 ok("交完要问用户：认出多少、可收录多少、是否导入",
-   attachTool.function.description.indexOf("要不要导入") >= 0 &&
-   W.EXT_AGENT_PROMPT.indexOf("问他是否导入") >= 0);
+   attachTool.function.description.indexOf("要不要导入") >= 0);
+ok("外部导入不再有预置提示词（正文交上去之后由用户自己说要干什么）",
+   W.EXT_AGENT_PROMPT === undefined);
 
 /* 把随包举例交回成「模型认出来的」那种形状：选项只给正文，答案给字母数组 */
 const ssAll = W.parseBankText(sampleSrc);
@@ -4042,19 +4607,23 @@ ok("判断题没给选项时补「正确 / 错误」，不算缺选项",
    !!judgeQ && judgeQ.options.length === 2 && judgeQ.options[0][1] === "正确" &&
    W.usableQ(judgeQ), JSON.stringify(judgeQ && judgeQ.options));
 const noKeyQ = W.chatPending.picked.filter((q) => q.stem === "答案不在选项里")[0];
-ok("答案字母不在选项里就当作没答案，不硬凑",
-   noKeyQ.answer.length === 0 && !W.usableQ(noKeyQ), JSON.stringify(noKeyQ));
+ok("答案字母不在选项里就当作没答案，不硬凑，也不许模型就这么写进库",
+   noKeyQ.answer.length === 0 && W.usableQ(noKeyQ) && !W.usableQStrict(noKeyQ), JSON.stringify(noKeyQ));
 const upQ = W.chatPending.picked.filter((q) => q.stem === "两个答案的所谓单选题")[0];
 ok("单选配两个答案自动改成多选，否则永远判不对", upQ.type === "multi", upQ.type);
 const fillQ = W.chatPending.picked.filter((q) => q.stem.indexOf("填空要点当选项") === 0)[0];
+const oneOptQ = W.chatPending.picked.filter((q) => q.stem.indexOf("只有一个选项") === 0)[0];
+ok("模型只给出一个选项时同样降级，不整道丢掉",
+   oneOptQ && oneOptQ.options.length === 0 && (oneOptQ.type === "fill" || oneOptQ.type === "short") &&
+   oneOptQ.stem.indexOf("甲") >= 0 && W.usableQ(oneOptQ), JSON.stringify(oneOptQ));
 ok("主观题的「选项」并回题干、参考答案留下，且不记答案",
    fillQ.stem.indexOf("要点一") >= 0 && fillQ.options.length === 0 &&
    fillQ.ref === "参考答案甲" && fillQ.answer.length === 0, JSON.stringify(fillQ));
 ok("格式不合格的题不进确认单，但卡片上报得出",
    W.chatPending.rep.invalid === odd.invalid, JSON.stringify(W.chatPending.rep));
 const willSave = W.chatPending.usable.length;
-ok("卡片上的可收录数 = 举例那 8 题里可用的 + 这批补上的三题",
-   willSave === ssOk + 3, willSave + " vs " + ssOk);
+ok("卡片上的可收录数 = 举例那 8 题里可用的 + 这批补上的五题（无答案、单选项降级也收）",
+   willSave === ssOk + 5, willSave + " vs " + (ssOk + 5));
 ok("确认前始终一次都没写盘", attSaved.length === 0, attSaved.length);
 if (W.chatPending) W.chatPending.parsing = false;   /* 直接调工具绕过了发送管线：手动表示「跑完了」 */
 W.chatConfirmImport();
@@ -4136,7 +4705,9 @@ ok("没传上去时一句话都不写（不污染上游会话）",
 ok("图片说明不并进文档口径（不能触发导入结算）",
    /if \(imgMeta\) messages\.push\(\{ role: "system", content: imgMeta \}\);/.test(html)
    && /var imgMeta = chatImgMetaOf\(chatRunImgs, !!chatRunImgIds\)/.test(html));
-ok("只带图不写字也能发", /if \(!text && !chatImages\.length\) return;/.test(html));
+ok("只带图不写字也能发", /if \(!text && !chatImages\.length\) \{/.test(html));
+ok("只暂存了附件、没写提示词时发送被拦下并明说要先写一句",
+   /if \(!text && !chatImages\.length\) \{[\s\S]{0,200}?if \(chatFile\) toast\("先在输入框写一句/.test(html));
 ok("图片最多 6 张，且只收 data:image 缩略图", (() => {
   W.chatImagesClear();
   const many = [];
@@ -4216,8 +4787,8 @@ ok("附件浮窗点外面也收回", (() => {
 ok("拦截层夹在对话与浮窗之间（990 < 999 < 1000）",
    /\.att-scrim \{[^}]*z-index: 999/.test(cssText) && /\.sheet \{[^}]*z-index: 1000/.test(cssText));
 /* 面板从哪条路关掉都要擦掉拦截层：返回键、点项、点浮窗外面共用一个出口 */
-ok("浮窗关掉时拦截层跟着没", /if \(el\.id === "sheet3" && typeof sheet3Closed/.test(jsSources[3])
-   && /function sheet3Closed\(\) \{ chatAttachScrim\(false\); \}/.test(html));
+ok("浮窗关掉时拦截层跟着没", /if \(el\.id === "sheet3" && typeof sheet3Closed/.test(SRC_ADMIN)
+   && /function sheet3Closed\(\) \{[\s\S]{0,200}?chatAttachScrim\(false\);[\s\S]{0,200}?chatAskSheetClosed\(\);/.test(SRC_CHAT));
 ok("状态行：正在上传图片 → 上传成功", (() => {
   W.chatImagesClear();
   W.chatImages.push({ name: "a.jpg", thumb: "data:image/jpeg;base64,AAA", idx: 0, state: "up", p: 0, id: "" });
@@ -4345,26 +4916,28 @@ ok("选直接导入走同一条导入管线",
    JSON.stringify(extRoute));
 W.runImport = realRunImport;
 
-/* 交给大肥鱼：挂附件、开面板、用当前会话发提示词 */
-const realAgent = W.set.agent;
-W.set.agent = { mode: "login" };
-W.Android = { dsStatus: () => JSON.stringify({ loggedIn: true }) };
+/* 交给大肥鱼：只把正文挂到对话栏暂存，不登录也能放，一条消息都不替用户发 */
 W.chatMsgs = [];
 W.chatBusy = false;
 W.chatCurId = "";          /* 不绑当前会话：老会话可能属于另一种接入方式，会被锁 */
+W.chatFileClear();
 W.onExternalFile("外部题库.md", sampleSrc);
 W.externalImportByAgent();
-ok("交给大肥鱼：文档挂在消息上、面板打开、提示词已发出",
-   W.chatMsgs.some((m) => m.role === "user" && m.file === "外部题库.md") &&
+const stageBox = W.document.getElementById("chatText");
+ok("交给大肥鱼：文档暂存在输入区、面板打开、一条消息都没发",
+   !!W.chatFile && W.chatFile.name === "外部题库.md" &&
+   W.chatMsgs.length === 0 &&
    W.openLayers.some((l) => l.id === "chat") &&
-   !!W.chatMsgs[0] && W.chatMsgs[0].role === "user" &&
-   W.chatMsgs[0].text.indexOf("按导入格式") >= 0,
-   JSON.stringify({ file: W.chatFile && W.chatFile.name, layers: W.openLayers.map((l) => l.id),
-     n: W.chatMsgs.length, msgs: W.chatMsgs.slice(-1).map((m) => [m.role, String(m.text).slice(0, 20)]),
-     mode: W.agentMode(), conv: W.chatCurConv() && W.chatCurConv().mode, busy: W.chatBusy }));
+   String((stageBox && stageBox.value) || "") === "",
+   JSON.stringify({ file: W.chatFile && W.chatFile.name, n: W.chatMsgs.length,
+     layers: W.openLayers.map((l) => l.id), value: stageBox && stageBox.value }));
+ok("暂存这一步不碰登录态（登录只在真正发送时拦）",
+   String(W.externalImportByAgent).indexOf("dsStatus") < 0 &&
+   String(W.externalImportByAgent).indexOf("agentCfg") < 0);
+W.chatSend();
+ok("提示词还空着就点发送：不把暂存的正文发出去", W.chatMsgs.length === 0, W.chatMsgs.length);
 ok("交给大肥鱼时没走系统导入", extRoute !== null);
-W.set.agent = realAgent;
-delete W.Android;
+W.chatFileClear();
 W.chatBusy = false;
 W.chatWait = {};
 
@@ -4483,7 +5056,7 @@ try { await W.chatRun(W.agentCfg()); } catch (e) { loopThrew = e; }
 ok("步数用尽不再抛错（原来 throw 会把已查到的东西一起丢掉）",
    loopThrew === null, String(loopThrew && loopThrew.message));
 const finReq = loopReqs[loopReqs.length - 1];
-ok("多要了一次「不带工具」的收口请求",
+ok("最后一轮还在调工具时才多要一次「不带工具」的收口请求",
    loopReqs.length === W.CHAT_ROUNDS + 1 && finReq.body.tools === undefined,
    JSON.stringify({ n: loopReqs.length, rounds: W.CHAT_ROUNDS,
      tools: loopReqs.map((r) => !!r.body.tools) }));
@@ -4494,6 +5067,29 @@ ok("收口的回答正常上屏",
    W.chatMsgs[W.chatMsgs.length - 1].text);
 ok("如实标一句停在哪一步", stepTexts().some((t) => t.indexOf("Agent 停止：轮次预算用完") >= 0),
    JSON.stringify(stepTexts()));
+
+/* ①b 最后一轮已经生成正文：它本身就是合法回答，必须直接上屏；
+   以前这里无条件丢气泡再发一次收口请求，等于把最后一条答案当成草稿删掉。 */
+W.chatMsgs = []; loopReqs = []; W.chatBusy = false;
+W.chatPush({ role: "user", text: "这库里有多少题？" });
+loopReplies = [];
+for (let li = 0; li < W.CHAT_ROUNDS - 1; li++) {
+  loopReplies.push(askTool("list_questions", { bank: "lp", limit: 30, offset: li }, 100 + li));
+}
+loopReplies.push(finalText("最后一轮已经写完：这个库共 30 题。"));
+let lastRoundThrew = null;
+try { await W.chatRun(W.agentCfg()); } catch (e) { lastRoundThrew = e; }
+const lastBubble = W.chatMsgs[W.chatMsgs.length - 1];
+ok("最后一轮正文不被丢弃、正常收口",
+   lastRoundThrew === null && String(lastBubble && lastBubble.text || "").indexOf("最后一轮已经写完") >= 0,
+   JSON.stringify({ err: String(lastRoundThrew && lastRoundThrew.message), text: lastBubble && lastBubble.text }));
+ok("预算内不再多要一次收口请求（请求数 = 轮次上限）",
+   loopReqs.length === W.CHAT_ROUNDS, JSON.stringify({ n: loopReqs.length, rounds: W.CHAT_ROUNDS }));
+ok("这条路径不出现「Agent 停止」收口说明",
+   !stepTexts().some((t) => t.indexOf("Agent 停止：") >= 0), JSON.stringify(stepTexts()));
+ok("最后一轮也不带工具定义（逼模型直接作答）",
+   loopReqs[loopReqs.length - 1].body.tools === undefined,
+   JSON.stringify({ tools: !!loopReqs[loopReqs.length - 1].body.tools }));
 
 /* ③ 过程可见：每一步留一行，而不是把工具轮的气泡整个丢掉 */
 ok("每次工具调用都留了一行在做什么",
@@ -4718,22 +5314,26 @@ ok("工具步骤行也不占界面（只在 chatMsgs 里留痕）",
      steps: W.chatMsgs.filter((m) => m.role === "step").map((m) => [m.hidden, String(m.text).slice(0, 10)]) }));
 
 W.chatBusy = true;
-W.chatWork = { title: "正在调用工具 · 第 2 步", count: 2,
-               steps: [{ t: "查了题库「X」：给回 5 题", ok: true }] };
+W.chatWork = { title: "正在调用工具 · 第 2 步", act: "正在执行 看了题库 · Python程序设计试题库",
+               actState: "run", count: 2, steps: [] };
 W.chatRender();
 const workDom = String(W.document.getElementById("chatList").innerHTML);
 ok("续段时的占位气泡显示当前段落，而不是笼统的「正在想」",
    W.chatBusy === true &&
    W.chatLiveHtml({ id: "x", live: true, text: "", reasoning: "" })
      .indexOf("正在调用工具 · 第 2 步") >= 0);
-ok("工作时是「转圈 + 步骤列表」（参考 Cline 的调用步骤）",
+ok("工作时是「转圈 + 当前动作」（不再有整块步骤列表）",
    workDom.indexOf('id="chatWork"') >= 0 && workDom.indexOf('class="spin"') >= 0 &&
    workDom.indexOf("正在调用工具 · 第 2 步") >= 0 &&
-   workDom.indexOf("查了题库「X」：给回 5 题") >= 0 &&
-   workDom.indexOf('class="wlist"') >= 0, workDom.slice(-260));
-W.chatWork.steps.push({ t: "认了附件里的题：认出 24 题", ok: false });
+   workDom.indexOf("正在执行 看了题库") >= 0 &&
+   workDom.indexOf('class="wlist"') < 0, workDom.slice(-260));
+W.chatWork.act = "执行失败：写了 5 题 · 题库只读";
+W.chatWork.actState = "err";
 W.chatRender();
-ok("失败的那一步打叉", String(W.document.getElementById("chatList").innerHTML).indexOf('class="err"') >= 0);
+const failWorkDom = String(W.document.getElementById("chatList").innerHTML);
+ok("失败动作打叉标红并留在等待区",
+   failWorkDom.indexOf('class="lw-act bad"') >= 0 &&
+   failWorkDom.indexOf("✕ 执行失败") >= 0, failWorkDom.slice(-260));
 W.chatBusy = false;
 W.chatWork = { note: "", steps: 0 };
 
@@ -5316,9 +5916,9 @@ section("[35] MCP 计划工具：schema / rev 冲突 / 非法 action");
 
 const toolsMsg = W.mcpDispatch({ jsonrpc: "2.0", id: 200, method: "tools/list" });
 const allTools = toolsMsg.result.tools;
-ok("tools/list 合计 10 个工具",
-   allTools.length === 10 &&
-   ["create_plan", "update_plan", "delete_plan", "list_plans", "notify_phone"]
+ok("tools/list 合计 12 个工具",
+   allTools.length === 12 &&
+   ["create_plan", "update_plan", "delete_plan", "list_plans", "notify_phone", "edit_questions", "ask_user"]
      .every((n) => allTools.some((t) => t.name === n)), allTools.map((t) => t.name).join(","));
 const upTool = allTools.find((t) => t.name === "update_plan");
 ok("update_plan 的 action 枚举引用 PLAN_ACTIONS",
@@ -5520,7 +6120,7 @@ section("[19b] OpenUI bundle 指纹一致性");
 
 /* ---------- 排错⑤：本轮真机排错（OpenUI 命中区 + 卡片兜底 + 停止竞态 + HITL 落定）回归 ---------- */
 section("[30b-6] 排错⑤：本轮真机排错修复回归");
-const acSrc = jsSources[5], uiSrc = jsSources[1];
+const acSrc = SRC_CHAT, uiSrc = SRC_UI;
 ok("停止竞态：每个 run 独立 epoch、run 内多处断点校验、停止即作废旧 run",
    /var runEpoch = \+\+chatRunEpoch;/.test(acSrc) &&
    /chatRunEpoch\+\+;/.test(acSrc) &&
@@ -5557,7 +6157,7 @@ ok("Chart 缺值/非数字不再冒出 undefined/NaN", (() => {
 
 /* ---------- 排错轮三：持久化配额 / 字面围栏 / 多卡表单 / 单条超长工具结果 / 无障碍 ---------- */
 section("[30b-7] 排错轮三：存储配额 / 字面围栏 / 多卡表单 / 超长结果 / 无障碍");
-const coreSrc = jsSources[2];
+const coreSrc = SRC_CORE;
 ok("store.write 交回成败（不再吞配额异常）",
    /write: function \(k, v\) \{[\s\S]{0,160}?return true;/.test(coreSrc) &&
    /catch \(e\) \{ return false; \}/.test(coreSrc) && /function storeWarnFull/.test(coreSrc));
@@ -5733,7 +6333,7 @@ ok("进度台不会自我停表", subsJavaSource.indexOf("if (!pubAlive) return;
    subsJavaSource.indexOf("if (pubAlive && pubH != null) pubH.postDelayed(this, 250);") >= 0 &&
    subsJavaSource.indexOf("boolean again = false;") < 0);
 ok("真值不动时显示值也匀速前进（不再死等真值）",
-   /synchronized double step\(\)[\s\S]{0,400}?v = Math\.min\(95\.0, v \+ 0\.0375\)/.test(subsJavaSource));
+   /synchronized double step\(\)[\s\S]{0,700}?v = Math\.min\(99\.0, v \+ 0\.0375\)/.test(subsJavaSource));
 ok("JS 不再自己算进度缓动", biliSource.indexOf("BILI_RUN_CREEP") < 0 &&
    biliSource.indexOf("biliRunTweenT") < 0 &&
    /function biliRunSetTarget[\s\S]{0,120}?o\.v = t;/.test(biliSource));
@@ -5746,7 +6346,140 @@ ok("取消类操作都先弹确认", biliSource.indexOf('title: running ? "取�
    (biliSource.match(/cls: "over"/g) || []).length >= 2);
 ok("确认弹窗压在识别页/抽屉上一层", cssSource.indexOf(".glass.over") >= 0);
 
+/* ---------- 39. 抖音收藏夹缓存与 Worker 预热 ---------- */
+section("[39] 抖音收藏夹缓存与 Worker 预热");
+const dySource = fs.readFileSync(path.join(ASSETS, "app-douyin.js"), "utf8");
+ok("app-douyin.js 进入同步装载与语法检查", JS_FILES.indexOf("app-douyin.js") >= 0);
+W.localStorage.removeItem(W.DY_FOLDER_CACHE_KEY);
+ok("无缓存时返回 null", W.dyCacheRead(123) === null);
+const dyCacheSample = [{ id: "f1", title: "默认收藏夹", count: 2 }];
+W.dyCacheWrite(123, dyCacheSample);
+ok("同账号缓存可读回", JSON.stringify(W.dyCacheRead(123)) === JSON.stringify(dyCacheSample));
+ok("缓存按账号隔离", W.dyCacheRead(456) === null);
+const dyCacheRaw = JSON.parse(W.localStorage.getItem(W.DY_FOLDER_CACHE_KEY));
+dyCacheRaw.at = Date.now() - W.DY_FOLDER_CACHE_TTL - 1;
+W.localStorage.setItem(W.DY_FOLDER_CACHE_KEY, JSON.stringify(dyCacheRaw));
+ok("超过 5 分钟的缓存失效", W.dyCacheRead(123) === null);
+W.dyCacheClear();
+ok("退出或换号可清空缓存", W.localStorage.getItem(W.DY_FOLDER_CACHE_KEY) === null);
+const mainJavaSource = fs.readFileSync(JAVA, "utf8");
+ok("抖音 Worker 按上次来源按需预热，不拖累 B 站用户",
+   /Android\.dyPrewarm\s*&&\s*localStorage\.getItem\("gime\.video\.src"\)\s*===\s*"dy"/.test(
+     fs.readFileSync(path.join(ASSETS, "app-chat.js"), "utf8")) &&
+   /public void dyPrewarm\(\)/.test(mainJavaSource) &&
+   /postDelayed\([\s\S]{0,260}?dyWorker\(\)\.ensure\(\)/.test(mainJavaSource) &&
+   !/pageReady = true;[\s\S]{0,220}?prewarmDyWorker\(\);/.test(mainJavaSource));
+ok("Activity 销毁时回收抖音 Worker", /onDestroy\(\)[\s\S]{0,420}?dyWorker\.destroy\(\)/.test(mainJavaSource));
+
+/* ---------- 40. 大肥鱼工具与思考循环展示与高级弹窗 ---------- */
+/* ---------- 40. 大肥鱼思考/工具过程内联展示 ---------- */
+section("[40] 大肥鱼思考/工具过程内联展示");
+ok("独立轨迹面板已从页面删除（#loopWin / #loopScrim 不再存在）",
+   !/id="loopWin"/.test(skeletonHtml) && !/id="loopScrim"/.test(skeletonHtml) &&
+   !/chatLoopOpen/.test(skeletonHtml));
+ok("样式不再有 Bottom Sheet / 卡片堆叠 / 时间线，内联块样式保留",
+   !/\.loop-win \{/.test(cssSource) && !/\.loop-bar \{/.test(cssSource) &&
+   !/\.loop-stack-card/.test(cssSource) &&
+   /\.blk-tools \{/.test(cssSource) && /\.blk-tool \{/.test(cssSource) && /\.rt-body \{/.test(cssSource));
+ok("app-chat.js 不再定义/引用弹层入口（chatLoopOpen / loop-bar / 卡片详情 / blk-trace）",
+   !/chatLoopOpen/.test(SRC_CHAT) && !/loop-bar/.test(SRC_CHAT) &&
+   !/卡片详情/.test(SRC_CHAT) && !/blk-trace/.test(SRC_CHAT));
+
+W.set.agent = { base: "https://api.example.com/v1", model: "m1", key: "sk-test" };
+let loopUiRound = 0;
+W.Android = {
+  chatApi: (id) => {
+    loopUiRound++;
+    if (loopUiRound === 1) {
+      W.onChatStream(id, "think", "第一轮先看有哪些题库。");
+      W.onChatApi(id, 200, JSON.stringify({ choices: [{ message: {
+        role: "assistant", content: "", reasoning_content: "第一轮先看有哪些题库。",
+        tool_calls: [{ id: "tc1", type: "function", function: { name: "list_banks", arguments: "{}" } }]
+      } }] }));
+    } else if (loopUiRound === 2) {
+      W.onChatStream(id, "think", "第二轮查当前可用题库。");
+      W.onChatApi(id, 200, JSON.stringify({ choices: [{ message: {
+        role: "assistant", content: "", reasoning_content: "第二轮查当前可用题库。",
+        tool_calls: [{ id: "tc2", type: "function", function: { name: "list_plans", arguments: "{}" } }]
+      } }] }));
+    } else {
+      W.onChatStream(id, "think", "第三轮总结回答。");
+      W.onChatApi(id, 200, JSON.stringify({ choices: [{ message: {
+        role: "assistant", content: "已为你检查完毕。", reasoning_content: "第三轮总结回答。"
+      } }] }));
+    }
+  }
+};
+W.chatMsgs = [];
+W.chatWorkReset();
+W.chatPush({ role: "user", text: "帮我检查题库和方案" });
+await W.chatRun(W.agentCfg());
+const loopFinalMsg = W.chatMsgs[W.chatMsgs.length - 1];
+ok("多轮工具调用不再丢弃中间轮次思考，全部记入 loopTrace",
+   loopFinalMsg && Array.isArray(loopFinalMsg.loopTrace) && loopFinalMsg.loopTrace.length === 3 &&
+   loopFinalMsg.loopTrace[0].thinking.indexOf("第一轮先看") >= 0 &&
+   loopFinalMsg.loopTrace[1].thinking.indexOf("第二轮查") >= 0 &&
+   loopFinalMsg.loopTrace[2].thinking.indexOf("第三轮总结") >= 0,
+   JSON.stringify(loopFinalMsg && loopFinalMsg.loopTrace));
+ok("每轮工具调用记录名称、中文标签与耗时",
+   loopFinalMsg.loopTrace[0].calls.length === 1 &&
+   loopFinalMsg.loopTrace[0].calls[0].name === "list_banks" &&
+   loopFinalMsg.loopTrace[1].calls[0].name === "list_plans");
+
+W.chatBusy = true;
+W.chatWork = { title: "正在调用工具 · 第 2 步", count: 2, round: 2,
+               steps: [{ t: "看了题库：0 个", ok: true, round: 1, ms: 3 }],
+               rounds: loopFinalMsg.loopTrace };
+const liveTraceHtml = W.chatLiveHtml({ id: "lb1", live: true, text: "", reasoning: "思考中" });
+ok("流式气泡内联已完成轮次的过程块（思考折叠 + 工具步列表）",
+   liveTraceHtml.indexOf('class="think rt"') >= 0 &&
+   liveTraceHtml.indexOf("第一轮先看有哪些题库") >= 0 &&
+   liveTraceHtml.indexOf("执行过程 · 1 步 · R1") >= 0 &&
+   liveTraceHtml.indexOf("看了题库：") >= 0, liveTraceHtml.slice(0, 500));
+ok("流式气泡不再有循环进度条（.loop-bar 已删）", liveTraceHtml.indexOf("loop-bar") < 0);
+W.chatBusy = false;
+
+W.chatRender();
+const msgDom = String(W.document.getElementById("chatList").innerHTML);
+ok("收尾回答内联全部过程：逐轮思考折叠 + 工具步列表 + 正文",
+   msgDom.indexOf('class="think rt"') >= 0 &&
+   msgDom.indexOf("第一轮先看有哪些题库") >= 0 &&
+   msgDom.indexOf("执行过程 · 1 步 · R1") >= 0 &&
+   msgDom.indexOf("执行过程 · 1 步 · R2") >= 0 &&
+   msgDom.indexOf("已为你检查完毕") >= 0);
+ok("消息流里不再有弹层入口（卡片详情 / 过程 / chatLoopOpen）",
+   msgDom.indexOf("chatLoopOpen") < 0 && msgDom.indexOf('class="blk-trace"') < 0 &&
+   msgDom.indexOf("卡片详情") < 0);
+const chatLayerEl = W.document.getElementById("chat");
+W.openLayer(chatLayerEl);
+const backToChat = W.onBack();
+ok("返回键不再被轨迹面板拦截（无面板时走默认层关闭）",
+   typeof backToChat === "boolean");
+W.closeTop();
+
 /* ---------- 结果 ---------- */
+/* ---------- 41. 外部 UI：正文优先 / 键盘焦点 / 减少动效 ---------- */
+section("[41] 外部 UI：正文优先与无障碍");
+
+ok("#chat 具备对话框语义与初始 aria-hidden",
+   html.indexOf('id="chat" role="dialog" aria-modal="true" aria-labelledby="chatTitle" aria-hidden="true" tabindex="-1"') >= 0);
+ok("完成态回答正文排在过程折叠块之前",
+   String(W.chatRender).indexOf("chatBodyHtml(m, p)") >= 0 &&
+   String(W.chatRender).indexOf("chatBodyHtml(m, p)") < String(W.chatRender).indexOf('<details class="blk-run">'));
+ok("多轮过程收进一个「执行过程与思考」总入口",
+   String(W.chatRender).indexOf("blk-run-body") > String(W.chatRender).indexOf("chatToolsHtml(m)") &&
+   html.indexOf(".blk-run > summary") >= 0);
+ok("恢复 :focus-visible（不再把键盘焦点一起抹掉）",
+   html.indexOf("button:focus-visible") >= 0 && html.indexOf("outline: 2px solid var(--ink-2)") >= 0);
+ok("尊重 prefers-reduced-motion",
+   html.indexOf("@media (prefers-reduced-motion: reduce)") >= 0 &&
+   html.indexOf("animation-duration: .01ms !important") >= 0);
+ok("打开对话框记录来源，关闭后把焦点还回去",
+   String(W.openLayer).indexOf("layerFocusFrom.push") >= 0 &&
+   String(W.openLayer).indexOf("layerIsDialog(el)") >= 0 &&
+   String(W.closeLayer).indexOf("layerRestoreFocus(el)") >= 0 &&
+   String(W.closeLayer).indexOf('setAttribute("aria-hidden", "true")') >= 0);
+
 console.log("\n" + "=".repeat(46));
 if (fails.length) {
   console.log("失败 " + fails.length + " 项：");
@@ -5754,4 +6487,5 @@ if (fails.length) {
   process.exit(1);
 }
 console.log("全部通过：" + pass + " 项");
+
 

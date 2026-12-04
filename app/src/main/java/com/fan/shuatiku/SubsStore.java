@@ -25,8 +25,8 @@ import java.util.ArrayList;
 public final class SubsStore {
 
     /** 轨格式/模型口径版本。改了识别配置就 +1，旧轨自动失效。 */
-    public static final int TRACK_VER = 1;
-    public static final String MODEL_TAG = "xasr-480ms-int8";
+    public static final int TRACK_VER = 2;
+    public static final String MODEL_TAG = "xasr-3840ms-int8";
 
     private static final Object LOCK = new Object();
 

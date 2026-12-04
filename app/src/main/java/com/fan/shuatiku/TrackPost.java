@@ -16,8 +16,10 @@ import java.util.ArrayList;
  */
 public final class TrackPost {
 
-    /** 单条字幕最多多少字（约一行，3–7 秒的口语量）。 */
-    private static final int MAX_CUE = 40;
+    /** 单条字幕最多多少字（约一行，3–5 秒的口语量）。
+        3840ms 包的模型几乎不出标点，没有句内标点可切时只能靠这个上限兜底：
+        40 字会到 8 秒一条，24 字约 5 秒，跟实时链路的观感接得上。 */
+    private static final int MAX_CUE = 24;
     /** 模型词表里的全部标点；断句后从显示文本里去掉。 */
     private static final String PUNCT = "，。！？：；、,.!?;:";
     /** 句内标点：长句优先在这些位置切块。 */

@@ -35,10 +35,23 @@ public final class TextExtract {
         Reject(String msg) { super(msg); }
     }
 
+    /** 抽取进度：pct 是本阶段 0–100，note 可以是「第 12 / 80 页」这类补充说明。 */
+    interface Progress {
+        void on(int pct, String note);
+    }
+
     private TextExtract() {
     }
 
     public static String extract(Context ctx, InputStream in, String name) throws IOException {
+        return extract(ctx, in, name, null, 0);
+    }
+
+    /**
+     * @param cb    进度回调，可为 null
+     * @param total 文件字节数（拿不到就传 0）：只有知道总量，字节进度才不是瞎猜
+     */
+    public static String extract(Context ctx, InputStream in, String name, Progress cb, long total) throws IOException {
         String lower = name == null ? "" : name.toLowerCase();
         String ext = extOf(lower);
         /* 有些内容提供方（微信、网盘、部分文件管理器）给的 DISPLAY_NAME 干脆没有后缀，
@@ -48,20 +61,24 @@ public final class TextExtract {
             java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
             byte[] buf = new byte[8192];
             int n;
+            long done = 0;
             while ((n = in.read(buf)) > 0) {
                 bos.write(buf, 0, n);
+                done += n;
+                report(cb, done, total, 0, 60, null);
                 if (bos.size() > MAX_BYTES) throw new Reject("文件太大（超过 20MB），请拆分后再导入");
             }
             byte[] head = bos.toByteArray();
             String sniffed = sniff(head);
-            if (sniffed != null) return fromBytes(ctx, head, sniffed);
+            if (sniffed != null) return fromBytes(ctx, head, sniffed, cb);
             if (".doc".equals(ext)) throw new Reject("不支持 .doc 旧格式，请用 Word 另存为 .docx 后再导入");
             throw new Reject("只支持 PDF、Word（.docx）和 txt / md，其他格式请先另存为 .docx");
         }
         if (".docx".equals(ext)) {
             File tmp = File.createTempFile("import-", ".docx", ctx.getCacheDir());
             try {
-                copy(in, tmp);
+                copy(in, tmp, cb, total, 0, 70);
+                if (cb != null) cb.on(80, "解析 Word 正文…");
                 return docx(tmp);
             } finally {
                 if (!tmp.delete()) tmp.deleteOnExit();
@@ -72,17 +89,30 @@ public final class TextExtract {
         if (".pdf".equals(ext)) {
             File tmp = File.createTempFile("import-", ".pdf", ctx.getCacheDir());
             try {
-                copy(in, tmp);
-                return PdfText.extract(ctx, tmp);
+                copy(in, tmp, cb, total, 0, 30);
+                return PdfText.extract(ctx, tmp, new PdfText.Pages() {
+                    @Override public void on(int done, int total) {
+                        if (cb == null) return;
+                        int pct = total > 0 ? 30 + (int) (70L * done / total) : 30;
+                        cb.on(pct, "第 " + done + " / " + total + " 页");
+                    }
+                });
             } finally {
                 if (!tmp.delete()) tmp.deleteOnExit();
             }
         }
-        if (".txt".equals(ext) || ".md".equals(ext)) return plain(readAll(in));
+        if (".txt".equals(ext) || ".md".equals(ext)) return plain(readAll(in, cb, total));
         /* 老式 .doc 是 OLE 复合文档，不是 zip，本版本没有解析器；其余后缀一律拒绝，
            免得拿二进制当 UTF-8 读出一堆乱码再报「没认出题目」。 */
         if (".doc".equals(ext)) throw new Reject("不支持 .doc 旧格式，请用 Word 另存为 .docx 后再导入");
         throw new Reject("只支持 PDF、Word（.docx）和 txt / md，其他格式请先另存为 .docx");
+    }
+
+    /** 按「已读字节 / 总字节」折算到 [from,to] 区间；总量未知就不报，别拿假数据骗进度条。 */
+    private static void report(Progress cb, long done, long total, int from, int to, String note) {
+        if (cb == null || total <= 0) return;
+        int pct = from + (int) ((to - from) * Math.min(1.0, (double) done / total));
+        cb.on(pct, note);
     }
 
     /** 能按后缀直接分派的格式。不在这里的一律先嗅探文件头。 */
@@ -100,6 +130,10 @@ public final class TextExtract {
 
     /** 已经整份读进内存时的分派（只在嗅探路径上用）。 */
     private static String fromBytes(Context ctx, byte[] raw, String ext) throws IOException {
+        return fromBytes(ctx, raw, ext, null);
+    }
+
+    private static String fromBytes(Context ctx, byte[] raw, String ext, Progress cb) throws IOException {
         if (".pdf".equals(ext)) {
             File tmp = File.createTempFile("import-", ".pdf", ctx.getCacheDir());
             try {
@@ -109,7 +143,13 @@ public final class TextExtract {
                 } finally {
                     os.close();
                 }
-                return PdfText.extract(ctx, tmp);
+                return PdfText.extract(ctx, tmp, new PdfText.Pages() {
+                    @Override public void on(int done, int total) {
+                        if (cb == null) return;
+                        int pct = total > 0 ? 60 + (int) (40L * done / total) : 60;
+                        cb.on(pct, "第 " + done + " / " + total + " 页");
+                    }
+                });
             } finally {
                 if (!tmp.delete()) tmp.deleteOnExit();
             }
@@ -138,15 +178,20 @@ public final class TextExtract {
     }
 
     private static void copy(InputStream in, File out) throws IOException {
+        copy(in, out, null, 0, 0, 100);
+    }
+
+    private static void copy(InputStream in, File out, Progress cb, long total, int from, int to) throws IOException {
         java.io.FileOutputStream os = new java.io.FileOutputStream(out);
         try {
             byte[] buf = new byte[16384];
-            long total = 0;
+            long total_ = 0;
             int n;
             while ((n = in.read(buf)) > 0) {
-                total += n;
-                if (total > MAX_BYTES) throw new Reject("文件太大（超过 20MB），请拆分后再导入");
+                total_ += n;
+                if (total_ > MAX_BYTES) throw new Reject("文件太大（超过 20MB），请拆分后再导入");
                 os.write(buf, 0, n);
+                report(cb, total_, total, from, to, null);
             }
         } finally {
             os.close();
@@ -154,14 +199,19 @@ public final class TextExtract {
     }
 
     private static byte[] readAll(InputStream in) throws IOException {
+        return readAll(in, null, 0);
+    }
+
+    private static byte[] readAll(InputStream in, Progress cb, long total) throws IOException {
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         byte[] buf = new byte[16384];
-        long total = 0;
+        long done = 0;
         int n;
         while ((n = in.read(buf)) > 0) {
-            total += n;
-            if (total > MAX_BYTES) throw new Reject("文件太大（超过 20MB），请拆分后再导入");
+            done += n;
+            if (done > MAX_BYTES) throw new Reject("文件太大（超过 20MB），请拆分后再导入");
             bos.write(buf, 0, n);
+            report(cb, done, total, 0, 90, null);
         }
         return bos.toByteArray();
     }
@@ -245,7 +295,6 @@ public final class TextExtract {
         }
         return sb.toString();
     }
-
     private static boolean isRed(String run) {
         return run.indexOf("w:val=\"FF0000\"") >= 0 || run.indexOf("w:val=\"ff0000\"") >= 0
                 || run.indexOf("w:val=\"C00000\"") >= 0 || run.indexOf("w:val=\"c00000\"") >= 0
@@ -258,8 +307,18 @@ public final class TextExtract {
         while (true) {
             int a = s.indexOf(openTag, i);
             if (a < 0) break;
+            /* 只认真正的文本标签：<w:t> / <w:t xml:space="preserve">。
+               直接按前缀找的话，<w:tblPr>、<w:tblPrEx>、<w:tab/>、<w:tcPr> 全会被当成
+               正文标签，把表格整段 XML 当文本吐出来（Word 题库的答案表就是这么毁的）。 */
+            int nameEnd = a + openTag.length();
+            if (nameEnd >= s.length()) break;
+            char c = s.charAt(nameEnd);
+            if (c != '>' && c != '/' && !Character.isWhitespace(c)) {
+                i = nameEnd;
+                continue;
+            }
             int gt = s.indexOf('>', a);
-            int b = s.indexOf(close, gt);
+            int b = gt < 0 ? -1 : s.indexOf(close, gt);
             if (gt < 0 || b < 0) break;
             out.add(s.substring(gt + 1, b));
             i = b + close.length();

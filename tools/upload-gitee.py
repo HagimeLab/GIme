@@ -84,7 +84,14 @@ def main():
 
     token = os.environ.get("GITEE_TOKEN", "").strip()
     if not token:
-        raise SystemExit("缺少 GITEE_TOKEN 环境变量")
+        # 本机长期凭据：signing/ 已 gitignore，省得每次 export
+        _p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          "signing", "gitee.token")
+        if os.path.isfile(_p):
+            with open(_p, encoding="utf-8") as _f:
+                token = _f.read().strip()
+    if not token:
+        raise SystemExit("缺少 GITEE_TOKEN 环境变量，或把令牌写进 signing/gitee.token")
 
     man_path = os.path.join(a.dir, "manifest.json")
     with open(man_path, encoding="utf-8") as f:

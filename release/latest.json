@@ -9,5 +9,18 @@
     "识别页运行卡与状态卡改简洁样式",
     "取消识别前先确认，避免误触",
     "大肥鱼面板拖动更跟手，不掉帧"
-  ]
+  ],
+  "model": {
+    "version": "xasr-zh-en-chunk3840ms-int8-combo",
+    "sha256": "32557e76cb6fb62783d3217c941749f9361de8f3c479be2cd5fb0609e4847a6e",
+    "size": 128877185,
+    "fw": "1.5.0",
+    "repo": "HagimeLab/xasr-onnx-rs",
+    "url": "https://github.com/HagimeLab/xasr-onnx-rs/releases/tag/model-xasr-zh-en-chunk3840ms-int8-combo",
+    "download": "https://github.com/HagimeLab/xasr-onnx-rs/releases/download/model-xasr-zh-en-chunk3840ms-int8-combo/xasr-zh-en-zipformer2-chunk3840ms-int8-combo-onnxsim.zip",
+    "notes": [
+      "字幕模型改由 xasr-onnx-rs 仓库统一发布：3840ms 混合精度 + Swoosh 融合",
+      "同包对应用户端 128.9 MB，校验 SHA256 后自动解压，无需手动换包"
+    ]
+  }
 }

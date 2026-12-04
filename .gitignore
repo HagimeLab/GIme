@@ -70,3 +70,6 @@ replay_pid*.log
 # Gitee 分卷（169MB 按 20MB 切成的 9 卷）与清单：只在本机用于上传
 /models/*.zip.p*
 /models/gitee-parts/
+
+# 旧模型归档（1920 包原包 + 分卷）：377MB，只在本地留档，绝不入库
+/models/archive/

@@ -38,10 +38,15 @@ public class DownloadSourcesTest {
         List<String> other = DownloadSources.forVersion("HagimeLab/GIme", "9.9.9");
         checkBool("换版本号会改变下载路径（避开 CDN 强缓存）", !other.get(0).equals(urls.get(0)));
 
-        /* 清单类文本文件仍走 Gitee raw + jsDelivr 四入口 + GitHub raw，CDN 引用固定 main */
+        /* 清单类文本文件走 jsDelivr 四入口 + GitHub raw / raw.githubusercontent，CDN 引用固定 main。
+           Gitee raw 已刻意移除：仓库只放发布资产不含源码（本体 404），且 raw 会 302 到附件域名
+           实测 11.5s 才回第一跳，放最前会让检查更新每次白等十几秒。首源改为 fastly（实测 1.2s）。 */
         List<String> man = DownloadSources.forFile("HagimeLab/GIme", "main", "latest.json");
-        checkBool("清单走 Gitee raw 与 CDN 多入口", man.size() >= 6
-                  && man.get(0).startsWith("https://gitee.com/hagemilab/gi/raw/main/"));
+        checkBool("清单走 fastly 首源与 CDN 多入口", man.size() >= 6
+                  && man.get(0).startsWith("https://fastly.jsdelivr.net/gh/"));
+        boolean noGiteeRaw = true;
+        for (String u : man) if (u.contains("gitee.com") && u.contains("/raw/")) noGiteeRaw = false;
+        checkBool("清单不再含 Gitee raw（404 + 慢首跳）", noGiteeRaw);
         boolean manMain = false;
         for (String u : man) if (u.contains("@main/")) manMain = true;
         checkBool("CDN 引用固定为 main（缓存靠版本化路径规避）", manMain);

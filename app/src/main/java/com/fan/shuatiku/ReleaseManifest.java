@@ -24,6 +24,17 @@ public final class ReleaseManifest {
         String apk = "";
         String date = "";
         String[] notes = new String[0];
+        /**
+         * 字幕模型 / 推理框架的上游声明（latest.json 的 model 段）。
+         *
+         * <p>为什么放在同一份清单里：模型包和框架是一起发布的，版本号、包指纹、
+         * 框架版本写在同一处才不会出现"APK 说有模型更新、模型包却还是旧的"。
+         * 字段缺失时留空，更新页就退化成「稍后 / 立即更新」两按钮。
+         */
+        String modelVer = "";
+        String modelSha = "";
+        String modelFw = "";
+        String[] modelNotes = new String[0];
         /** 清单是否可用；false 时调用方应回落到 GitHub API。 */
         boolean valid;
     }
@@ -45,8 +56,26 @@ public final class ReleaseManifest {
         out.apk = str(json, "apk").trim();
         out.date = str(json, "date").trim();
         out.notes = strArray(json, "notes");
+        parseModel(json, out);
         out.valid = true;
         return out;
+    }
+
+    /**
+     * 取 model 段。字段名 version / notes 在外层也有同名项，所以先把
+     * {@code "model"} 后面的那个对象切出来再解析，不能直接全串搜。
+     */
+    private static void parseModel(String json, Info out) {
+        int k = json.indexOf("\"model\"");
+        if (k < 0) return;
+        int open = json.indexOf('{', k);
+        int close = open < 0 ? -1 : json.indexOf('}', open);
+        if (open < 0 || close <= open) return;
+        String sub = json.substring(open, close + 1);
+        out.modelVer = str(sub, "version").trim();
+        out.modelSha = str(sub, "sha256").trim();
+        out.modelFw = str(sub, "fw").trim();
+        out.modelNotes = strArray(sub, "notes");
     }
 
     /**

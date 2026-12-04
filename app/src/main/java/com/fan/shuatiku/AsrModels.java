@@ -47,12 +47,26 @@ public final class AsrModels {
     private static final String REPO = "HagimeLab/GIme";
     private static final String PREF = "gime.asr.v1";
     private static final String KEY_SELECTED = "selected";
+    /** 装上去的那份包的 sha256：用来判断本地模型是否落后于当前清单。 */
+    private static final String KEY_INSTALL_SHA = "installSha";
+    /** 最近一次拉到的上游模型声明（JSON），更新页与字幕设置共用。 */
+    private static final String KEY_UPSTREAM = "upstream";
 
-    /* 模型包直链（快模型 1920ms 包）。填上后优先走这条：单流 + Range 断点续传，
+    /**
+     * 推理框架（{@code libxasr_jni.so}）版本。
+     *
+     * <p>框架随 APK 一起发布，升不动单独下发，所以「框架上游有更新」等价于
+     * 「新版本里带的是更高的框架号」。换 .so 时同步改这里，更新页据此给出三按钮。
+     */
+    public static final String FW_VER = "1.5.0";
+
+    /* 模型包直链（生产包：3840ms + int8 + Swoosh 融合）。填上后优先走这条：单流 + Range 断点续传，
        不消耗 GitHub API 配额，也不依赖 release assetId。留空则回退上面的 assetId 老路径。
        换包只改这里 + MODELS 里的 size/sha256，别的不用动。 */
     static final String MODEL_URL =
-            "https://github.com/HagimeLab/GIme/releases/download/v1.1.8/gime-asr-xasr-1920ms-int8.zip";
+            "https://github.com/HagimeLab/xasr-onnx-rs/releases/download/"
+                    + "model-xasr-zh-en-chunk3840ms-int8-combo/"
+                    + "xasr-zh-en-zipformer2-chunk3840ms-int8-combo-onnxsim.zip";
     /** 4MB 一块。注意：分块不直接打 API，先用一次请求换签名直链，见 {@link #cdn}。 */
     private static final long CHUNK = 4L * 1024 * 1024;
     /** 并发 3：匿名配额只有 60 次/小时，并发越高越容易被二级限流（429）。 */
@@ -68,6 +82,9 @@ public final class AsrModels {
     private static long cdnAt;
     /** Gitee 镜像的单卷大小：169MB 按 20MB 切成 9 卷（超 100MB 单附件不行，单流太大也易断）。 */
     private static final long GPART = 20L * 1024 * 1024;
+    /** Gitee 模型分卷所在的 release tag。模型本体由 xasr-onnx-rs 的 Release 托管，
+     *  这里只是国内中转；换包时要把新包按 GPART 切卷传到同名 tag，并同步改这个常量。 */
+    private static final String GITEE_MODEL_TAG = "v1.1.8-models";
 
     /** 同一个模型同一时刻只允许一个下载线程，避免连点开出一堆重复任务。 */
     private static final java.util.Set<String> RUNNING =
@@ -115,15 +132,15 @@ public final class AsrModels {
         }
     }
 
-    /* 现在发的是快模型包（1920ms 混合精度 + onnxsim，整轨比 480ms 全 int8 快约 3.5×）。
+    /* 现在发的是快模型包（3840ms 混合精度 + onnxsim，整轨比 1920ms 再快约 12%）。
        包里只有 4 个精确名文件，Rust 加载器优先用它；sherpa 回退所需的 epoch-99 慢模型
        不再随包下发，缺失时由 TrackBuilder 明确报错而不是静默出空字幕。 */
     private static final Model[] MODELS = {
             new Model(MODEL_ID, "本地字幕模型",
-                    "X-ASR 中英语音识别模型经过自主量化 MatMul、Conv，以及 onnxsim 折叠动态 Shape",
-                    0L, 168507068L,
-                    "d092f1890f3e15c5d3d8b3da1c4d056fb3f9a18c79c6ab60cfa41ae9b0bb0a4d",
-                    "gime-asr-xasr-1920ms-int8.zip",
+                    "X-ASR 中英语音识别模型：MatMul/Conv 自主量化 + onnxsim 折叠 + Swoosh 融合，桌面与手机同为生产包",
+                    0L, 128877185L,
+                    "32557e76cb6fb62783d3217c941749f9361de8f3c479be2cd5fb0609e4847a6e",
+                    "xasr-zh-en-zipformer2-chunk3840ms-int8-combo-onnxsim.zip",
                     new String[]{"encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"},
                     MODEL_URL)
     };
@@ -185,6 +202,115 @@ public final class AsrModels {
         return true;
     }
 
+    /** 装完记下这份包的指纹，后面判断「本地模型落后于上游」只认它。 */
+    private static void markInstalled(Context c, Model m) {
+        prefs(c).edit().putString(KEY_INSTALL_SHA, m.sha256).apply();
+    }
+
+    /** 装上去的那份包的指纹；老用户没记过就是空串。 */
+    public static String installedSha(Context c) {
+        return prefs(c).getString(KEY_INSTALL_SHA, "");
+    }
+
+    /**
+     * 上游声明原文。debug 构建允许用 {@code files/asr/.upstream} 覆盖，方便在没有
+     * 真发布的机器上验收「有新包 / 没新包」两条界面分支（和其它 debug 覆盖一个路子）。
+     */
+    private static String upstreamRaw(Context c) {
+        if (BuildConfig.DEBUG) {
+            File f = new File(asrRoot(c), ".upstream");
+            if (f.isFile()) {
+                java.io.FileInputStream in = null;
+                try {
+                    in = new java.io.FileInputStream(f);
+                    byte[] buf = new byte[(int) Math.min(f.length(), 8192)];
+                    int n = in.read(buf);
+                    if (n > 0) return new String(buf, 0, n, "UTF-8");
+                } catch (Throwable ignored) {
+                } finally {
+                    try { if (in != null) in.close(); } catch (Throwable ignored) { }
+                }
+            }
+        }
+        return prefs(c).getString(KEY_UPSTREAM, "");
+    }
+
+    private static String upstreamField(Context c, String key) {
+        String raw = upstreamRaw(c);
+        if (raw.isEmpty()) return "";
+        try { return new org.json.JSONObject(raw).optString(key, ""); }
+        catch (Throwable t) { return ""; }
+    }
+
+    /**
+     * 上游到底有没有发新模型包 —— 界面上的「有新版本 / 上游更新」只认这一条。
+     *
+     * <p>口径收得很死：**必须先有上游声明**。没有拉到最新清单时一律不显示，
+     * 这样用户不会在自己根本没联网、上游什么都没发的情况下看到「有新版本」。
+     * 上游声明了 sha、而本地指纹对不上（含老用户没记过指纹）才算真有新包。
+     *
+     * <p>注意这里比的是「上游 sha」，不是「这一版代码里写的 sha」：代码里那份
+     * 只说明本版内置期望值，不等于上游已经发布了新包。
+     */
+    public static boolean stale(Context c, String id) {
+        if (!installed(c, id)) return false;
+        String up = upstreamField(c, "sha");
+        if (up.isEmpty()) return false;
+        return !up.equalsIgnoreCase(prefs(c).getString(KEY_INSTALL_SHA, ""));
+    }
+
+    /**
+     * 清掉本地模型包与所有续传残留，但保留「当前选中」偏好。
+     *
+     * <p>上游发新包时会先把旧包删掉（GitHub / Gitee 都删），旧包再也下不回来，
+     * 所以升级模型只有一条路：先删干净，再按新清单整包重下。
+     */
+    public static void purgeLocal(Context ctx, String id) {
+        Model m = find(id);
+        if (m == null) return;
+        deleteRec(modelDir(ctx, id));
+        deleteRec(new File(asrRoot(ctx), id + ".tmp"));
+        deleteRec(new File(asrRoot(ctx), id + ".parts"));
+        deleteRec(new File(asrRoot(ctx), id + ".gparts"));
+        new File(asrRoot(ctx), id + ".zip.part").delete();
+        new File(asrRoot(ctx), id + ".zip").delete();
+        prefs(ctx).edit().remove(KEY_INSTALL_SHA).apply();
+    }
+
+    /** 记住这次拉到的上游声明：更新页判三按钮、字幕设置显示模型日志都读它。 */
+    public static void rememberUpstream(Context c, String ver, String sha, String fw, String[] notes) {
+        try {
+            org.json.JSONArray a = new org.json.JSONArray();
+            if (notes != null) for (String s : notes) a.put(s);
+            String json = new org.json.JSONObject()
+                    .put("ver", ver == null ? "" : ver)
+                    .put("sha", sha == null ? "" : sha)
+                    .put("fw", fw == null ? "" : fw)
+                    .put("notes", a)
+                    .toString();
+            prefs(c).edit().putString(KEY_UPSTREAM, json).apply();
+        } catch (Throwable ignored) { }
+    }
+
+    /** 给页面读的上游状态；没拉到过时返回空结构，页面按「无更新」渲染。 */
+    public static String upstreamJson(Context c) {
+        String base = upstreamRaw(c);
+        try {
+            org.json.JSONObject o = base.isEmpty() ? new org.json.JSONObject() : new org.json.JSONObject(base);
+            o.put("localVer", MODEL_ID)
+             .put("localSha", prefs(c).getString(KEY_INSTALL_SHA, ""))
+             .put("fwLocal", FW_VER)
+             .put("installed", installed(c, MODEL_ID))
+             /* 上游没有声明 = 不知道有没有新包 = 不显示更新入口 */
+             .put("known", !o.optString("sha", "").isEmpty() || !o.optString("fw", "").isEmpty())
+             .put("stale", stale(c, MODEL_ID))
+             .put("fwStale", !o.optString("fw", "").isEmpty() && !o.optString("fw", "").equals(FW_VER));
+            return o.toString();
+        } catch (Throwable t) {
+            return "{}";
+        }
+    }
+
     /** 已落地的分块/卷/直链半截文件占比（1~99），用于中断后按钮上显示续传进度。 */
     private static int progressPct(Context c, Model m) {
         if (installed(c, m.id)) return 100;
@@ -235,6 +361,8 @@ public final class AsrModels {
                         .put("desc", m.desc)
                         .put("size", m.size)
                         .put("installed", installed(c, m.id))
+                        .put("stale", stale(c, m.id))
+                        .put("fw", FW_VER)
                         .put("progress", progressPct(c, m))
                         .put("running", RUNNING.contains(m.id))
                         .put("selected", m.id.equals(sel)));
@@ -403,6 +531,7 @@ public final class AsrModels {
                     if (selectedId(ctx).isEmpty()) {
                         prefs(ctx).edit().putString(KEY_SELECTED, m.id).apply();
                     }
+                    markInstalled(ctx, m);
                     emit(host, m.id, "installed", 100, "已安装，可开 CC 使用", true);
                 } catch (Throwable t) {
                     emit(host, m.id, "error", 0,
@@ -487,6 +616,12 @@ public final class AsrModels {
         InputStream in = null;
         FileOutputStream out = null;
         try {
+            /* 半截已经和整包一样长：上次多半死在「校验/解压」那一步（进程被杀、Upgrade 中途退）。
+               这时再发 Range: bytes=<size>- 服务端只会回 416，等于白白报一次「HTTP 416」。 */
+            if (have >= m.size) {
+                installFromZip(ctx, host, m, part);
+                return true;
+            }
             c = (HttpURLConnection) new URL(url).openConnection();
             c.setInstanceFollowRedirects(true);
             c.setConnectTimeout(20000);
@@ -529,17 +664,7 @@ public final class AsrModels {
             in = null;
             if (seg != m.size) throw new IllegalStateException("文件大小不符，请重试");
 
-            emit(host, m.id, "unzipping", 100, "校验并解压…", false);
-            if (!sha256(part).equalsIgnoreCase(m.sha256)) {
-                part.delete();
-                throw new IllegalStateException("校验失败，请重试");
-            }
-            unzip(ctx, m, part);
-            part.delete();
-            if (selectedId(ctx).isEmpty()) {
-                prefs(ctx).edit().putString(KEY_SELECTED, m.id).apply();
-            }
-            emit(host, m.id, "installed", 100, "已安装，可开 CC 使用", true);
+            installFromZip(ctx, host, m, part);
             return true;
         } catch (Throwable t) {
             /* 已下字节留在 .zip.part，再点一次下载即从断点续。 */
@@ -553,20 +678,43 @@ public final class AsrModels {
         }
     }
 
+    /**
+     * 整包已经在盘上（或刚下完）之后的收尾：校验 → 解压 → 设为当前 → 记指纹。
+     *
+     * <p>抽出来是因为直链路径有两条入口：真的下完，和「半截已经满额、无需再请求」。
+     * 两条都必须走同一套校验，否则会出现「跳过 sha 就把包解开放进去」的口子。
+     */
+    private static void installFromZip(Context ctx, AsrEngine.Host host, Model m, File part) throws Exception {
+        emit(host, m.id, "unzipping", 100, "校验并解压…", false);
+        if (!sha256(part).equalsIgnoreCase(m.sha256)) {
+            part.delete();
+            throw new IllegalStateException("校验失败，请重试");
+        }
+        unzip(ctx, m, part);
+        part.delete();
+        if (selectedId(ctx).isEmpty()) {
+            prefs(ctx).edit().putString(KEY_SELECTED, m.id).apply();
+        }
+        markInstalled(ctx, m);
+        emit(host, m.id, "installed", 100, "已安装，可开 CC 使用", true);
+    }
+
     /** Gitee Release 里的模型包地址（国内中转，二进制只能走 Release 附件）。 */
     private static String giteeUrl(Model m, String suffix) {
-        return "https://gitee.com/hagemilab/gi/releases/download/v1.1.8-models/" + m.zip + suffix;
+        return "https://gitee.com/hagemilab/gi/releases/download/" + GITEE_MODEL_TAG + "/" + m.zip + suffix;
     }
 
     /** 超过 Gitee 单附件 100MB 上限的包拆成多卷；返回 null 表示单包。
      *  Gitee 附件下载不支持 Range、且单连接 30MB 以上容易提前断流，故按 20MB 一卷。
-     *  169MB 实际是 9 卷（前 8 卷各 20MB + 末卷 795KB），与 tools/split-model.py 的切法一致。 */
+     *  卷数按包大小算，不写死：169MB 的 1920 包是 9 卷（8×20MB + 795KB），
+     *  128.9MB 的 3840 combo 包是 7 卷（6×20MB + 8.9MB），换包不用再改这里。
+     *  切法必须与 tools/split-model.py 一致。 */
     private static String[] giteeParts(Model m) {
-        if ("xasr".equals(m.id)) {
-            return new String[]{".p1", ".p2", ".p3", ".p4", ".p5",
-                    ".p6", ".p7", ".p8", ".p9"};
-        }
-        return null;
+        if (!MODEL_ID.equals(m.id) || m.size <= 0) return null;
+        int n = (int) ((m.size + GPART - 1) / GPART);
+        String[] p = new String[n];
+        for (int i = 0; i < n; i++) p[i] = ".p" + (i + 1);
+        return p;
     }
 
     /** 分卷目录里已落盘的字节数：中断后给用户一个「存了多少、能不能续」的实数。 */
@@ -633,6 +781,7 @@ public final class AsrModels {
             if (selectedId(ctx).isEmpty()) {
                 prefs(ctx).edit().putString(KEY_SELECTED, m.id).apply();
             }
+            markInstalled(ctx, m);
             emit(host, m.id, "installed", 100, "已安装，可开 CC 使用", true);
             return true;
         } catch (Throwable t) {

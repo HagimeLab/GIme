@@ -66,6 +66,175 @@ public class OpenAiStreamTest {
         eq("第二条不受第一条影响", "{\"limit\":3}",
                 tcs.getJSONObject(1).getJSONObject("function").optString("arguments"));
 
+        /* ①usage：include_usage 的收尾帧没有 choices。旧实现先判 choices 再 continue，
+           用量帧被整帧丢掉，页面只能按字符数估 token。本地起一个 SSE 服务钉住它。 */
+        System.out.println("=== OpenAiStream（真实 usage / 可中止连接）===");
+        com.sun.net.httpserver.HttpServer hs = null;
+        try {
+            hs = com.sun.net.httpserver.HttpServer.create(
+                    new java.net.InetSocketAddress("127.0.0.1", 0), 0);
+            hs.createContext("/usage-stream", new com.sun.net.httpserver.HttpHandler() {
+                @Override public void handle(com.sun.net.httpserver.HttpExchange ex) throws java.io.IOException {
+                    ex.getResponseHeaders().set("Content-Type", "text/event-stream");
+                    ex.sendResponseHeaders(200, 0);
+                    java.io.OutputStream o = ex.getResponseBody();
+                    o.write(("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},"
+                            + "\"finish_reason\":\"stop\"}]}\n\n").getBytes("UTF-8"));
+                    o.write(("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":123,"
+                            + "\"completion_tokens\":45,\"total_tokens\":168}}\n\n").getBytes("UTF-8"));
+                    o.write("data: [DONE]\n\n".getBytes("UTF-8"));
+                    o.flush();
+                    o.close();
+                }
+            });
+            hs.createContext("/usage-json", new com.sun.net.httpserver.HttpHandler() {
+                @Override public void handle(com.sun.net.httpserver.HttpExchange ex) throws java.io.IOException {
+                    byte[] b = ("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"hi\"},"
+                            + "\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":77,"
+                            + "\"completion_tokens\":11}}").getBytes("UTF-8");
+                    ex.getResponseHeaders().set("Content-Type", "application/json");
+                    ex.sendResponseHeaders(200, b.length);
+                    java.io.OutputStream o = ex.getResponseBody();
+                    o.write(b);
+                    o.flush();
+                    o.close();
+                }
+            });
+            /* 慢速流：吐一帧后挂住，用来验「停止 = disconnect 后读循环立刻收场」。 */
+            hs.createContext("/slow", new com.sun.net.httpserver.HttpHandler() {
+                @Override public void handle(com.sun.net.httpserver.HttpExchange ex) throws java.io.IOException {
+                    ex.getResponseHeaders().set("Content-Type", "text/event-stream");
+                    ex.sendResponseHeaders(200, 0);
+                    java.io.OutputStream o = ex.getResponseBody();
+                    try {
+                        o.write(("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n")
+                                .getBytes("UTF-8"));
+                        o.flush();
+                        Thread.sleep(5000);
+                        o.write("data: [DONE]\n\n".getBytes("UTF-8"));
+                        o.flush();
+                    } catch (Exception ignored) {
+                    } finally {
+                        try { o.close(); } catch (Exception ignored) { }
+                    }
+                }
+            });
+            /* 中途静默 3.5s 再接着说：读超时轮询不能把这段数据吃掉或让流报废。 */
+            hs.createContext("/pause-stream", new com.sun.net.httpserver.HttpHandler() {
+                @Override public void handle(com.sun.net.httpserver.HttpExchange ex) throws java.io.IOException {
+                    ex.getResponseHeaders().set("Content-Type", "text/event-stream");
+                    ex.sendResponseHeaders(200, 0);
+                    java.io.OutputStream o = ex.getResponseBody();
+                    try {
+                        o.write(("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}]}\n\n")
+                                .getBytes("UTF-8"));
+                        o.flush();
+                        Thread.sleep(3500);
+                        o.write(("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"b\"}}]}\n\n")
+                                .getBytes("UTF-8"));
+                        o.write("data: [DONE]\n\n".getBytes("UTF-8"));
+                        o.flush();
+                    } catch (Exception ignored) {
+                    } finally {
+                        try { o.close(); } catch (Exception ignored) { }
+                    }
+                }
+            });
+            hs.start();
+            String base2 = "http://127.0.0.1:" + hs.getAddress().getPort();
+
+            final int[] up = {0, 0};
+            final int[] usageCalls = {0};
+            final StringBuilder c3 = new StringBuilder();
+            OpenAiStream.run(base2 + "/usage-stream", "sk-test",
+                    "{\"model\":\"m\",\"messages\":[]}", new OpenAiStream.Listener() {
+                        @Override public void onContent(String d) { c3.append(d); }
+                        @Override public void onReasoning(String d) { }
+                        @Override public void onFinish(String reason) { }
+                        @Override public void onUsage(org.json.JSONObject u) {
+                            usageCalls[0]++;
+                            up[0] = u.optInt("prompt_tokens", 0);
+                            up[1] = u.optInt("completion_tokens", 0);
+                        }
+                    });
+            eq("流式用量帧没有被丢掉（回调一次）", 1, usageCalls[0]);
+            eq("流式 prompt_tokens 透传", 123, up[0]);
+            eq("流式 completion_tokens 透传", 45, up[1]);
+            eq("用量帧不影响正文", "hi", c3.toString());
+
+            final int[] up2 = {0, 0};
+            final StringBuilder c4 = new StringBuilder();
+            OpenAiStream.run(base2 + "/usage-json", "sk-test",
+                    "{\"model\":\"m\",\"messages\":[]}", new OpenAiStream.Listener() {
+                        @Override public void onContent(String d) { c4.append(d); }
+                        @Override public void onReasoning(String d) { }
+                        @Override public void onFinish(String reason) { }
+                        @Override public void onUsage(org.json.JSONObject u) {
+                            up2[0] = u.optInt("prompt_tokens", 0);
+                            up2[1] = u.optInt("completion_tokens", 0);
+                        }
+                    });
+            eq("非流式兜底也透传 prompt_tokens", 77, up2[0]);
+            eq("非流式兜底也透传 completion_tokens", 11, up2[1]);
+            eq("非流式正文没受影响", "hi", c4.toString());
+
+            /* 中途静默：轮询超时后必须能继续读，数据一帧都不能少 */
+            final StringBuilder c6 = new StringBuilder();
+            OpenAiStream.run(base2 + "/pause-stream", "sk-test",
+                    "{\"model\":\"m\",\"messages\":[]}", new OpenAiStream.Listener() {
+                        @Override public void onContent(String d) { c6.append(d); }
+                        @Override public void onReasoning(String d) { }
+                        @Override public void onFinish(String reason) { }
+                    });
+            eq("3.5s 静默后继续吐字，正文完整", "ab", c6.toString());
+
+            /* ② 停止：连接必须先交出来，disconnect 后 run 要立刻收场。
+               旧实现把连接藏在 OpenAiStream 里，页面点停止只能停事件分发。 */
+            final java.net.HttpURLConnection[] held = {null};
+            final OpenAiStream.Cancel[] stopper = {null};
+            final boolean[] aborted = {false};
+            final long[] spent = {0};
+            final StringBuilder c5 = new StringBuilder();
+            Thread worker = new Thread(new Runnable() {
+                @Override public void run() {
+                    long t0 = System.currentTimeMillis();
+                    try {
+                        OpenAiStream.run(base2 + "/slow", "sk-test", "{\"model\":\"m\",\"messages\":[]}",
+                                new OpenAiStream.Listener() {
+                                    @Override public void onContent(String d) { c5.append(d); }
+                                    @Override public void onReasoning(String d) { }
+                                    @Override public void onFinish(String reason) { }
+                                },
+                                new OpenAiStream.ConnBinder() {
+                                    @Override public void bind(java.net.HttpURLConnection c, OpenAiStream.Cancel cancel) {
+                                        held[0] = c;
+                                        stopper[0] = cancel;
+                                    }
+                                });
+                    } catch (Exception e) {
+                        aborted[0] = true;
+                    }
+                    spent[0] = System.currentTimeMillis() - t0;
+                }
+            });
+            worker.start();
+            /* 等第一帧真的读进来再掐：这样测的才是「阻塞读中途被中止」，
+               而不是「还没 attach 就 cancel」的边界。 */
+            for (int i = 0; i < 60 && (stopper[0] == null || c5.length() == 0); i++) Thread.sleep(30);
+            ok("连接与中止器在建连前交给调用方（停止时才有东西可掐）",
+                    held[0] != null && stopper[0] != null, null);
+            if (stopper[0] != null) stopper[0].cancel();
+            worker.join(3000);
+            ok("停止后读循环立刻收场（不必等 180s 读超时）",
+                    !worker.isAlive() && aborted[0] && spent[0] < 3000,
+                    "alive=" + worker.isAlive() + " abort=" + aborted[0] + " ms=" + spent[0]);
+            ok("中止前收到的正文保住了", c5.toString().indexOf("a") >= 0, c5.toString());
+        } catch (Exception e) {
+            ok("usage / 中止用例能跑起来", false, e.toString());
+        } finally {
+            if (hs != null) hs.stop(0);
+        }
+
         // 先探活；mock 没起就跳过（回归环境不保证有它）
         try {
             java.net.HttpURLConnection probe =

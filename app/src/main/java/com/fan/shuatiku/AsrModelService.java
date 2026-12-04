@@ -35,19 +35,34 @@ public class AsrModelService extends Service {
 
     public static final String ACTION_START = "com.fan.shuatiku.ASR_MODEL_START";
     public static final String EXTRA_ID = "id";
+    /** 升级语义：先把本地包删干净再整包重下（上游删旧包后旧包已下不回来）。 */
+    public static final String EXTRA_UPGRADE = "upgrade";
 
     private static final String PREFS = "asr_model_svc";
     private static final String KEY_PENDING = "pending";
+    private static final String KEY_UPGRADE = "upgrade";
 
     private Thread worker;
     private PowerManager.WakeLock wakeLock;
 
     /** 启动下载。页面点「下载模型」就走这里（前台服务，退后台继续）。 */
     public static void start(Context c, String id) {
+        start(c, id, false);
+    }
+
+    /**
+     * 启动下载；{@code upgrade=true} 时先删本地模型包。
+     *
+     * <p>为什么删除动作也要放进服务：包有 168MB，删完不一定马上有网，
+     * 用户很可能退出 APP。挂在 service 里，删和下载是一体的，重进页面看到的就是
+     * 「未下载 / 续传中」，而不是「已就绪」的假状态。
+     */
+    public static void start(Context c, String id, boolean upgrade) {
         if (id == null || id.isEmpty()) return;
         Intent i = new Intent(c, AsrModelService.class);
         i.setAction(ACTION_START);
         i.putExtra(EXTRA_ID, id);
+        i.putExtra(EXTRA_UPGRADE, upgrade);
         if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(i);
         else c.startService(i);
     }
@@ -63,27 +78,31 @@ public class AsrModelService extends Service {
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         String id = null;
+        boolean upgrade = false;
         if (intent != null && ACTION_START.equals(intent.getAction())) {
             id = intent.getStringExtra(EXTRA_ID);
+            upgrade = intent.getBooleanExtra(EXTRA_UPGRADE, false);
         }
         if (id == null || id.isEmpty()) {
             /* START_STICKY 重启（intent 为 null）：接着上次没下完的那个模型 */
             id = prefs().getString(KEY_PENDING, "");
+            upgrade = prefs().getBoolean(KEY_UPGRADE, false);
         }
-        if (id == null || id.isEmpty() || AsrModels.installed(this, id)) {
-            prefs().edit().remove(KEY_PENDING).apply();
+        /* 升级请求不能因为「本地还装着旧包」就收工，删除要留到 worker 里做。 */
+        if (id == null || id.isEmpty() || (!upgrade && AsrModels.installed(this, id))) {
+            prefs().edit().remove(KEY_PENDING).remove(KEY_UPGRADE).apply();
             stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
         }
-        prefs().edit().putString(KEY_PENDING, id).apply();
-        startForeground(NOTIF, note("模型下载", "正在准备下载…", -1));
+        prefs().edit().putString(KEY_PENDING, id).putBoolean(KEY_UPGRADE, upgrade).apply();
+        startForeground(NOTIF, note(upgrade ? "模型更新" : "模型下载", "正在准备下载…", -1));
         acquire();
-        ensureWorker(id);
+        ensureWorker(id, upgrade);
         return START_STICKY;
     }
 
-    private void ensureWorker(final String id) {
+    private void ensureWorker(final String id, final boolean upgrade) {
         if (worker != null && worker.isAlive()) {
             /* 已经在跑同一个模型：只刷新一次通知，不重开线程 */
             return;
@@ -91,6 +110,7 @@ public class AsrModelService extends Service {
         worker = new Thread(new Runnable() {
             @Override public void run() {
                 try {
+                    if (upgrade) AsrModels.purgeLocal(getApplicationContext(), id);
                     AsrModels.runDownload(getApplicationContext(), new Host(), id);
                 } catch (Throwable ignored) {
                 } finally {

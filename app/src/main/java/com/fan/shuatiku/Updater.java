@@ -54,6 +54,10 @@ public class Updater {
        回到 APP 只有把 dmId 找回来，才能看到进度、并在下完后拉起安装页。 */
     private static final String PREF = "updater";
     private static final String KEY_DM = "dmId";
+    private static final String KEY_MODEL_INFO = "modelInfo";
+    private static final String KEY_MODEL_AT = "modelAt";
+    /** 模型段的缓存时长：模型包按版本发布，6 小时内不会变，不值得每次检查都重拉。 */
+    private static final long MODEL_TTL = 6L * 60 * 60 * 1000;
 
     public Updater(Sink sink) {
         this.sink = sink;
@@ -174,6 +178,28 @@ public class Updater {
         }
         org.json.JSONArray log = new org.json.JSONArray();
         for (String s : m.notes) log.put(s);
+
+        /* ---- 字幕模型 / 推理框架的上游判定 ----
+           只在真的要更新时才去拉模型段：没更新时多一次请求纯属浪费首屏时间。
+           拉不到就退化成「稍后 / 立即更新」两按钮，绝不会因为模型段缺失而让整次检查失败。 */
+        boolean modelNew = false, fwNew = false;
+        ReleaseManifest.Info up = null;
+        String modelVer = "", modelFw = "";
+        org.json.JSONArray modelLog = new org.json.JSONArray();
+        if (Ver.isNewer(m.version, current)) {
+            up = m.modelSha.isEmpty() && m.modelFw.isEmpty() ? modelUpstream() : m;
+            if (up == null) up = m;
+            Activity act = sink.activity();
+            boolean hasModel = act != null && AsrModels.installed(act, AsrModels.MODEL_ID);
+            /* 没装模型不算「模型有更新」：那是首次下载，走字幕设置里的「下载模型」。 */
+            modelNew = hasModel && !up.modelSha.isEmpty()
+                    && !up.modelSha.equalsIgnoreCase(AsrModels.installedSha(act));
+            fwNew = !up.modelFw.isEmpty() && !up.modelFw.equals(AsrModels.FW_VER);
+            modelVer = up.modelVer;
+            modelFw = up.modelFw;
+            for (String s : up.modelNotes) modelLog.put(s);
+        }
+
         final String info = new org.json.JSONObject()
                 .put("ok", true)
                 .put("current", current)
@@ -186,10 +212,48 @@ public class Updater {
                 .put("date", m.date)
                 .put("notes", m.notes.length > 0 ? m.notes[0] : "")
                 .put("log", log)
+                .put("modelNew", modelNew)
+                .put("fwNew", fwNew)
+                .put("modelVer", modelVer)
+                .put("modelFw", modelFw)
+                .put("modelLog", modelLog)
                 .put("prerelease", false)
                 .put("source", "manifest")
                 .toString();
         sink.toJs("window.onUpdateInfo&&window.onUpdateInfo(" + quote(info) + ")");
+    }
+
+    /**
+     * 取 latest.json 里的 model 段（本地模型有没有落后、框架要不要一起换都看它）。
+     *
+     * <p>先吃 6 小时缓存；过期再按下载源顺序试前三个入口（fastly jsDelivr 在前，
+     * 国内实测几十毫秒）。全挂就退回旧缓存 —— 有旧数据总比没有强，界面上最多是
+     * 晚一个版本才提示模型更新。
+     */
+    private ReleaseManifest.Info modelUpstream() {
+        Activity act = sink.activity();
+        if (act == null) return null;
+        android.content.SharedPreferences p = act.getSharedPreferences(PREF, Context.MODE_PRIVATE);
+        String cached = p.getString(KEY_MODEL_INFO, "");
+        long at = p.getLong(KEY_MODEL_AT, 0L);
+        if (!cached.isEmpty() && System.currentTimeMillis() - at < MODEL_TTL) {
+            return ReleaseManifest.parse(cached);
+        }
+        java.util.List<String> src = DownloadSources.forFile(REPO, DownloadSources.REF, ReleaseManifest.PATH);
+        int n = Math.min(3, src.size());
+        for (int i = 0; i < n; i++) {
+            try {
+                String body = fetch(src.get(i), 4000, 6000);
+                ReleaseManifest.Info info = ReleaseManifest.parse(body);
+                if (!info.modelSha.isEmpty() || !info.modelFw.isEmpty()) {
+                    p.edit().putString(KEY_MODEL_INFO, body)
+                            .putLong(KEY_MODEL_AT, System.currentTimeMillis()).apply();
+                    AsrModels.rememberUpstream(act, info.modelVer, info.modelSha, info.modelFw, info.modelNotes);
+                    return info;
+                }
+            } catch (Exception ignored) { }
+        }
+        return cached.isEmpty() ? null : ReleaseManifest.parse(cached);
     }
 
     /** 下载完直接拉起系统安装页。 */

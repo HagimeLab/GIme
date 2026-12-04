@@ -9,7 +9,7 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * ToolRegistry 的桌面回归：10 个工具、固定顺序、严格 schema、annotations 完整。
+ * ToolRegistry 的桌面回归：12 个工具、固定顺序、严格 schema、annotations 完整。
  * 它是 MCP tools/list 与 AgentLoop tools 参数的唯一真源，这里一红两边都别想绿。
  */
 public class ToolRegistryTest {
@@ -32,7 +32,7 @@ public class ToolRegistryTest {
         JSONArray tools = ToolRegistry.tools();
         System.out.println();
         System.out.println("-- 工具数量与顺序 --");
-        ok("共 10 个工具", tools.length() == 10, "实际 " + tools.length());
+        ok("共 12 个工具", tools.length() == 12, "实际 " + tools.length());
         List<String> names = new ArrayList<String>();
         for (int i = 0; i < tools.length(); i++) names.add(tools.getJSONObject(i).optString("name"));
         ok("顺序与 ORDER 一字不差", names.equals(Arrays.asList(ToolRegistry.ORDER)), names.toString());
@@ -87,12 +87,36 @@ public class ToolRegistryTest {
         JSONObject create = ToolRegistry.find("create_plan");
         JSONObject td = create.getJSONObject("inputSchema").getJSONObject("properties").getJSONObject("totalDays");
         ok("create_plan 天数有上下界", td.optInt("minimum", -1) == 1 && td.optInt("maximum", -1) == 60);
+        JSONObject edit = ToolRegistry.find("edit_questions");
+        JSONArray ea = edit.getJSONObject("inputSchema").getJSONObject("properties")
+                .getJSONObject("action").getJSONArray("enum");
+        ok("edit_questions 的 action 只有 add / delete",
+                ea.length() == 2 && "add".equals(ea.optString(0)) && "delete".equals(ea.optString(1)),
+                ea.toString());
+        JSONObject eq = edit.getJSONObject("inputSchema").getJSONObject("properties").getJSONObject("question");
+        JSONArray eqReq = eq.optJSONArray("required");
+        ok("edit_questions 的新题只要 type / stem 必填",
+                eqReq != null && eqReq.length() == 2, eqReq == null ? "null" : eqReq.toString());
+        JSONObject ask = ToolRegistry.find("ask_user");
+        JSONArray askReq = ask.getJSONObject("inputSchema").optJSONArray("required");
+        JSONObject askOpts = ask.getJSONObject("inputSchema").getJSONObject("properties")
+                .optJSONObject("options");
+        ok("ask_user 只要 question 必填，options 可省（没选项就只让用户自己写）",
+                askReq != null && askReq.length() == 1 && "question".equals(askReq.optString(0)),
+                askReq == null ? "null" : askReq.toString());
+        ok("ask_user 的 options 是字符串数组，每项非空",
+                askOpts != null && "array".equals(askOpts.optString("type"))
+                        && askOpts.optInt("minItems", -1) == 1
+                        && "string".equals(askOpts.getJSONObject("items").optString("type")),
+                askOpts == null ? "null" : askOpts.toString());
 
         System.out.println();
         System.out.println("-- readOnly / destructive 标注 --");
         ok("list_banks / list_questions / list_plans 是只读",
                 readOnly("list_banks") && readOnly("list_questions") && readOnly("list_plans"));
+        ok("ask_user 是只读（不改任何数据，只是问一句）", readOnly("ask_user") && !destructive("ask_user"));
         ok("delete_plan 是 destructive", destructive("delete_plan"));
+        ok("edit_questions 是 destructive（能删题）", destructive("edit_questions"));
         ok("notify_phone 不是只读", !readOnly("notify_phone"));
         ok("import_bank 不 destructive（新建题库）", !destructive("import_bank"));
 

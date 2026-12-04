@@ -60,7 +60,8 @@ public final class TrackBuilder {
 
     public static synchronized JSONArray build(Context c, float[] pcm, Ctl ctl) throws Exception {
         if (ctl != null && ctl.canceled()) return new JSONArray();
-        /* 优先走 Rust 引擎（1920ms 混合精度）：整段口径下比 480ms 全 int8 快约 2×，
+        /* 优先走 Rust 引擎（3840ms 混合精度）：整段口径下比 480ms 全 int8 快约 2×，
+           比 1920ms 再快约 12%。
            且精度更好。任何环节失败都回退到下面的 sherpa 路径。 */
         JSONArray fast = buildWithRust(c, pcm, ctl);
         if (fast != null) {

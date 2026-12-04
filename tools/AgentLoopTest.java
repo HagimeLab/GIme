@@ -37,6 +37,7 @@ public class AgentLoopTest {
         testBudgetRounds();
         testTokenBudget();
         testRepeatBreaker();
+        testReadAfterWrite();
         testWriteApproval();
         testWriteDenied();
         testNotifyDedupe();
@@ -98,12 +99,55 @@ public class AgentLoopTest {
         AgentLoop.begin(8, 24000);
         JSONObject a = gate("list_questions", "{\"bank\":\"b1\",\"ids\":[\"q1\"],\"limit\":5}");
         ok("第一次 allow", "allow".equals(a.optString("action")));
+        /* 真实顺序：allow → 页面执行 → toolResult(ok)；完成集合在成功时才记 */
+        AgentLoop.handle("toolResult", new JSONObject().put("tool", "list_questions")
+                .put("signature", a.optString("signature")).put("ok", true).toString());
         JSONObject b = gate("list_questions", "{\"limit\":5,\"ids\":[\"q1\"],\"bank\":\"b1\"}");
         ok("键序不同也算同一调用 → deny",
                 "deny".equals(b.optString("action")) && "REPEAT_CALL".equals(b.optString("reason")), b.toString());
         JSONObject c = gate("list_questions", "{\"bank\":\"b1\",\"ids\":[\"q2\"]}");
         ok("换参数可以继续", "allow".equals(c.optString("action")));
         ok("熔断计数", new JSONObject(AgentLoop.finish()).optInt("repeats") == 1);
+    }
+
+    private static void testReadAfterWrite() throws Exception {
+        System.out.println();
+        System.out.println("-- 剧本 3b：写完之后再查一遍不算绕圈 --");
+        AgentLoop.reset();
+        AgentLoop.begin(8, 24000);
+        JSONObject a = gate("list_questions", "{\"bank\":\"b1\",\"limit\":5}");
+        ok("写前读一次 allow", "allow".equals(a.optString("action")), a.toString());
+        /* 写操作落地：状态版本前移，旧读签名失效 */
+        AgentLoop.handle("toolResult", new JSONObject().put("tool", "write_answers")
+                .put("signature", "write_answers:x").put("ok", true).put("ms", 12).toString());
+        JSONObject b = gate("list_questions", "{\"bank\":\"b1\",\"limit\":5}");
+        ok("写成功后同参数再读 → allow（不再误伤正常刷新）",
+                "allow".equals(b.optString("action")), b.toString());
+        AgentLoop.handle("toolResult", new JSONObject().put("tool", "list_questions")
+                .put("signature", b.optString("signature")).put("ok", true).toString());
+        JSONObject c = gate("list_questions", "{\"bank\":\"b1\",\"limit\":5}");
+        ok("状态没变时连读两次仍 deny",
+                "deny".equals(c.optString("action")) && "REPEAT_CALL".equals(c.optString("reason")),
+                c.toString());
+        /* 写失败不该让读签名失效：数据没变，重复读仍是绕圈 */
+        AgentLoop.handle("toolResult", new JSONObject().put("tool", "write_answers")
+                .put("signature", "write_answers:y").put("ok", false).put("code", "WRITE_FAILED").toString());
+        JSONObject d = gate("list_questions", "{\"bank\":\"b1\",\"limit\":5}");
+        ok("写失败不算状态变化，重复读仍 deny",
+                "deny".equals(d.optString("action")), d.toString());
+        /* 写工具本身仍然永久幂等：同一组参数重放直接拒 */
+        JSONObject w = gate("write_answers", "{\"bank\":\"b1\",\"items\":[{\"id\":\"q1\",\"answer\":[\"A\"]}]}");
+        ok("写工具未批准先 preview", "preview".equals(w.optString("action")), w.toString());
+        AgentLoop.approve(w.optString("signature"));
+        JSONObject go = gate("write_answers",
+                "{\"bank\":\"b1\",\"items\":[{\"id\":\"q1\",\"answer\":[\"A\"]}]}");
+        ok("批准后 allow", "allow".equals(go.optString("action")));
+        /* HITL 批准后是页面直接执行，不会再进 check；成功由 toolResult 记完成 */
+        AgentLoop.handle("toolResult", new JSONObject().put("tool", "write_answers")
+                .put("signature", go.optString("signature")).put("ok", true).toString());
+        ok("同一写操作成功后被拦（幂等）",
+                "deny".equals(gate("write_answers",
+                        "{\"bank\":\"b1\",\"items\":[{\"id\":\"q1\",\"answer\":[\"A\"]}]}").optString("action")));
     }
 
     private static void testWriteApproval() throws Exception {
@@ -118,9 +162,19 @@ public class AgentLoopTest {
         ok("未批准前再问一次仍是 preview", "preview".equals(gate("write_answers",
                 "{\"bank\":\"b1\",\"items\":[{\"id\":\"q1\",\"answer\":[\"A\"]}]}").optString("action")));
         AgentLoop.approve(sig);
-        ok("批准后 allow", "allow".equals(gate("write_answers",
-                "{\"bank\":\"b1\",\"items\":[{\"id\":\"q1\",\"answer\":[\"A\"]}]}").optString("action")));
-        ok("执行后重复调用被拦（幂等）", "deny".equals(gate("write_answers",
+        JSONObject go = gate("write_answers",
+                "{\"bank\":\"b1\",\"items\":[{\"id\":\"q1\",\"answer\":[\"A\"]}]}");
+        ok("批准后 allow", "allow".equals(go.optString("action")));
+        /* 执行失败（临时写盘失败）要释放签名，允许原参数重试 */
+        AgentLoop.handle("toolResult", new JSONObject().put("tool", "write_answers")
+                .put("signature", go.optString("signature")).put("ok", false)
+                .put("code", "WRITE_FAILED").toString());
+        ok("写失败后同参数重试 → allow",
+                "allow".equals(gate("write_answers",
+                        "{\"bank\":\"b1\",\"items\":[{\"id\":\"q1\",\"answer\":[\"A\"]}]}").optString("action")));
+        AgentLoop.handle("toolResult", new JSONObject().put("tool", "write_answers")
+                .put("signature", go.optString("signature")).put("ok", true).toString());
+        ok("成功后同参数再问 → deny（真正幂等）", "deny".equals(gate("write_answers",
                 "{\"bank\":\"b1\",\"items\":[{\"id\":\"q1\",\"answer\":[\"A\"]}]}").optString("action")));
     }
 
@@ -141,7 +195,13 @@ public class AgentLoopTest {
         System.out.println("-- notify_phone 按参数去重 --");
         AgentLoop.reset();
         AgentLoop.begin(8, 24000);
-        ok("第一次通知 allow", "allow".equals(gate("notify_phone", "{\"body\":\"去刷题\"}").optString("action")));
+        JSONObject n = gate("notify_phone", "{\"body\":\"去刷题\"}");
+        ok("第一次通知 allow", "allow".equals(n.optString("action")));
+        AgentLoop.handle("toolResult", new JSONObject().put("tool", "notify_phone")
+                .put("signature", n.optString("signature")).put("ok", false).toString());
+        ok("通知失败可重试 allow", "allow".equals(gate("notify_phone", "{\"body\":\"去刷题\"}").optString("action")));
+        AgentLoop.handle("toolResult", new JSONObject().put("tool", "notify_phone")
+                .put("signature", n.optString("signature")).put("ok", true).toString());
         ok("同参数第二次 deny", "deny".equals(gate("notify_phone", "{\"body\":\"去刷题\"}").optString("action")));
         ok("换正文可以再发", "allow".equals(gate("notify_phone", "{\"body\":\"换一句\"}").optString("action")));
     }

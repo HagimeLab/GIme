@@ -6,6 +6,9 @@ setlocal
 if exist "%~dp0..\build.local.cmd" call "%~dp0..\build.local.cmd"
 if not defined JAVA_HOME goto nojava
 set "PATH=%JAVA_HOME%\bin;%PATH%"
+rem 本机可能只有 pwsh 7（没有 Windows PowerShell 5.1）；优先 pwsh，退回 powershell。
+set "PSHELL=pwsh"
+where pwsh >nul 2>nul || set "PSHELL=powershell"
 set "OUT=%~dp0..\build\test-classes"
 echo === page logic / bank structure ===
 node "%~dp0check.mjs"
@@ -66,13 +69,21 @@ goto afterSniff
 echo   [SKIP] android.jar or pdfbox classes.jar not found; sniff test skipped
 :afterSniff
 echo.
+echo === deepseek bridge stop (queue / throttle / stream) ===
+rem 内置通道的停止必须穿过三段等待：池队列、限流睡眠、流式读取。
+rem BridgeReq/SendThrottle 是纯逻辑，不依赖 Android，单编即可。
+javac -encoding UTF-8 -d "%OUT%" "%~dp0..\app\src\main\java\com\fan\shuatiku\BridgeReq.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\SendThrottle.java" "%~dp0DeepSeekBridgeStopTest.java"
+if errorlevel 1 goto fail
+java "-Dfile.encoding=UTF-8" -cp "%OUT%" com.fan.shuatiku.DeepSeekBridgeStopTest
+if errorlevel 1 goto fail
+echo.
 echo === deepseek hash (Keccak-23 + pow solve) ===
 rem android.jar ships org.json but the desktop JDK does not. Cache one copy so
 rem these checks stay offline after the first successful run.
 set "JSON_JAR=%~dp0..\build\test-libs\json-20240303.jar"
 if not exist "%JSON_JAR%" (
   if not exist "%~dp0..\build\test-libs" mkdir "%~dp0..\build\test-libs"
-  powershell -NoProfile -ExecutionPolicy Bypass -Command "try { Invoke-WebRequest -Uri 'https://repo1.maven.org/maven2/org/json/json/20240303/json-20240303.jar' -OutFile '%JSON_JAR%' -UseBasicParsing -TimeoutSec 60 } catch { }"
+  %PSHELL% -NoProfile -ExecutionPolicy Bypass -Command "try { Invoke-WebRequest -Uri 'https://repo1.maven.org/maven2/org/json/json/20240303/json-20240303.jar' -OutFile '%JSON_JAR%' -UseBasicParsing -TimeoutSec 60 } catch { }"
 )
 if not exist "%JSON_JAR%" goto nojson
 javac -encoding UTF-8 -cp "%JSON_JAR%" -d "%OUT%" "%~dp0..\app\src\main\java\com\fan\shuatiku\DeepSeekHashV1.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\DeepSeekClient.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\DeepSeekWeb.java" "%~dp0../app/src/main/java/com/fan/shuatiku/HttpNet.java" "%~dp0DeepSeekHashTest.java"
@@ -122,7 +133,7 @@ if errorlevel 1 goto fail
 java "-Dfile.encoding=UTF-8" -cp "%OUT%;%JSON_JAR%" com.fan.shuatiku.agent.PlanStoreTest
 if errorlevel 1 goto fail
 echo.
-echo === tool registry (10 schemas / fixed order / annotations) ===
+echo === tool registry (12 schemas / fixed order / annotations) ===
 rem MCP tools/list 与 AgentLoop 的 tools 参数都读这一份；这里钉一红，两边都不会漂。
 javac -encoding UTF-8 -cp "%JSON_JAR%" -d "%OUT%" "%~dp0..\app\src\main\java\com\fan\shuatiku\agent\PlanStore.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\agent\ToolRegistry.java" "%~dp0ToolRegistryTest.java"
 if errorlevel 1 goto fail
@@ -140,6 +151,13 @@ rem 引擎只管闸门，不碰网络与工具；四类剧本都在 AgentLoopTes
 javac -encoding UTF-8 -cp "%JSON_JAR%" -d "%OUT%" "%~dp0..\app\src\main\java\com\fan\shuatiku\agent\RunTrace.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\agent\AgentLoop.java" "%~dp0AgentLoopTest.java"
 if errorlevel 1 goto fail
 java "-Dfile.encoding=UTF-8" -cp "%OUT%;%JSON_JAR%" AgentLoopTest
+if errorlevel 1 goto fail
+echo.
+echo === mcp idem (MRTR key / result cache gate) ===
+rem 操作键必须含 requestState/inputResponses；input_required 与失败写结果不能进缓存。
+javac -encoding UTF-8 -cp "%JSON_JAR%" -d "%OUT%" "%~dp0..\app\src\main\java\com\fan\shuatiku\McpIdem.java" "%~dp0McpIdemTest.java"
+if errorlevel 1 goto fail
+java "-Dfile.encoding=UTF-8" -cp "%OUT%;%JSON_JAR%" com.fan.shuatiku.McpIdemTest
 if errorlevel 1 goto fail
 echo.
 echo === run trace (spans / metrics / redaction) ===
@@ -167,9 +185,24 @@ java "-Dfile.encoding=UTF-8" -cp "%OUT%;%JSON_JAR%" com.fan.shuatiku.BiliTest
 if errorlevel 1 goto fail
 echo.
 echo === bili stream (loopback proxy: token / range / host allowlist) ===
-javac -encoding UTF-8 -cp "%JSON_JAR%" -d "%OUT%" "%~dp0..\app\src\main\java\com\fan\shuatiku\BiliStream.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\BiliWeb.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\DeepSeekWeb.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\DeepSeekHashV1.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\HttpNet.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\McpServer.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\TrackPost.java" "%~dp0BiliStreamTest.java"
+javac -encoding UTF-8 -cp "%JSON_JAR%" -d "%OUT%" "%~dp0..\app\src\main\java\com\fan\shuatiku\BiliStream.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\DouyinWeb.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\BiliWeb.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\DeepSeekWeb.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\DeepSeekHashV1.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\HttpNet.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\McpServer.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\TrackPost.java" "%~dp0BiliStreamTest.java"
 if errorlevel 1 goto fail
 java "-Dfile.encoding=UTF-8" -cp "%OUT%;%JSON_JAR%" com.fan.shuatiku.BiliStreamTest
+if errorlevel 1 goto fail
+echo.
+echo === abogus signature (SM3 + a_bogus known-answer vectors) ===
+rem 抖音 a_bogus 纯算法移植：SM3 标准向量 + GET/POST/中文UA 三组签名逐字节对照
+rem Python 参考实现的固定噪声已知答案。零 Android / 零 org.json 依赖。
+javac -encoding UTF-8 -d "%OUT%" "%~dp0..\app\src\main\java\com\fan\shuatiku\Sm3.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\ABogus.java" "%~dp0ABogusTest.java"
+if errorlevel 1 goto fail
+java "-Dfile.encoding=UTF-8" -cp "%OUT%" com.fan.shuatiku.ABogusTest
+if errorlevel 1 goto fail
+echo.
+echo === douyin web (collects / items / play addr parsing) ===
+rem 只装配 URL + 纯解析（请求由页内 fetch 发）；34 项钉住解析口径与去水印/https 升级。
+javac -encoding UTF-8 -cp "%JSON_JAR%" -d "%OUT%" "%~dp0..\app\src\main\java\com\fan\shuatiku\DouyinWeb.java" "%~dp0DouyinTest.java"
+if errorlevel 1 goto fail
+java "-Dfile.encoding=UTF-8" -cp "%OUT%;%JSON_JAR%" com.fan.shuatiku.DouyinTest
 if errorlevel 1 goto fail
 echo.
 echo === release manifest (version/apk name single source of truth) ===
@@ -179,7 +212,7 @@ java -cp "%OUT%" com.fan.shuatiku.ReleaseManifestTest
 if errorlevel 1 goto fail
 echo.
 echo === release folder (manifest points at an existing, matching apk) ===
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0check-release.ps1"
+%PSHELL% -NoProfile -ExecutionPolicy Bypass -File "%~dp0check-release.ps1"
 if errorlevel 1 goto fail
 echo.
 echo ALL CHECKS PASSED
@@ -195,3 +228,4 @@ echo.
 echo CHECKS FAILED
 endlocal
 exit /b 1
+
