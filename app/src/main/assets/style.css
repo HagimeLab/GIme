@@ -2915,10 +2915,6 @@ button.stat-cell:active { background: var(--surface); }
   transition: transform .18s var(--ease), background .18s var(--ease); }
 .bsm-switch.on { background: #fff; }
 .bsm-switch.on i { background: #111; transform: translateX(20px); }
-.bsm-seg { display: flex; gap: 8px; }
-.bsm-src { flex: 1 1 0; padding: 9px 0; border: 0; border-radius: 10px;
-  background: rgba(255,255,255,.12); color: #fff; font-size: .8125rem; font-weight: 600; }
-.bsm-src.on { background: #fff; color: #111; }
 .bsm-tip { margin: 10px 2px 0; font-size: .75rem; line-height: 1.45; color: rgba(255,255,255,.68); }
 .bili-submenu.short .bsm-tip { display: none; }
 #tab-video.bili-full .bili-submenu { width: 248px; padding: 14px 16px 16px; border-radius: 18px; }
@@ -2927,8 +2923,6 @@ button.stat-cell:active { background: var(--surface); }
 #tab-video.bili-full .bsm-switch { width: 50px; height: 28px; }
 #tab-video.bili-full .bsm-switch i { width: 24px; height: 24px; }
 #tab-video.bili-full .bsm-switch.on i { transform: translateX(22px); }
-#tab-video.bili-full .bsm-seg { gap: 10px; }
-#tab-video.bili-full .bsm-src { padding: 12px 0; border-radius: 11px; font-size: .875rem; }
 #tab-video.bili-full .bsm-tip { margin-top: 11px; font-size: .8125rem; }
 
 /* 亮度 HUD：全屏左侧 1/4 上下滑时显示（竖向，贴左），3s 自动隐藏 */

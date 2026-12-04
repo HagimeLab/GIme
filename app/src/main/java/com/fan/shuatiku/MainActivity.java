@@ -2198,63 +2198,6 @@ public class MainActivity extends Activity {
             try { SubsJobService.jump(MainActivity.this, bvid, Integer.parseInt(pageStr.trim())); } catch (Throwable ignored) { }
         }
 
-        /** 官方字幕：异步取上游 AI 字幕，完成后回调 window.onOfficialSubs({ok,segs})。 */
-        @JavascriptInterface
-        public void biliOfficialSubs(final String bvid, final String pageStr) {
-            new Thread(new Runnable() {
-                @Override public void run() {
-                    JSONObject out = new JSONObject();
-                    try {
-                        int page = Integer.parseInt(pageStr == null || pageStr.trim().isEmpty() ? "1" : pageStr.trim());
-                        File dir = new File(getFilesDir(), "subs");
-                        if (!dir.isDirectory()) dir.mkdirs();
-                        File f = new File(dir, bvid + "-" + page + "-official.json");
-                        String body = null;
-                        if (f.isFile() && f.length() > 2) {
-                            try {
-                                java.io.FileInputStream in = new java.io.FileInputStream(f);
-                                java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
-                                byte[] buf = new byte[8192];
-                                int n;
-                                while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
-                                in.close();
-                                body = new String(bos.toByteArray(), "UTF-8");
-                            } catch (Throwable ignored) { body = null; }
-                        }
-                        if (body == null) {
-                            String ck = biliCookie();
-                            if (ck.isEmpty()) throw new IllegalStateException("还没绑定哔哩哔哩");
-                            JSONObject v = BiliWeb.view(ck, bvid);
-                            JSONArray pages = v.optJSONArray("pages");
-                            if (pages == null || page > pages.length()) throw new IllegalStateException("没有这一集");
-                            long cid = pages.getJSONObject(page - 1).getLong("cid");
-                            body = BiliWeb.officialSubs(ck, bvid, cid);
-                            File tmp = new File(f.getPath() + ".tmp");
-                            java.io.FileOutputStream fos = new java.io.FileOutputStream(tmp);
-                            fos.write(body.getBytes("UTF-8"));
-                            fos.close();
-                            if (f.exists()) f.delete();
-                            if (!tmp.renameTo(f)) tmp.delete();
-                        }
-                        out.put("ok", true).put("segs", new JSONArray(body));
-                    } catch (Throwable t) {
-                        try {
-                            out.put("ok", false).put("error",
-                                    readable(t instanceof Exception ? (Exception) t : new Exception(t)));
-                        } catch (Throwable ignored) { }
-                    }
-                    final String s = out.toString();
-                    runOnUiThread(new Runnable() {
-                        @Override public void run() {
-                            try {
-                                web.evaluateJavascript("window.onOfficialSubs&&onOfficialSubs(" + s + ")", null);
-                            } catch (Throwable ignored) { }
-                        }
-                    });
-                }
-            }).start();
-        }
-
         /** 全库正在加载字幕的视频（最多两个）：[{b,p,t,s,c}]，给收藏页顶部状态条用。 */
         @JavascriptInterface
         public String subsPending() {

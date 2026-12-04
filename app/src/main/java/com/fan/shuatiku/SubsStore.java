@@ -123,8 +123,8 @@ public final class SubsStore {
      *
      * <p>缓存目录要显示「已完成 N 集」——这个数不能从队列条目数推：完成一集后条目会
      * 留着标 ready，但用户清过队列、或者轨是旧版本直接生成的，队列里就没有对应条目。
-     * 数文件名最实在：`&lt;bvid&gt;-&lt;page&gt;.json`，排除断点 `.part.json` 和官方字幕
-     * `-official.json`（那两种不是我们生成的轨）。
+     * 数文件名最实在：`&lt;bvid&gt;-&lt;page&gt;.json`，排除断点 `.part.json` 和老版本留在盘上的
+     * 上游字幕 `-official.json`（那种不是我们生成的轨；该功能已删除，这里只为兼容旧缓存）。
      */
     public static int trackCount(Context c) {
         File[] fs = dir(c).listFiles();

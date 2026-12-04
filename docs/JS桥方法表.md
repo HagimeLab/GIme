@@ -4,7 +4,7 @@
 
 这张表是 **P0 的导出面**：把现在暴露出去的东西一次列清楚，标明每个方法的入参形状与信任级别，供 P2 设计 AgentLoop 的工具注册时对照，也供后续安全收口时判断「哪些口子必须先收紧」。
 
-- 生成依据：`app/src/main/java/com/fan/shuatiku/MainActivity.java` 里全部 `@JavascriptInterface` 注解方法（当前 **109 个**）。
+- 生成依据：`app/src/main/java/com/fan/shuatiku/MainActivity.java` 里全部 `@JavascriptInterface` 注解方法（当前 **115 个**；2026-12-04 删掉上游字幕 `biliOfficialSubs` 后是 116 → 115）。
 - P0 已加闸的方法在「P0 校验」一列写明；标 `—` 的表示本次未改动（见文末「P0 没做什么」）。
 - 校验规则集中在 `BridgeGuard.java`（纯逻辑、零 Android 依赖），回归用例在 `tools/BridgeTest.java`，由 `tools/check.cmd` 的 `js bridge guard` 段执行。
 
@@ -138,61 +138,60 @@
 | 65 | `subsState(bvid, pageStr)` | `bvid`、`pageStr` | `String`(JSON) | L0 | — | 单集状态：`{ok,state,done,total,pct,title,pending}`，`state` ∈ none/queued/running/ready/failed |
 | 66 | `subsRepost(bvid, pageStr)` | `bvid`、`pageStr` | `String`(JSON) | L1 | — | 调试/迁移：把已有轨按整句重新编排（碎片合并 + 按宽度分行）后覆写，回 `{ok,segs}` |
 | 67 | `subsTrack(bvid, pageStr)` | `bvid`、`pageStr` | `String`(JSON) / `null` | L0 | — | 整条字幕轨；没有轨时回空 |
-| 68 | `biliOfficialSubs(bvid, pageStr)` | `bvid`、`pageStr` | `void`（回 `window.onOfficialSubs`） | L2 | — | 取上游 AI 字幕：先读本地缓存，未命中才带 cookie 走一次接口；回 `{ok,segs}` |
 
 ### 语音识别引擎与会话级探针（多为 debug 专用）
 
 | # | 方法 | 入参 | 返回 | 级别 | P0 校验 | 说明 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 69 | `asrStart()` | — | `void` | L2 | — | 开始实时识别会话（配合 `asrPcm` 逐段喂 PCM） |
-| 70 | `asrPcm(b64)` | base64 的 16k 单声道 PCM | `void` | L2 | — | 喂一段音频；引擎按帧切，回包走 `asrHost` |
-| 71 | `asrStop()` | — | `void` | L2 | — | 收尾出结果并释放会话 |
-| 72 | `asrSelfTest(engine)` | `engine`（`rust` / `sherpa`，可空） | `void`（回 `asrHost`） | L1 | **仅 debug** | 内置音频自检，发布包直接 return |
-| 73 | `asrSelfTestTrack()` | — | `void` | L1 | **仅 debug** | 用整轨流程跑一遍自检，结果进 `XASR_SELFTEST` 日志 |
-| 74 | `asrBenchTrack(pcmName)` | `pcmName`（可空，默认 `test600.pcm`） | `void` | L1 | **仅 debug** | 基准跑一段测试 PCM，量实时率 |
-| 75 | `asrProbe()` | — | `String` | L0 | **仅 debug 出细节** | 自检探针：模型文件在位情况、测试音频、版本号；发布包只回 `release` |
-| 76 | `audioProbe(url)` | `url` | `void`（回 `window.onAudioProbe`） | L2 | — | 调试用：拉一次 MP4 解成 16k PCM，回时长/峰值/RMS/耗时；文件用完即删 |
+| 68 | `asrStart()` | — | `void` | L2 | — | 开始实时识别会话（配合 `asrPcm` 逐段喂 PCM） |
+| 69 | `asrPcm(b64)` | base64 的 16k 单声道 PCM | `void` | L2 | — | 喂一段音频；引擎按帧切，回包走 `asrHost` |
+| 70 | `asrStop()` | — | `void` | L2 | — | 收尾出结果并释放会话 |
+| 71 | `asrSelfTest(engine)` | `engine`（`rust` / `sherpa`，可空） | `void`（回 `asrHost`） | L1 | **仅 debug** | 内置音频自检，发布包直接 return |
+| 72 | `asrSelfTestTrack()` | — | `void` | L1 | **仅 debug** | 用整轨流程跑一遍自检，结果进 `XASR_SELFTEST` 日志 |
+| 73 | `asrBenchTrack(pcmName)` | `pcmName`（可空，默认 `test600.pcm`） | `void` | L1 | **仅 debug** | 基准跑一段测试 PCM，量实时率 |
+| 74 | `asrProbe()` | — | `String` | L0 | **仅 debug 出细节** | 自检探针：模型文件在位情况、测试音频、版本号；发布包只回 `release` |
+| 75 | `audioProbe(url)` | `url` | `void`（回 `window.onAudioProbe`） | L2 | — | 调试用：拉一次 MP4 解成 16k PCM，回时长/峰值/RMS/耗时；文件用完即删 |
 
 ### 模型、网络与播放器
 
 | # | 方法 | 入参 | 返回 | 级别 | P0 校验 | 说明 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 77 | `asrModels()` | — | `String`(JSON) | L0 | — | 字幕模型清单：`{models:[{id,type,size,desc,state,dir}],active}`，字典在 `AsrModels` |
-| 78 | `asrModelDownload(id)` | `id` | `void`（进度走通知栏 + `subsState` 式轮询） | L2 | — | 交给前台服务下载：退后台/熄屏继续、进程被杀也能续；源在 `AsrModels`（Gitee 分卷 → GitHub 直链 → 分块 API） |
-| 79 | `asrModelSelect(id)` | `id` | `void` | L1 | — | 切换当前模型（识别会话随之重建） |
-| 80 | `asrModelDelete(id)` | `id` | `void` | L1 | — | 删除模型目录，回到「未就绪」 |
-| 81 | `netKind()` | — | `String` | L0 | — | `wifi` / `mobile` / `none` / `unknown`；WiFi 才让 `<video preload="auto">` 提前囤 |
-| 82 | `biliPrefetch(bvid, pageStr)` | `bvid`、`pageStr` | `void` | L2 | **`biliBvid` / `biliPage`** | 页面进播放器后显式预取；入参不过闸就静默丢弃，失败也不弹提示 |
-| 83 | `biliVolume()` | — | `String`(JSON) | L0 | — | 设备媒体音量 `{ok,max,cur}` |
-| 84 | `biliSetVolume(cur)` | `cur` | `void` | L1 | **夹到 0..max** | 设 STREAM_MUSIC；`flag=0` 不弹系统音量条，条由页面自绘 |
-| 85 | `biliBrightness()` | — | `String`(JSON) | L0 | — | 本窗口亮度 `{ok,cur:0-100}`；未单独覆盖时按系统亮度折算 |
-| 86 | `biliSetBrightness(pct)` | `pct` | `void` | L1 | **夹到 1..100** | 只改本窗口亮度（免权限、不写系统设置），退出 App 自动回到系统值 |
-| 87 | `markMigrated()` | — | `void` | L1 | — | 存档搬完后打标记：置 `ls_migrated` 并清掉中转的那份，下次启动不再重复搬运 |
-| 88 | `haptic(ms)` | `ms` | `void` | L1 | **夹到 8..40ms** | 显式触感反馈（面板吸附到某一档时震一下）；框架自带触摸震动已关 |
-| 89 | `legacyStorage(json)` | `String`(JSON) | `void` | L1 | — | 首次升级把旧 `file://` 域的 localStorage 存进 SharedPreferences 中转 |
-| 90 | `takeLegacyStorage()` | — | `String` | L0 | — | 取回中转的存档（新域启动时读一次） |
-| 91 | `installPendingUpdate()` | — | `void` | **L3** | **只认本 App 已下好的包** | 装上次下完的更新包（`REQUEST_INSTALL_PACKAGES` + 系统授权页）；地址来自清单，页面无法指定 |
+| 76 | `asrModels()` | — | `String`(JSON) | L0 | — | 字幕模型清单：`{models:[{id,type,size,desc,state,dir}],active}`，字典在 `AsrModels` |
+| 77 | `asrModelDownload(id)` | `id` | `void`（进度走通知栏 + `subsState` 式轮询） | L2 | — | 交给前台服务下载：退后台/熄屏继续、进程被杀也能续；源在 `AsrModels`（Gitee 分卷 → GitHub 直链 → 分块 API） |
+| 78 | `asrModelSelect(id)` | `id` | `void` | L1 | — | 切换当前模型（识别会话随之重建） |
+| 79 | `asrModelDelete(id)` | `id` | `void` | L1 | — | 删除模型目录，回到「未就绪」 |
+| 80 | `netKind()` | — | `String` | L0 | — | `wifi` / `mobile` / `none` / `unknown`；WiFi 才让 `<video preload="auto">` 提前囤 |
+| 81 | `biliPrefetch(bvid, pageStr)` | `bvid`、`pageStr` | `void` | L2 | **`biliBvid` / `biliPage`** | 页面进播放器后显式预取；入参不过闸就静默丢弃，失败也不弹提示 |
+| 82 | `biliVolume()` | — | `String`(JSON) | L0 | — | 设备媒体音量 `{ok,max,cur}` |
+| 83 | `biliSetVolume(cur)` | `cur` | `void` | L1 | **夹到 0..max** | 设 STREAM_MUSIC；`flag=0` 不弹系统音量条，条由页面自绘 |
+| 84 | `biliBrightness()` | — | `String`(JSON) | L0 | — | 本窗口亮度 `{ok,cur:0-100}`；未单独覆盖时按系统亮度折算 |
+| 85 | `biliSetBrightness(pct)` | `pct` | `void` | L1 | **夹到 1..100** | 只改本窗口亮度（免权限、不写系统设置），退出 App 自动回到系统值 |
+| 86 | `markMigrated()` | — | `void` | L1 | — | 存档搬完后打标记：置 `ls_migrated` 并清掉中转的那份，下次启动不再重复搬运 |
+| 87 | `haptic(ms)` | `ms` | `void` | L1 | **夹到 8..40ms** | 显式触感反馈（面板吸附到某一档时震一下）；框架自带触摸震动已关 |
+| 88 | `legacyStorage(json)` | `String`(JSON) | `void` | L1 | — | 首次升级把旧 `file://` 域的 localStorage 存进 SharedPreferences 中转 |
+| 89 | `takeLegacyStorage()` | — | `String` | L0 | — | 取回中转的存档（新域启动时读一次） |
+| 90 | `installPendingUpdate()` | — | `void` | **L3** | **只认本 App 已下好的包** | 装上次下完的更新包（`REQUEST_INSTALL_PACKAGES` + 系统授权页）；地址来自清单，页面无法指定 |
 
 ### B站收藏异步与抖音收藏（视频 tab 第二来源）
 
 | # | 方法 | 入参 | 返回 | 级别 | P0 校验 | 说明 |
 | --- | --- | --- | --- | --- | --- | --- |
-| 92 | `biliItemsAsync(fid, pn, token)` | `fid`、`pn`、`token` | `void`（回 `window.biliItemsCb(token,json)`） | L0 | **`biliFid` / `biliPn` / `okId`** | `biliItems` 的异步版：网络挪到后台线程，页面不冻；token 对不上就丢弃 |
-| 93 | `dyStatus()` | — | `String`(JSON) | L0 | — | 抖音绑定状态 `{ok,bound,uid,nick,avatar,loginAt}`；cookie 只存原生侧，页面拿不到 |
-| 94 | `dyLogin()` | — | `void`（回 `window.onDyLogin`） | L2 | — | 拉起抖音网页登录页（真实 WebView，passport `/login_page` 手机号表单）；回来只回「成功 / 取消」，真判据（`sessionid` 相对进来时变化）在原生侧 |
-| 95 | `dyLogout()` | — | `void`（回 `window.onDyLogout`） | L1 | — | 清本地会话 + 销毁页内 fetch 传输层 + 只回收抖音来源的播放编号（不动 B 站） |
-| 96 | `dyCollectsAsync(cursorStr, token)` | `cursorStr`、`token` | `void`（回 `window.dyCollectsCb(token,json)`） | L0 | **`dyCursor` / `okId`** | 我创建的收藏夹列表 `{ok,folders:[{id,title,count}],hasMore,cursor}`；请求由常驻 WebView 页内 fetch 发出（抖音 JS 自动补签） |
-| 97 | `dyItemsAsync(folderId, cursorStr, token)` | `folderId`、`cursorStr`、`token` | `void`（回 `window.dyItemsCb(token,json)`） | L0 | **`dyId` / `dyCursor` / `okId`** | 收藏条目分页：`folderId="all"` 走全部收藏（POST listcollection），否则走指定收藏夹；`{ok,list,hasMore,cursor}` |
-| 98 | `dyPrepareAsync(awemeId, token)` | `awemeId`、`token` | `void`（回 `window.dyPrepareCb(token,json)`） | L2 | **`dyId` / `okId`** | 详情 → play_addr（playwm→play 去水印）→ 立刻换回环编号；回包 `src` 只可能是 `127.0.0.1:8766/dy/…`，不带上游直链也不带 cookie |
-| 99 | `biliFoldersAsync(token)` | `token` | `void`（回 `window.biliFoldersCb(token,json)`） | L0 | token 非空 ≤40 | `biliFolders` 的异步版：网络挪到后台线程，页面不冻；token 对不上就丢弃 |
-| 100 | `biliPrepareAsync(bvid, pageStr, token)` | `bvid`、`pageStr`、`token` | `void`（回 `window.biliPrepareCb(token,json)`） | L2 | **`biliBvid` / `biliPage`** | `biliPrepare` 的异步版：取分 P cid → playurl → 回环编号，骨架先上屏不冻页 |
-| 101 | `dyPrewarm()` | — | `void` | L1 | — | 页面按上次来源（`gime.video.src==="dy"`）主动要预热才预热常驻页内 fetch 传输层 |
-| 102 | `lvList()` | — | `String`(JSON) | L0 | — | 本地视频库列表 `{ok,list:[{id,title,size,duration,width,height,addedAt,thumb}]}`；私有目录小 JSON + 缩略图 data URL，读盘即回 |
-| 103 | `lvPick()` | — | `void`（结果经 `window.onLvImported` / `onLvImportError`） | L1 | — | 拉起系统文件选择器多选 `video/*`；选中后逐条复制进私有库（`LocalVideoStore`），不申请持久授权 |
-| 104 | `lvDelete(id)` | `id` | `String`(JSON) | L1 | **`lvId`** | 删媒体 + 缩略图 + 索引，并撤掉指向该文件的播放票（`BiliStream.revokeLocalPath`） |
-| 105 | `lvPrepareAsync(id, token)` | `id`、`token` | `void`（回 `window.lvPrepareCb(token,json)`） | L2 | **`lvId` / `okId`** | 私有文件 → 回环编号；回包 `src` 只可能是 `127.0.0.1:8766/local/…`（本地文件 Range 服务，不走 HttpNet 上游） |
-| 106 | `dyMixesAsync(cursorStr, token)` | `cursorStr`、`token` | `void`（回 `window.dyMixesCb(token,json)`） | L0 | **`dyCursor` / `okId`** | 我收藏的合集 `{ok,mixes:[{id,title,count,cover,upper}],hasMore,cursor}`；上游为 `mix/listcollection` |
-| 107 | `dyMixItemsAsync(mixId, cursorStr, token)` | `mixId`、`cursorStr`、`token` | `void`（回 `window.dyMixItemsCb(token,json)`） | L0 | **`mixId` / `dyCursor` / `okId`** | 合集内作品，形状与收藏条目一致（`{ok,list,hasMore,cursor}`）；顺带把 `aweme_list` 里的 `play_addr` 入短缓存 |
+| 91 | `biliItemsAsync(fid, pn, token)` | `fid`、`pn`、`token` | `void`（回 `window.biliItemsCb(token,json)`） | L0 | **`biliFid` / `biliPn` / `okId`** | `biliItems` 的异步版：网络挪到后台线程，页面不冻；token 对不上就丢弃 |
+| 92 | `dyStatus()` | — | `String`(JSON) | L0 | — | 抖音绑定状态 `{ok,bound,uid,nick,avatar,loginAt}`；cookie 只存原生侧，页面拿不到 |
+| 93 | `dyLogin()` | — | `void`（回 `window.onDyLogin`） | L2 | — | 拉起抖音网页登录页（真实 WebView，passport `/login_page` 手机号表单）；回来只回「成功 / 取消」，真判据（`sessionid` 相对进来时变化）在原生侧 |
+| 94 | `dyLogout()` | — | `void`（回 `window.onDyLogout`） | L1 | — | 清本地会话 + 销毁页内 fetch 传输层 + 只回收抖音来源的播放编号（不动 B 站） |
+| 95 | `dyCollectsAsync(cursorStr, token)` | `cursorStr`、`token` | `void`（回 `window.dyCollectsCb(token,json)`） | L0 | **`dyCursor` / `okId`** | 我创建的收藏夹列表 `{ok,folders:[{id,title,count}],hasMore,cursor}`；请求由常驻 WebView 页内 fetch 发出（抖音 JS 自动补签） |
+| 96 | `dyItemsAsync(folderId, cursorStr, token)` | `folderId`、`cursorStr`、`token` | `void`（回 `window.dyItemsCb(token,json)`） | L0 | **`dyId` / `dyCursor` / `okId`** | 收藏条目分页：`folderId="all"` 走全部收藏（POST listcollection），否则走指定收藏夹；`{ok,list,hasMore,cursor}` |
+| 97 | `dyPrepareAsync(awemeId, token)` | `awemeId`、`token` | `void`（回 `window.dyPrepareCb(token,json)`） | L2 | **`dyId` / `okId`** | 详情 → play_addr（playwm→play 去水印）→ 立刻换回环编号；回包 `src` 只可能是 `127.0.0.1:8766/dy/…`，不带上游直链也不带 cookie |
+| 98 | `biliFoldersAsync(token)` | `token` | `void`（回 `window.biliFoldersCb(token,json)`） | L0 | token 非空 ≤40 | `biliFolders` 的异步版：网络挪到后台线程，页面不冻；token 对不上就丢弃 |
+| 99 | `biliPrepareAsync(bvid, pageStr, token)` | `bvid`、`pageStr`、`token` | `void`（回 `window.biliPrepareCb(token,json)`） | L2 | **`biliBvid` / `biliPage`** | `biliPrepare` 的异步版：取分 P cid → playurl → 回环编号，骨架先上屏不冻页 |
+| 100 | `dyPrewarm()` | — | `void` | L1 | — | 页面按上次来源（`gime.video.src==="dy"`）主动要预热才预热常驻页内 fetch 传输层 |
+| 101 | `lvList()` | — | `String`(JSON) | L0 | — | 本地视频库列表 `{ok,list:[{id,title,size,duration,width,height,addedAt,thumb}]}`；私有目录小 JSON + 缩略图 data URL，读盘即回 |
+| 102 | `lvPick()` | — | `void`（结果经 `window.onLvImported` / `onLvImportError`） | L1 | — | 拉起系统文件选择器多选 `video/*`；选中后逐条复制进私有库（`LocalVideoStore`），不申请持久授权 |
+| 103 | `lvDelete(id)` | `id` | `String`(JSON) | L1 | **`lvId`** | 删媒体 + 缩略图 + 索引，并撤掉指向该文件的播放票（`BiliStream.revokeLocalPath`） |
+| 104 | `lvPrepareAsync(id, token)` | `id`、`token` | `void`（回 `window.lvPrepareCb(token,json)`） | L2 | **`lvId` / `okId`** | 私有文件 → 回环编号；回包 `src` 只可能是 `127.0.0.1:8766/local/…`（本地文件 Range 服务，不走 HttpNet 上游） |
+| 105 | `dyMixesAsync(cursorStr, token)` | `cursorStr`、`token` | `void`（回 `window.dyMixesCb(token,json)`） | L0 | **`dyCursor` / `okId`** | 我收藏的合集 `{ok,mixes:[{id,title,count,cover,upper}],hasMore,cursor}`；上游为 `mix/listcollection` |
+| 106 | `dyMixItemsAsync(mixId, cursorStr, token)` | `mixId`、`cursorStr`、`token` | `void`（回 `window.dyMixItemsCb(token,json)`） | L0 | **`mixId` / `dyCursor` / `okId`** | 合集内作品，形状与收藏条目一致（`{ok,list,hasMore,cursor}`）；顺带把 `aweme_list` 里的 `play_addr` 入短缓存 |
 
 ## P0 加的闸门（`BridgeGuard`）
 

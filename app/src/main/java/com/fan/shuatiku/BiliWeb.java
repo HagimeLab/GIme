@@ -428,68 +428,6 @@ public final class BiliWeb {
         return h;
     }
 
-    /** 官方 AI 字幕：player/v2 挑中文轨，下载 JSON 并按上屏规则归一（TrackPost）。 */
-    public static String officialSubs(String cookie, String bvid, long cid) throws Exception {
-        JSONObject d = call("/x/player/v2", q("bvid", bvid, "cid", String.valueOf(cid)), cookie);
-        JSONObject sub = d.optJSONObject("subtitle");
-        JSONArray arr = sub == null ? null : sub.optJSONArray("subtitles");
-        String url = null;
-        if (arr != null) {
-            for (int i = 0; i < arr.length() && url == null; i++) {
-                JSONObject s = arr.optJSONObject(i);
-                if (s == null) continue;
-                if (s.optString("lan", "").startsWith("ai-zh")) url = s.optString("subtitle_url", "");
-            }
-            for (int i = 0; i < arr.length() && (url == null || url.isEmpty()); i++) {
-                JSONObject s = arr.optJSONObject(i);
-                if (s == null) continue;
-                if (s.optString("lan", "").startsWith("zh")) url = s.optString("subtitle_url", "");
-            }
-        }
-        if (url == null || url.isEmpty()) throw new ApiError(-1, "这条视频没有官方字幕");
-        String u = url.startsWith("//") ? "https:" + url : url;
-        JSONObject j = new JSONObject(fetchText(u));
-        JSONArray body = j.optJSONArray("body");
-        JSONArray segs = new JSONArray();
-        for (int i = 0; body != null && i < body.length(); i++) {
-            JSONObject b = body.optJSONObject(i);
-            if (b == null) continue;
-            String t = b.optString("content", "");
-            if (t.trim().isEmpty()) continue;
-            segs.put(new JSONObject()
-                    .put("s", b.optDouble("from", 0))
-                    .put("e", b.optDouble("to", 0))
-                    .put("t", t));
-        }
-        return TrackPost.refine(segs).toString();
-    }
-
-    /** 任意 URL 的 GET（字幕 JSON）；只带 UA/Referer，不带 cookie；网络波动重试 5 次。 */
-    private static String fetchText(String url) throws Exception {
-        Exception last = null;
-        for (int attempt = 0; attempt < 5; attempt++) {
-            try {
-                HttpNet.Conn c = HttpNet.open(new HttpNet.Request(url, "GET", headers(""), null, 6000, 12000));
-                try {
-                    int http = c.code();
-                    String s = HttpNet.readAll(c.body());
-                    if (http != 200) throw new ApiError(-http, "字幕下载失败（HTTP " + http + "）");
-                    return s;
-                } finally {
-                    try { c.close(); } catch (Exception ignored) { }
-                }
-            } catch (ApiError e) {
-                if (!(e.code <= -500 && e.code > -600)) throw e;
-                last = e;
-            } catch (java.io.IOException e) {
-                last = e;
-            }
-            try { Thread.sleep(400L * (attempt + 1)); } catch (InterruptedException ignored) { }
-        }
-        if (last != null) throw last;
-        throw new ApiError(-1, "字幕下载失败（网络波动）");
-    }
-
     private static String qs(Map<String, String> q) {
         if (q == null || q.isEmpty()) return "";
         StringBuilder b = new StringBuilder("?");

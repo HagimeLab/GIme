@@ -2631,7 +2631,6 @@ function agentVal() {
 function asrVal() {
   try {
     var s = asrModelSub();
-    if (s.indexOf("官方") === 0) return "官方字幕";
     if (s.indexOf("已就绪") >= 0) return "已就绪";
     return "未下载";
   } catch (e) { return "未下载"; }
@@ -2972,9 +2971,8 @@ function askClear() {
   }
 }
 
-/* ===== 字幕设置（本地字幕 / 官方字幕） ===== */
+/* ===== 字幕设置（只有本地 X-ASR 一条路） ===== */
 function asrModelSub() {
-  if (typeof subsMode === "function" && subsMode() === "official") return "官方字幕 · 视频上游 AI 字幕，无需模型";
   try {
     if (!window.Android || !Android.asrModels) return "本地字幕 · 需下载模型";
     var a = JSON.parse(Android.asrModels());
@@ -2991,24 +2989,14 @@ function asrMb(n) { return (n / 1048576).toFixed(0) + " MB"; }
 function openAsrModels() {
   var sh = document.getElementById("sheet3");
   if (!sh) return;
-  var m = (typeof subsMode === "function") ? subsMode() : "local";
   /* 不要标题栏和关闭键：下滑面板或点面板外的遮罩即可关闭（openLayer 已带遮罩） */
   sh.innerHTML = '<div class="handle"></div>'
-    + '<div class="subs-seg">'
-    + '<button class="subs-seg-i' + (m === "local" ? " on" : "") + '" onclick="subsPick(&#39;local&#39;)">本地字幕</button>'
-    + '<button class="subs-seg-i' + (m === "official" ? " on" : "") + '" onclick="subsPick(&#39;official&#39;)">官方字幕</button>'
+    + '<div class="subs-note" id="subsNote">'
+    + '由自研的加速推理框架 + X-ASR（升级量化版）在本机离线生成字幕，需要先下载模型，才能提前生成字幕。'
     + '</div>'
-    + '<div class="subs-note" id="subsNote">' + (m === "local"
-        ? '由自研的加速推理框架 + X-ASR（升级量化版）在本机离线生成字幕，需要先下载模型，才能提前生成字幕。'
-        : '直接取视频上游的官方 AI 字幕，不用模型；需要联网，部分视频没有官方字幕。') + '</div>'
     + '<div id="asrModelList"></div>';
   openLayer(sh);
-  if (m === "local") asrModelRender();
-}
-function subsPick(m) {
-  if (typeof subsModeSet === "function") subsModeSet(m);
-  try { renderMe(); } catch (e) {}
-  openAsrModels();
+  asrModelRender();
 }
 function closeAsrModels() {
   var sh = document.getElementById("sheet3");

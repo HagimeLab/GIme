@@ -782,11 +782,7 @@ function biliPlayerView(r, it) {
             '<div class="bsm-head"><b>字幕</b>' +
               '<button type="button" class="bsm-switch" id="biliSubSwitch" role="switch" aria-checked="false" onclick="biliSubMasterTap(event)"><i></i></button>' +
             '</div>' +
-            '<div class="bsm-seg">' +
-              '<button type="button" class="bsm-src" id="biliSrcLocal" onclick="biliSubModePick(\'local\')">本地字幕</button>' +
-              (dy ? "" : '<button type="button" class="bsm-src" id="biliSrcOfficial" onclick="biliSubModePick(\'official\')">上游字幕</button>') +
-            '</div>' +
-            '<div class="bsm-tip" id="biliSubTip"></div>' +
+            '<div class="bsm-tip" id="biliSubTip">离线生成，首次需等待</div>' +
           '</div>' +
           '<div class="bili-topbar"><b>' + esc(title) + '</b>' +
           '<button type="button" class="bili-setbtn" id="biliSetBtn" onclick="event.stopPropagation();biliSetTap(event)" title="播放设置" aria-label="播放设置"><i></i></button>' +
@@ -2640,15 +2636,14 @@ function biliSubAttach(v) {
     /* 播放器重建后 #biliCap 会回到模板里的 display:none、CC 按钮丢失 .on，
        切集/先开 CC 再开视频时这里把 UI 状态同步回来，否则识别在跑但看不见字幕。 */
   var capEl = document.getElementById("biliCap");
-  /* 字幕只来自「生成好的本地轨」或「上游官方字幕」：识别/缓存期间不上屏任何字幕 */
-  var official = subsMode() === "official";
+  /* 字幕只来自「生成好的本地轨」：识别/缓存期间不上屏任何字幕 */
   var st0 = null;
   try { st0 = biliSubsStateNow(); } catch (e) {}
-  var ready0 = official ? !!biliTrack : !!(st0 && st0.state === "ready");
+  var ready0 = !!(st0 && st0.state === "ready");
   if (capEl) capEl.style.display = (ready0 && biliIsFull()) ? "" : "none";
   var ccEl = document.getElementById("biliCcBtn");
   if (ccEl) ccEl.classList.add("on");
-  if (!official && !ready0) { try { biliSubDetach(); } catch (e) {} biliSubsPoll(); }
+  if (!ready0) { try { biliSubDetach(); } catch (e) {} biliSubsPoll(); }
   }
 }
 function biliSubDetach() {
@@ -4303,58 +4298,14 @@ function biliSubsHint(msg) {
   if (biliIsFull()) biliHint(msg); else toast(msg);
 }
 
-/* 字幕来源：local = 本地 X-ASR 生成；official = 视频上游的官方 AI 字幕 */
-function subsMode() {
-  /* 抖音没有上游官方字幕，一律本地实时字幕（不改动 B 站存的模式偏好）。 */
-  if (biliCur && biliCur.dy) return "local";
-  try { return localStorage.getItem("gime.subs.mode") === "official" ? "official" : "local"; } catch (e) { return "local"; }
-}
-function subsModeSet(m) {
-  try { localStorage.setItem("gime.subs.mode", m === "official" ? "official" : "local"); } catch (e) {}
-}
-var biliOffPending = "";
-function biliOfficialLoad() {
-  var k = biliSubsIds();
-  if (!k.bvid) return;
-  var key = k.bvid + ":" + k.page;
-  if (biliTrack && biliTrackKey === key + ":off") {
-    var v0 = document.getElementById("biliVideo");
-    biliSubsSync(v0 ? v0.currentTime : 0);
-    return;
-  }
-  if (biliOffPending === key) return;
-  biliOffPending = key;
-  biliTrack = null; biliTrackKey = ""; biliTrackIdx = -1; biliCuePage = -1;
-  var cap = document.getElementById("biliCap");
-  if (cap) cap.style.display = "none";
-  biliSubsHint("正在获取官方字幕…");
-  try { Android.biliOfficialSubs(k.bvid, String(k.page)); }
-  catch (e) { biliOffPending = ""; toast("获取官方字幕失败"); }
-}
-window.onOfficialSubs = function (r) {
-  var pending = biliOffPending;
-  biliOffPending = "";
-  /* 请求回来时用户可能已关字幕或切到本地：这份上游轨不能覆盖当前状态 */
-  if (subsMode() !== "official" || !biliSubOn) return;
-  var k0 = biliSubsIds();
-  if (pending && pending !== k0.bvid + ":" + k0.page) return;
-  if (!r || !r.ok) { toast(r && r.error ? r.error : "这条视频没有上游字幕"); return; }
-  var segs = biliTrackNormalize(r.segs || []);
-  if (!segs.length) { toast("这条视频没有上游字幕"); return; }
-  var k = biliSubsIds();
-  biliTrack = segs;
-  biliTrackKey = k.bvid + ":" + k.page + ":off";
-  biliTrackIdx = -1; biliCuePage = -1;
-  var v = document.getElementById("biliVideo");
-  biliSubsSync(v ? v.currentTime : 0);
-  biliSubsHint("上游字幕已加载");
-};
+/* 字幕只有一条路：本地 X-ASR 预生成轨。上游「官方字幕」2026-12-04 整条链路已删除，
+   老版本留在本地的模式偏好一并清掉（否则升级后还会读回 official）。 */
+try { localStorage.removeItem("gime.subs.mode"); } catch (e) {}
 
 function biliSubsOn() {
   var k = biliSubsIds();
   if (!k.bvid) { toast("先打开一个视频"); return; }
   biliSubsAttach();
-  if (subsMode() === "official") { biliOfficialLoad(); return; }
   var st = biliSubsStateNow();
   if (st.state === "ready" && biliSubsLoadTrack()) {
     biliTrackIdx = -1;
@@ -4444,13 +4395,6 @@ function biliSubMenuSync() {
     sw.classList.toggle("on", biliSubOn);
     sw.setAttribute("aria-checked", biliSubOn ? "true" : "false");
   }
-  var m = subsMode();
-  var l = document.getElementById("biliSrcLocal");
-  var o = document.getElementById("biliSrcOfficial");
-  if (l) l.classList.toggle("on", m === "local");
-  if (o) o.classList.toggle("on", m === "official");
-  var tip = document.getElementById("biliSubTip");
-  if (tip) tip.textContent = m === "official" ? "视频自带字幕，免生成" : "离线生成，首次需等待";
 }
 function biliSubMasterTap(ev) {
   if (ev && ev.stopPropagation) ev.stopPropagation();
@@ -4479,22 +4423,6 @@ function biliSubSetOn(on) {
     biliSubsStopPoll();
     return;
   }
-  if (cap) cap.style.display = biliIsFull() ? "" : "none";
-  biliSubsOn();
-}
-function biliSubModePick(mode) {
-  var m = mode === "official" ? "official" : "local";
-  if (subsMode() === m) { biliSubMenuSync(); return; }
-  subsModeSet(m);
-  biliSubMenuSync();
-  if (!biliSubOn) return;
-  /* 切来源：上一套轨、挂起中的请求、采集节点全部作废，再按新来源重挂 */
-  biliOffPending = "";
-  biliTrack = null; biliTrackKey = ""; biliTrackIdx = -1; biliCuePage = -1;
-  try { biliSubDetach(); } catch (e) {}
-  biliSubsStopPoll();
-  biliSubClearCue();
-  var cap = document.getElementById("biliCap");
   if (cap) cap.style.display = biliIsFull() ? "" : "none";
   biliSubsOn();
 }
