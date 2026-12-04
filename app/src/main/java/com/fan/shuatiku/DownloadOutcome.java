@@ -12,6 +12,9 @@ public final class DownloadOutcome {
     /** DownloadManager.STATUS_WAITING_TO_RETRY，框架里是 @hide 常量。 */
     static final int WAITING_TO_RETRY = 194;
 
+    /** DownloadManager.ERROR_FILE_ALREADY_EXISTS，同为 @hide 常量。 */
+    static final int REASON_FILE_ALREADY_EXISTS = 488;
+
     static final String PROGRESS = "progress";
     static final String ERROR = "error";
     static final String INSTALL = "install";
@@ -38,5 +41,19 @@ public final class DownloadOutcome {
             default:
                 return WAIT;
         }
+    }
+
+    /**
+     * 这次失败是不是「同名文件已存在」。
+     *
+     * <p>单独挑出来是因为它跟网络无关：报“检查网络”只会让用户反复点重试，
+     * 而正确动作是去「下载」目录删掉那个包。历史实现里落地名写死
+     * {@code GIme-latest.apk}，第二次升级必然撞上它。
+     *
+     * @param status COLUMN_STATUS
+     * @param reason COLUMN_REASON
+     */
+    public static boolean isNameConflict(int status, int reason) {
+        return status == 16 && reason == REASON_FILE_ALREADY_EXISTS;
     }
 }

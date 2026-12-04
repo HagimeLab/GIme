@@ -65,6 +65,37 @@ public final class DownloadSources {
     }
 
     /**
+     * 安装包落到「下载」目录时用什么文件名。
+     *
+     * <p>直接取发布资产的文件名（带版本号 + 内容指纹）。原来运行时写死
+     * {@code GIme-latest.apk}，两次升级都落到同一个路径：系统下载器遇到同名文件会
+     * 回 {@code ERROR_FILE_ALREADY_EXISTS}（reason 488），用户第二次点更新就只看到
+     * “下载失败”，而且「下载」目录里永远躺着一个不知道是哪一版的包。
+     *
+     * <p>名字跟着 URL 走之后，不同版本、不同构建天然是不同文件，重复点同一版也不会
+     * 互相覆盖；顺手让用户能在文件管理器里认出装的是哪一版。名字不合规（带路径分隔
+     * 符、非 .apk、带奇怪字符）时退回老名字，不让远端的内容决定本地路径。
+     */
+    public static String fileNameOf(String url) {
+        if (url == null) return "GIme-latest.apk";
+        String s = url.trim();
+        int q = s.indexOf('?');
+        if (q >= 0) s = s.substring(0, q);
+        int h = s.indexOf('#');
+        if (h >= 0) s = s.substring(0, h);
+        int slash = s.lastIndexOf('/');
+        String name = slash >= 0 ? s.substring(slash + 1) : s;
+        if (!name.toLowerCase().endsWith(".apk")) return "GIme-latest.apk";
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+                    || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_';
+            if (!ok) return "GIme-latest.apk";
+        }
+        return name;
+    }
+
+    /**
      * @param repo  GitHub 仓库，形如 HagimeLab/GIme
      * @param ref   分支或 tag 名
      * @param file  仓库内文件名（不带目录）

@@ -47,6 +47,8 @@ public class Updater {
     private static final int STATUS_WAITING_TO_RETRY = 194;
     /** 排查下载状态时打开，会逐次打印 poll 读到的 status/reason。 */
     private static final boolean DEBUG_STATUS = false;
+    /** 本次下载落地到「下载」目录的文件名，失败时要说清楚该删哪个。 */
+    private String destName = "GIme-latest.apk";
     private long lastBytes = -1;
     private long lastProgressAt = 0;
 
@@ -343,7 +345,11 @@ public class Updater {
                     r.setTitle("GIme 更新");
                     r.setDescription("正在下载新版本");
                     r.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-                    r.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, "GIme-latest.apk");
+                    /* 落地名跟着发布资产走（带版本号 + 指纹），不再写死 GIme-latest.apk：
+                       写死的话每次升级都落到同一路径，系统下载器遇到同名文件直接回 488，
+                       用户第二次点更新只会看到“下载失败”。 */
+                    destName = DownloadSources.fileNameOf(url);
+                    r.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, destName);
                     r.setMimeType("application/vnd.android.package-archive");
                     dmId = dm.enqueue(r);
                     saveDm(dmId);
@@ -411,7 +417,14 @@ public class Updater {
             if ("error".equals(outcome)) {
                 int reason = -1;
                 try { reason = cu.getInt(cu.getColumnIndex(DownloadManager.COLUMN_REASON)); } catch (Exception ignored) { }
-                fail(status == STATUS_WAITING_TO_RETRY
+                fail(DownloadOutcome.isNameConflict(status, reason)
+                        /* 同名文件已存在：系统的下载器不会覆盖，必须让人先删掉。
+                           落地名现在带版本号，正常升级撞不上；撞上多半是手里已经有一个
+                           同一版的包（或上一次下载留下的残件）。 */
+                        ? "「下载」目录里已经有同名安装包 " + destName
+                        + "，系统不会覆盖。请到「文件管理 → 下载」里删掉它再重试，"
+                        + "或点「打开发布页」手动下载安装包"
+                        : status == STATUS_WAITING_TO_RETRY
                         ? "连不上更新服务器，下载已停止。请检查网络后重试，或点「打开发布页」手动下载安装包"
                         : status == DownloadManager.STATUS_PAUSED
                         ? "下载已暂停，请到通知栏恢复，或重新点一次更新"

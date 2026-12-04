@@ -69,6 +69,25 @@ public class DownloadSourcesTest {
                    DownloadSources.forFile("r/x", "main", DownloadSources.apkName("1.0.2", "bbbbbbbb"))
                    .get(0)));
 
+        /* 落地文件名必须跟着版本走。写死 GIme-latest.apk 时，第二次升级会撞上
+           DownloadManager 的同名文件错误（reason 488），用户只看到“下载失败”。 */
+        checkStr("落地名取发布资产名（带版本+指纹）",
+                 DownloadSources.fileNameOf(
+                    "https://gitee.com/hagemilab/gi/releases/download/v1.2.0/GIme-v1.2.0-a4b73111.apk"),
+                 "GIme-v1.2.0-a4b73111.apk");
+        checkStr("换版本就换落地名（不再覆盖同名文件）",
+                 DownloadSources.fileNameOf(
+                    "https://github.com/HagimeLab/GIme/releases/download/v1.3.0/GIme-v1.3.0-bb22cc33.apk"),
+                 "GIme-v1.3.0-bb22cc33.apk");
+        checkStr("带查询串也不影响取名",
+                 DownloadSources.fileNameOf("https://x/y/GIme-v1.2.0-a4b73111.apk?token=1"),
+                 "GIme-v1.2.0-a4b73111.apk");
+        checkStr("不是 apk 就退回老名字",
+                 DownloadSources.fileNameOf("https://x/y/latest.json"), "GIme-latest.apk");
+        checkStr("名字里带怪字符不放到本地路径上",
+                 DownloadSources.fileNameOf("https://x/y/GIme%20v1.2.apk"), "GIme-latest.apk");
+        checkStr("null 不炸", DownloadSources.fileNameOf(null), "GIme-latest.apk");
+
         System.out.println();
         if (fail > 0) {
             System.out.println("失败 " + fail + " 项");

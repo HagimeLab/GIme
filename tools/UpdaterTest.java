@@ -31,6 +31,15 @@ public class UpdaterTest {
         // 0 是"没有这条下载"，不能当成功也不能当失败
         check("status=0 不误判为安装", DownloadOutcome.of(0), "wait");
 
+        /* 同名文件冲突（492/488 这类 reason）必须与"网络不好"分开报：
+           网络问题重试有用，同名冲突重试永远没用，得让用户去删文件。 */
+        checkBool("FAILED + reason 488 判为同名冲突",
+                  DownloadOutcome.isNameConflict(16, 488));
+        checkBool("其它 reason 不算同名冲突",
+                  !DownloadOutcome.isNameConflict(16, 1004));
+        checkBool("成功状态不算同名冲突",
+                  !DownloadOutcome.isNameConflict(8, 488));
+
         System.out.println();
         if (fail > 0) {
             System.out.println("失败 " + fail + " 项");
@@ -42,6 +51,11 @@ public class UpdaterTest {
     private static void check(String name, String actual, String expect) {
         if (expect.equals(actual)) { pass++; System.out.println("  [PASS] " + name); }
         else { fail++; System.out.println("  [FAIL] " + name + "（期望 " + expect + "，实际 " + actual + "）"); }
+    }
+
+    private static void checkBool(String name, boolean actual) {
+        if (actual) { pass++; System.out.println("  [PASS] " + name); }
+        else { fail++; System.out.println("  [FAIL] " + name); }
     }
 }
 
