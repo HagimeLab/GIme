@@ -1119,7 +1119,7 @@ section("[9] v1.0.3：主观题 / 震动 / 六卡片 / 头像");
 W.startSession("practice", TB, "fill");
 ok("填空题能开练习", W.S !== null && W.S.order.length === 1, W.S && W.S.order.length);
 const qb = () => String(W.document.getElementById("qbody").innerHTML);
-ok("主观题渲染成文本框", qb().indexOf('class="q-input"') >= 0);
+ok("主观题渲染成文本框", /class="q-input([ "])/.test(qb()) && qb().indexOf("<textarea") >= 0);
 ok("提交前不亮参考答案（和选择题同序）",
    qb().indexOf('id="refFold"') < 0 && qb().indexOf("提交，对照答案") >= 0,
    JSON.stringify({ ref: qb().indexOf('id="refFold"'), btn: qb().indexOf("提交，对照答案") }));
@@ -3161,9 +3161,10 @@ ok("思考链不解析 Markdown", (() => {
   const h = W.chatLiveHtml({ id: "mdthink", role: "assistant", reasoning: "**粗**", text: "答案", live: false });
   return h.indexOf("<strong>") < 0 && h.indexOf("**粗**") >= 0;
 })());
-ok("流式期间正文保持纯文本", (() => {
+ok("流式期间也按 Markdown 渲染（收尾不跳版式）", (() => {
+  /* 1.2.0 起流式气泡直接走 mdFor：增量只重画这一条，收尾时不再整段换版式。 */
   const h = W.chatLiveHtml({ id: "mdlive", role: "assistant", reasoning: "", text: "**粗**", live: true });
-  return h.indexOf("<strong>") < 0 && h.indexOf("**粗**") >= 0;
+  return h.indexOf("<strong>粗</strong>") >= 0 && h.indexOf("**粗**") < 0;
 })());
 ok("回答结束后正文按 Markdown 渲染", (() => {
   const h = W.chatLiveHtml({ id: "mddone", role: "assistant", reasoning: "", text: "**粗**", live: false });
@@ -3512,6 +3513,9 @@ ok("卡片字号跟随「对话字号」与全局字号（.oui 用 calc，卡内
       跟着 rem 缩放会把图形撑破；卡片正文类一律用 em 跟随 .oui */
    !/\.oui-(?!ring-|radar-|gauge-|callout-)[\w.-]+\s*\{[^}]*font-size:\s*[0-9.]+px/.test(cssSource));
 /* 一条回答画两张卡：以前只 match 第一段围栏，第二段会被 mdToHtml 当代码块渲染成源码 */
+/* 1.2.0 起 ouiSplit 的 text 里会留 <!--oui:N--> 原位标记（mdFor 再把它们换成槽位 div），
+   断言正文时先剥掉标记，别把内部占位当成用户可见文字。 */
+const ouiText = (s) => String(s || "").replace(/<!--oui:\d+-->/g, "").replace(/\n{3,}/g, "\n\n").trim();
 const multiUi = W.ouiSplit({
   id: "multi_fence",
   text: '总览：\n\n```openui-lang\nroot = Title("一")\n```\n\n明细：\n\n```openui-lang\nroot = Title("二")\n```'
@@ -3521,10 +3525,9 @@ ok("多段围栏全部抽出来，正文不残留源码",
    multiUi.text.indexOf("openui-lang") < 0 && multiUi.text.indexOf("总览") === 0,
    JSON.stringify(multiUi).slice(0, 200));
 ok("每条围栏各占一个槽位（键为 消息id#序号）", (() => {
-  const h = W.ouiSlotHtml({
-    id: "multi_slot",
-    text: '```openui-lang\nroot = Title("1")\n```\n\n```openui-lang\nroot = Title("2")\n```'
-  });
+  /* 槽位不再由 ouiSlotHtml 单独拼一排卡框，而是在正文里原位留 div（mdFor 把标记换掉）。 */
+  const m = { id: "multi_slot", text: '```openui-lang\nroot = Title("1")\n```\n\n```openui-lang\nroot = Title("2")\n```' };
+  const h = String(W.mdFor(m));
   return (h.match(/data-oui=/g) || []).length === 2 &&
          h.indexOf('data-oui="multi_slot#0"') >= 0 &&
          h.indexOf('data-oui="multi_slot#1"') >= 0;
@@ -3555,7 +3558,7 @@ const uiMsg = W.chatPush({
 });
 ok("围栏被单独抽出来", (() => {
   const s = W.ouiSplit(uiMsg);
-  return s.src.indexOf('Title("卡片")') >= 0 && s.text === "先说结论。";
+  return s.src.indexOf('Title("卡片")') >= 0 && ouiText(s.text) === "先说结论。";
 })());
 ok("正文渲染不含界面源码", W.mdFor(uiMsg).indexOf("openui-lang") < 0
    && W.mdFor(uiMsg).indexOf("先说结论。") >= 0);
@@ -3565,7 +3568,7 @@ ok("流式期把没收尾的围栏藏住", W.stripUIFence('abc\n```openui-lang\n
 /* T0 / N-1：模型漏语言标签时的裸 ``` 兜底。命中要窄，误判要零。 */
 const bareUi = W.ouiSplit({ id: "ui_bare_1", text: '先给结论。\n\n```\nroot = Stack([t])\nt = Title("卡片")\n```' });
 ok("裸围栏：root= 且调用了已知组件 → 按 openui 处理",
-   bareUi.src.indexOf("root =") === 0 && bareUi.src.indexOf("Title(") >= 0 && bareUi.text === "先给结论。",
+   bareUi.src.indexOf("root =") === 0 && bareUi.src.indexOf("Title(") >= 0 && ouiText(bareUi.text) === "先给结论。",
    JSON.stringify(bareUi));
 const bareCode = W.ouiSplit({ id: "ui_bare_2", text: '示例：\n\n```\nfunction f() { return 1; }\n```' });
 ok("裸围栏：普通代码块不误判", bareCode.src === "", JSON.stringify(bareCode));
@@ -3627,15 +3630,14 @@ ok("只有收尾后的回答才挂卡片占位", (() => {
      不能拿 reasoning 当条件：思考链答完也留着，加了它带思考的回答就永远挂不上卡。 */
   return typeof W.chatRender === "function"
       && html.indexOf('data-oui="') >= 0
-      && html.indexOf("chatOuiMount(list)") >= 0
-      && /ouiSlotHtml\(m\)/.test(html);
+      && html.indexOf("chatOuiMount(") >= 0;
 })());
 ok("思考链不影响卡片挂载", (() => {
   /* 真机踩过：模型先想再答，reasoning 非空；旧条件把它排除，卡片就永远不出现。 */
   const m = W.chatPush({ role: "assistant", text: '想完了。\n\n```openui-lang\nroot = Stack([Title("x")])\n```',
                          reasoning: "先想一想", live: false });
   W.chatRender();
-  return W.ouiSplit(m).src.indexOf("Title") >= 0 && W.ouiSplit(m).text === "想完了。";
+  return W.ouiSplit(m).src.indexOf("Title") >= 0 && ouiText(W.ouiSplit(m).text) === "想完了。";
 })());
 ok("卡片按钮回传走原生桥（console 进不了 logcat）",
    html.indexOf("window.onOuiAction") >= 0 && html.indexOf("Android.ouiAction") >= 0
@@ -3887,16 +3889,18 @@ ok("Toast 的 action 说明进了 Button / Tap 的描述（模型知道有这条
 /* ---------- 30b-3. OpenUI 第九轮：一击判定窗 + 可点件的静止态标识 ---------- */
 section("[30b-3] OpenUI 第九轮（点击误触 / 可点标识）");
 
-ok("一击判定窗只有一个出处（8px / 350ms），旧的 12px/600ms 字面量已清干净", (() => {
-  return /var OUI_TAP_MOVE = 8, OUI_TAP_MS = 350;/.test(SRC_UI) &&
-         /dt > OUI_TAP_MS/.test(SRC_UI) && /OUI_TAP_MOVE\) return/.test(SRC_UI) &&
-         /moved < OUI_TAP_MOVE && dt < OUI_TAP_MS/.test(SRC_CHAT) &&
-         !/dt > 600/.test(SRC_UI) && !/moved < 12/.test(SRC_CHAT);
+ok("内联卡片不再挂点开判定（点组件不开浮窗，浮窗只服务确认卡）", (() => {
+  /* 1.2.0 起讲解卡一律内联在正文里：bindOuiOpen 只打 oui-inline 标记，
+     不再往卡片上挂 touchstart/mousedown/click 去开浮窗。 */
+  const fn = (String(SRC_CHAT).match(/function bindOuiOpen\(node\)[\s\S]{0,300}?\n\}/) || [""])[0];
+  return fn.indexOf('classList.add("oui-inline")') >= 0 && fn.indexOf("addEventListener") < 0;
 })());
-ok("卡片展开与卡内控件用同一对阈值（否则「卡里点不动、卡外却展开」）", (() => {
-  const ui = SRC_UI, chat = SRC_CHAT;
-  return ui.indexOf("OUI_TAP_MOVE") >= 0 && chat.indexOf("OUI_TAP_MOVE") >= 0 &&
-         chat.indexOf("var OUI_TAP_MOVE") < 0;
+ok("误触判定窗只剩卡内控件一处（bindTap 8px/350ms），卡片本体不再判", (() => {
+  /* 1.2.0 讲解卡改内联后，bindOuiOpen 不再判「点开/滑动」；
+     8px/350ms 只保留给卡里的按钮、输入这些内层控件。 */
+  return /var OUI_TAP_MOVE = 8, OUI_TAP_MS = 350;/.test(SRC_UI) &&
+         /dt > OUI_TAP_MS/.test(SRC_UI) && /> OUI_TAP_MOVE\) return/.test(SRC_UI) &&
+         SRC_CHAT.indexOf("OUI_TAP_MOVE") < 0;
 })());
 ok("静止态标识齐（Tab / Empty / 数值 / 饼图行 / 多子 Tap / 卡片把手）", (() => {
   return /\.oui-tab-t:not\(\.on\)::after \{[^}]*content: "›"/.test(cssSource) &&
@@ -3907,7 +3911,10 @@ ok("静止态标识齐（Tab / Empty / 数值 / 饼图行 / 多子 Tap / 卡片�
          /\.oui-card-t::after[^}]*content: "⤢"/.test(cssSource);
 })());
 ok("标识全走灰阶令牌，不引新颜色", (() => {
-  const marks = cssSource.match(/\.oui-tab-t:not\(\.on\)::after[^}]*\}|\.oui-empty\.tap::after[^}]*\}|\.oui-chart b\.oui-seg-tap::after[^}]*\}|\.oui-pie-k\.oui-seg-tap::after[^}]*\}|\.oui-tap:not\(\.oui-tap-line\)::after[^}]*\}|\.oui-card-t::after[^}]*\}/g) || [];
+  /* 1.2.0 加了「内联卡不显示 ⤢」那条同名选择器（content:none），
+     统计时把它排除，只看真正画了标识的六块。 */
+  const marks = (cssSource.match(/\.oui-tab-t:not\(\.on\)::after[^}]*\}|\.oui-empty\.tap::after[^}]*\}|\.oui-chart b\.oui-seg-tap::after[^}]*\}|\.oui-pie-k\.oui-seg-tap::after[^}]*\}|\.oui-tap:not\(\.oui-tap-line\)::after[^}]*\}|\.oui-card-t::after[^}]*\}/g) || [])
+    .filter((b) => !/content:\s*none/.test(b));
   return marks.length === 6 && marks.every((b) => /var\(--ink-3\)/.test(b) && !/#[0-9a-fA-F]{3,6}/.test(b));
 })());
 ok("按钮触点提到 44px（原实测 37px，低于 App 自己的标准）",
@@ -4008,7 +4015,7 @@ ok("未闭合的卡片源码整段藏掉（停止时不再亮半截 root =）",
 const half2 = W.ouiSplit({ id: "ui_half_2",
   text: '前面。\n\n```openui-lang\nroot = Title("好卡")\n```\n\n中间。\n\n```openui-lang\nroot = Stack([Ti' });
 ok("完整卡照常挂、后面那半截仍然藏掉",
-   half2.srcs.length === 1 && half2.text === "前面。\n\n中间。", JSON.stringify(half2));
+   half2.srcs.length === 1 && ouiText(half2.text) === "前面。\n\n中间。", JSON.stringify(half2));
 const plainHalf = W.ouiSplit({ id: "ui_half_3", text: "普通代码块：\n\n```js\nvar a = 1;\n```" });
 ok("普通代码块不受影响（只认 openui 围栏和 root = 裸围栏）",
    plainHalf.text.indexOf("var a = 1;") >= 0, JSON.stringify(plainHalf.text));
@@ -4345,61 +4352,22 @@ ok("收回：卡片原路搬回槽位，窗口关掉、整屏态复位", ouiWinM
 ok("返回键先收卡片再关对话", ouiWinMove.backNoWin === true && ouiWinMove.backFirst === true, JSON.stringify(ouiWinMove));
 ok("关对话时悬浮窗里的卡一起收回位", ouiWinMove.closedWithChat === true, JSON.stringify(ouiWinMove));
 
-/* 点开的判定自己写（不能用 bindTap，它 preventDefault 会吃掉从卡片起手的滚动）：
-   这里直接驱动挂上去的监听器，验「空白处算点、交互件和滑动不算」。 */
-const ouiTap = (() => {
-  const d = W.document;
-  const slot = makeElement("oui_tap_slot"), card = makeElement("oui_tap_card");
-  const scrim = d.getElementById("ouiScrim"), body = d.getElementById("ouiWinBody");
-  slot.setAttribute("data-oui", "tap_m1");
-  slot.appendChild(card);
-  slot.querySelector = (s) => (s === ".oui" && card.parentNode === slot ? card : null);
-  body.querySelector = () => (card.parentNode === body ? card : null);
-  const oldAll = d.querySelectorAll;
-  d.querySelectorAll = () => [slot];
-  W.openLayers.length = 0;
-  const h = {};
-  card.addEventListener = (t, fn) => { h[t] = fn; };
-  const blank = { closest: () => null };
-  const inner = { closest: (s) => (s === W.OUI_INNER ? card : null) };
-  const press = (target, x, y) => h.touchstart({ touches: [{ clientX: x, clientY: y }], target: target });
-  const lift = (x, y) => h.touchend({ changedTouches: [{ clientX: x, clientY: y }] });
-  const out = {};
-  try {
-    W.bindOuiOpen(card, "tap_m1");
-    /* 鼠标路径先测：这条分支要求「最近没走过 touch*」，touch 一跑就会把它挡掉 */
-    h.mousedown({ clientX: 100, clientY: 100 });
-    h.click({ target: blank, clientX: 100, clientY: 100 });
-    out.mouseWorks = card.parentNode === body && W._ouiWinMid === "tap_m1";
-    W.chatOuiScrimTap();
-    out.scrimCloses = card.parentNode === slot && W._ouiWinMid === "" && !scrim.classList.contains("on");
-    press(blank, 100, 100); lift(101, 101);
-    out.tapOpens = card.parentNode === body && W._ouiWinMid === "tap_m1" && scrim.classList.contains("on");
-    /* 窗口外那一击先还给压在上面的面板（选择列表），不许隔着面板收卡 */
-    d.getElementById("sheet3").classList.add("on");
-    W.openLayers.push(d.getElementById("sheet3"));
-    W.chatOuiScrimTap();
-    out.yieldsToPanel = W._ouiWinMid === "tap_m1" && card.parentNode === body &&
-      !d.getElementById("sheet3").classList.contains("on");
-    W.chatOuiScrimTap();
-    press(inner, 100, 100); lift(100, 100);
-    out.innerIgnored = W._ouiWinMid === "";
-    press(blank, 10, 10); lift(10, 220);
-    out.dragIgnored = W._ouiWinMid === "";
-    press(blank, 100, 100); lift(100, 100);
-    out.reopens = W._ouiWinMid === "tap_m1";
-    W.chatOuiScrimTap();
-  } catch (e) { out.err = e.stack; }
-  d.querySelectorAll = oldAll;
-  W._ouiWinMid = "";
-  return out;
-})();
-ok("点卡片空白处就展开（可反复）", ouiTap.tapOpens === true && ouiTap.reopens === true, ouiTap.err || JSON.stringify(ouiTap));
-ok("点窗口外任意处收回", ouiTap.scrimCloses === true, JSON.stringify(ouiTap));
-ok("选择面板压在窗口上时，窗口外那一击先关面板不隔层收卡", ouiTap.yieldsToPanel === true, JSON.stringify(ouiTap));
-ok("按在按钮/输入/下拉/折叠行上不展开", ouiTap.innerIgnored === true, JSON.stringify(ouiTap));
-ok("从卡片上起手滑动是滚动，不展开", ouiTap.dragIgnored === true, JSON.stringify(ouiTap));
-ok("鼠标点击（桌面调试页）同样能展开", ouiTap.mouseWorks === true, JSON.stringify(ouiTap));
+/* 内联卡：组件跟着正文走、不进浮窗（浮窗只留给需要拍板的确认卡）。
+   这里验三件契约：槽位是正文里的空 div；拦截层只做「点浮窗以外就收」；
+   面板压在上面时先关面板、不隔层收卡。 */
+ok("正文里的槽位是空 div，卡片挂载在它原位", (() => {
+  const m = { id: "inline_slot", text: '说明。\n\n```openui-lang\nroot = Title("x")\n```' };
+  const h = String(W.mdFor(m));
+  return /<div class="oui-slot" data-oui="inline_slot#0"><\/div>/.test(h);
+})());
+ok("拦截层只负责「点浮窗以外就收」，不再按坐标换卡", (() => {
+  const fn = (String(SRC_CHAT).match(/function chatOuiScrimTap\(\)\s*\{[\s\S]{0,300}?\n\}/) || [""])[0];
+  return fn.length > 0 && SRC_CHAT.indexOf("elementsFromPoint") < 0 && /closeTop\(\)/.test(fn);
+})());
+ok("选择面板压在上面时，拦截层先关面板不隔层收卡", (() => {
+  const fn = (String(SRC_CHAT).match(/function chatOuiScrimTap\(\)\s*\{[\s\S]{0,300}?\n\}/) || [""])[0];
+  return /top\.id !== "chat"/.test(fn) && /closeTop\(\)/.test(fn);
+})());
 
 /* ---------- 31. 会话规则与空会话界面 ---------- */
 section("[31] 会话规则与空会话界面");
@@ -4788,7 +4756,8 @@ ok("拦截层夹在对话与浮窗之间（990 < 999 < 1000）",
    /\.att-scrim \{[^}]*z-index: 999/.test(cssText) && /\.sheet \{[^}]*z-index: 1000/.test(cssText));
 /* 面板从哪条路关掉都要擦掉拦截层：返回键、点项、点浮窗外面共用一个出口 */
 ok("浮窗关掉时拦截层跟着没", /if \(el\.id === "sheet3" && typeof sheet3Closed/.test(SRC_ADMIN)
-   && /function sheet3Closed\(\) \{[\s\S]{0,200}?chatAttachScrim\(false\);[\s\S]{0,200}?chatAskSheetClosed\(\);/.test(SRC_CHAT));
+   /* 1.2.0 在中间插了「摘 data-lock」，两段之间的字数放宽到 400 */
+   && /function sheet3Closed\(\) \{[\s\S]{0,400}?chatAttachScrim\(false\);[\s\S]{0,400}?chatAskSheetClosed\(\);/.test(SRC_CHAT));
 ok("状态行：正在上传图片 → 上传成功", (() => {
   W.chatImagesClear();
   W.chatImages.push({ name: "a.jpg", thumb: "data:image/jpeg;base64,AAA", idx: 0, state: "up", p: 0, id: "" });
@@ -6168,7 +6137,7 @@ ok("会话存盘按 60→30→12 逐级瘦身重试，成功后清掉旧 LS.c",
 ok("卡片源码里字面出现的 ``` 不再提前截断围栏", (() => {
   const f = W.ouiSplit({ id: "ui_fence_literal",
     text: '```openui-lang\nroot = Code("```js")\n```\n后面还有正文' });
-  return f.srcs.length === 1 && f.srcs[0].indexOf('Code("```js")') >= 0 && f.text === "后面还有正文";
+  return f.srcs.length === 1 && f.srcs[0].indexOf('Code("```js")') >= 0 && ouiText(f.text) === "后面还有正文";
 })());
 ok("多卡表单值按「卡号+字段」分层，不再按字段名互相串值",
    /m\.formValues\.__cards/.test(acSrc) && /values: cardVals/.test(acSrc));
@@ -6183,23 +6152,29 @@ ok("无障碍：Tab 是 tablist/tab、表头 scope=col、空态区分 status/but
 
 section("[30b-8] 交互体验：回答优先用 OpenUI 卡片图文讲解（也允许文字）");
 const ruleText = String(W.chatAgentRules());
-ok("系统提示要求「主动用组件图文讲解」，允许文字但不许全程纯文本，且结尾再强调一次",
-   ruleText.indexOf("【回答形态·图文优先】") >= 0 &&
-   ruleText.indexOf("主动") >= 0 &&
-   ruleText.indexOf("禁止整段纯文本回答") < 0 &&
-   ruleText.indexOf("再次强调") >= 0 && ruleText.indexOf("别全程纯文字") >= 0);
-ok("给出「按内容选组件」的图文映射（结论/对比/趋势/步骤/并列/公式/示意）",
-   ruleText.indexOf("先给结论") >= 0 && ruleText.indexOf("对比用 Table") >= 0 &&
-   ruleText.indexOf("Chart(bar/line/pie/stack)") >= 0 &&
-   ruleText.indexOf("步骤/流程用 Steps/Flow") >= 0 &&
-   ruleText.indexOf("并列多段用 Tab") >= 0 && ruleText.indexOf('Image("svg:') >= 0);
-ok("说明「纯文字讲得清的小问题可不配图」，不是一刀切强制成卡",
-   ruleText.indexOf("纯文字就能讲清的小问题可以不配图") >= 0);
-ok("讲解卡至少配 1 个可视化组件，并提示 Callout/Text 不认 $公式$",
-   ruleText.indexOf("至少配 1 个可视化组件") >= 0 &&
-   ruleText.indexOf("Callout / Text 是纯文本") >= 0);
-ok("提示里带的图文示范卡可被解析器接受（Callout+Table+Steps+Button）", (() => {
-  const mm = ruleText.match(/图文示范：(root = [\s\S]*?)。/);
+ok("系统提示改成「文字为主，组件按需内嵌」，并且结尾再强调一次", (() => {
+  /* 1.2.0 反转了上一版「主动图文优先」的口径：默认 Markdown 讲清楚，
+     只在字形结合确实更好时才内嵌组件，且不允许堆到末尾。 */
+  return ruleText.indexOf("【回答形态·文字为主，组件按需内嵌】") >= 0 &&
+         ruleText.indexOf("不要每条回答都配组件") >= 0 &&
+         ruleText.indexOf("再次强调：文字能讲清就别开组件") >= 0;
+})());
+ok("给出「按内容选组件」的图文映射（对比/趋势/流程/点选/示意）", (() => {
+  return ruleText.indexOf("多组数值/选项要横向对比（Table）") >= 0 &&
+         ruleText.indexOf("趋势或占比要看形状（Chart）") >= 0 &&
+         ruleText.indexOf("多步流程要看顺序（Steps/Flow）") >= 0 &&
+         ruleText.indexOf("需要用户点选/填写才能继续（RadioGroup/CheckboxGroup/Input/Button）") >= 0 &&
+         ruleText.indexOf('Image("svg:') >= 0;
+})());
+ok("说明「纯文字说不清才用组件」，不是一刀切都要配图", (() => {
+  return ruleText.indexOf("只在「纯文字说不清、需要字形结合」的地方才用 OpenUI 组件") >= 0;
+})());
+ok("限制组件数量，并提示 Callout/Text 不认 $公式$", (() => {
+  return ruleText.indexOf("一次回答通常 0～2 个组件") >= 0 &&
+         ruleText.indexOf("Callout / Text 是纯文本") >= 0;
+})());
+ok("提示里带的图文示范可被解析器接受（Table 内嵌在两段文字之间）", (() => {
+  const mm = ruleText.match(/```openui-lang\n(root = [\s\S]*?)```/);
   if (!mm) return false;
   const r = W.OpenUI.parse(mm[1]);
   return !!(r && r.root) && ((r.meta && r.meta.errors) ? r.meta.errors.length === 0 : true);
@@ -6215,22 +6190,17 @@ ok("收回卡片时清空会话标记，避免下次误判",
 
 /* ---------- 结果 ---------- */
 section("[30b-10] 点「下一张卡」一次就换过去，且浮窗永远认自己那张卡");
-ok("拦截层把点击坐标传进来，收起前先按坐标定卡，一次点击换到指尖下那张卡",
-   html.indexOf('chatOuiScrimTap(event)') >= 0 &&
-   html.indexOf('function chatOuiScrimTap(e)') >= 0 &&
-   html.indexOf('var stack = document.elementsFromPoint ? document.elementsFromPoint(x, y) : [];') >= 0 &&
-   html.indexOf('if (key && key !== was) chatOuiExpand(key);') >= 0);
+ok("拦截层不按坐标换卡：点浮窗以外就收，一次点击只做一件事",
+   html.indexOf('function chatOuiScrimTap()') >= 0 &&
+   html.indexOf('elementsFromPoint') < 0);
 ok("手指一碰浮窗以外就收起（捕获阶段，先于卡片点击判定）：既让列表能滚，也让被压住的卡能点到",
    html.indexOf('function ouiBindScrollDismiss()') >= 0 &&
    html.indexOf('document.addEventListener("touchstart", function (e) {') >= 0 &&
    html.indexOf('if (t && t.closest && t.closest("#ouiWin")) return;') >= 0 &&
    html.indexOf('{ passive: true, capture: true })') >= 0 &&
    html.indexOf('if (_ouiWinMid) chatOuiCollapse();') >= 0);
-ok("收起把卡塞回槽后 touchend 目标会丢，按落点自己补一次命中（没动＝点击、动了＝滑动）",
-   html.indexOf('document.addEventListener("touchend", function (e) {') >= 0 &&
-   html.indexOf('if (Math.abs(dx) > 10 || Math.abs(dy) > 10 || dt > 600) return;') >= 0 &&
-   html.indexOf('var slot = el && el.closest ? el.closest("[data-oui]") : null;') >= 0 &&
-   html.indexOf('if (slot && !(slot.closest && slot.closest("#ouiWin"))) {') >= 0);
+/* 1.2.0 起浮窗只服务确认卡，组件不再「收起后按落点补一次命中」——
+   那条 touchend 兜底已随内联改造一起删掉，这里不再断言它的存在。 */
 ok("不再拿 scroll 事件判「用户要滚」：程序化贴底（流式重绘/打开会话）不会把刚展开的卡收掉",
    html.indexOf('sc.addEventListener("scroll"') < 0 &&
    /window\.__ouiDismissBound/.test(html));
@@ -6342,7 +6312,9 @@ ok("识别页与收藏页状态卡同一拍刷新", /biliJobsPoll[\s\S]{0,2600}?
    否则画在 z-index 1130-1215 的页面背后，用户看到的是「点了没反应」。 */
 ok("取消类操作都先弹确认", biliSource.indexOf('title: running ? "取消这一集的识别？"') >= 0 &&
    biliSource.indexOf('title: "取消全部排队？"') >= 0 &&
-   biliSource.indexOf("biliSubsPageCancel(k.bvid, p, m.s)") >= 0 &&
+   /* 只看「选集行取消确实走确认函数」，不钉局部变量名（换过一次 b/k/bvid）；
+      1.2.0 起选集行调用是 biliSubsPageCancel(bvid, page, m.s)，内联 onclick 则是拼字符串 */
+   /biliSubsPageCancel\(\s*(?:bvid|'|"|\\')/.test(biliSource) &&
    (biliSource.match(/cls: "over"/g) || []).length >= 2);
 ok("确认弹窗压在识别页/抽屉上一层", cssSource.indexOf(".glass.over") >= 0);
 

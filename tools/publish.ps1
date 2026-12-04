@@ -97,8 +97,21 @@ $man = [ordered]@{
     date    = $Date
     notes   = @($list)
 }
-$json = $man | ConvertTo-Json -Depth 5
+
+# model 段（字幕模型仓库/指纹）不随 App 版本走：上一版清单里有就原样带上。
+# 少了它，老用户收不到「模型换代」提示，新装的用户也不会去下模型。
 $manPath = Join-Path $relDir "latest.json"
+$prevModel = $null
+if (Test-Path $manPath) {
+    try {
+        $prev = Get-Content $manPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($prev.PSObject.Properties.Name -contains "model") { $prevModel = $prev.model }
+    }
+    catch { }
+}
+if ($null -ne $prevModel) { $man["model"] = $prevModel }
+
+$json = $man | ConvertTo-Json -Depth 6
 [IO.File]::WriteAllText($manPath, $json + "`n", (New-Object Text.UTF8Encoding($false)))
 Write-Host "已更新清单：release/latest.json（版本 $Version，$($list.Count) 条说明）"
 

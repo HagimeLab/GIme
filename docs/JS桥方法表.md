@@ -192,6 +192,13 @@
 | 104 | `lvPrepareAsync(id, token)` | `id`、`token` | `void`（回 `window.lvPrepareCb(token,json)`） | L2 | **`lvId` / `okId`** | 私有文件 → 回环编号；回包 `src` 只可能是 `127.0.0.1:8766/local/…`（本地文件 Range 服务，不走 HttpNet 上游） |
 | 105 | `dyMixesAsync(cursorStr, token)` | `cursorStr`、`token` | `void`（回 `window.dyMixesCb(token,json)`） | L0 | **`dyCursor` / `okId`** | 我收藏的合集 `{ok,mixes:[{id,title,count,cover,upper}],hasMore,cursor}`；上游为 `mix/listcollection` |
 | 106 | `dyMixItemsAsync(mixId, cursorStr, token)` | `mixId`、`cursorStr`、`token` | `void`（回 `window.dyMixItemsCb(token,json)`） | L0 | **`mixId` / `dyCursor` / `okId`** | 合集内作品，形状与收藏条目一致（`{ok,list,hasMore,cursor}`）；顺带把 `aweme_list` 里的 `play_addr` 入短缓存 |
+| 107 | `asrModelUpgrade(id)` | `id` | `void`（进度走通知栏 + 字幕设置轮询） | L2 | — | 上游模型换代：先删本地模型包再整包重下。旧包已被上游删掉，本地这份既不能续传也没法回滚 |
+| 108 | `asrUpstream()` | — | `String`(JSON) | L0 | — | 上游模型 / 框架版本状态，给更新页与字幕设置判断「要不要换模型」 |
+| 109 | `subsQueueSnap()` | — | `String`(JSON) | L0 | — | 全库队列快照 `[{b,p,s,c}]`；语义与 `subsQueue` 对齐，有轨文件但队列没记录的集也算 `ready` |
+| 110 | `dyCancelMix()` | — | `void` | L1 | — | 页面离开合集 / 换来源时，取消 Worker 里还没回来的取页请求（一页 1.4 MB，走了就别再下） |
+| 111 | `dyPrepareAsyncForce(awemeId, token)` | `awemeId`、`token` | `void`（回 `window.dyPrepareCb(token,json)`） | L2 | **`dyId` / `okId`** | 与 `dyPrepareAsync` 同形，但跳过短缓存：只给「直链过期 403 后重试」用，避免一直拿到同一个失效地址 |
+| 112 | `themeWave(cssX, cssY, durCss)` | 三个数（CSS 像素 / 毫秒） | `void`（抓帧失败回调页面走兜底） | L1 | — | 主题切换：PixelCopy 抓一帧**旧**界面盖在 WebView 上，画面不变，再由页面挖洞 |
+| 113 | `themeWaveRun()` | — | `void` | L1 | — | 页面换完色了，可以开始挖洞 |
 
 ## P0 加的闸门（`BridgeGuard`）
 

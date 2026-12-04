@@ -109,9 +109,11 @@ rem 桥方法对页面完全开放，这几条规则是 P0 的安全底线：
 rem 交给系统的地址只认 http(s)，下载包只认发布源白名单，回调 id 必须像自己发出去的。
 rem BridgeGuard 刻意不依赖 Android，这里连 DownloadSources 一起编，顺带钉住
 rem 「白名单和生成规则不许脱节」——两边任何一边改动都会在这一段先红。
-javac -encoding UTF-8 -d "%OUT%" "%~dp0..\app\src\main\java\com\fan\shuatiku\DownloadSources.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\BridgeGuard.java" "%~dp0BridgeTest.java"
+rem 1.2.0 起 BridgeTest 还覆盖抖音取数脚本（DyFetchScript）与 Cookie 白名单
+rem （DyCookiePolicy），以及抖音 URL 装配（DouyinWeb，依赖 org.json）。
+javac -encoding UTF-8 -cp "%JSON_JAR%" -d "%OUT%" "%~dp0..\app\src\main\java\com\fan\shuatiku\DownloadSources.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\BridgeGuard.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\DyCookiePolicy.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\DyFetchScript.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\DouyinWeb.java" "%~dp0BridgeTest.java"
 if errorlevel 1 goto fail
-java "-Dfile.encoding=UTF-8" -cp "%OUT%" com.fan.shuatiku.BridgeTest
+java "-Dfile.encoding=UTF-8" -cp "%OUT%;%JSON_JAR%" com.fan.shuatiku.BridgeTest
 if errorlevel 1 goto fail
 echo.
 echo === openai stream (api-key mode sse parsing) ===
