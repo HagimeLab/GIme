@@ -5,21 +5,24 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
- * 12 个工具的唯一定义处：名字、描述、严格 JSON Schema、前置条件、副作用、
- * 幂等声明、错误类型和 MCP 的 readOnly/destructive 标注都在这里。
+ * 13 个工具的唯一定义处：名字、描述、严格 JSON Schema、前置条件、副作用、
+ * 幂等声明、错误类型、MCP 的 readOnly/destructive 标注，以及「用户中途插话时听谁的」
+ * 与「结果可能有多大」这两项——它们和业务逻辑无关，但每一条都能单独毁掉一次长任务。
  *
  * <p>执行仍留在页面 JS（题库解析、落盘、渲染复用同一套），本类只输出 schema：
  * 页面通过桥 {@code toolSchemas()} 取，MCP {@code tools/list} 与 AgentLoop
  * 组装的 {@code tools} 参数都读这一份，避免两处字面量漂移。
  *
  * <p>顺序固定（见 {@link #ORDER}）：schema 是 prompt 的前缀，顺序一变缓存就失效。
+ * 新增工具一律追加在末尾，别插进中间。
  */
 public final class ToolRegistry {
 
     /** MCP / loop 共用的固定顺序。改动顺序等于改 prompt，需同步回归。 */
     public static final String[] ORDER = {
             "list_banks", "import_bank", "list_questions", "write_explanations", "write_answers",
-            "edit_questions", "ask_user", "create_plan", "update_plan", "delete_plan", "list_plans", "notify_phone"
+            "edit_questions", "ask_user", "create_plan", "update_plan", "delete_plan", "list_plans",
+            "notify_phone", "remember"
     };
 
     private ToolRegistry() { }
@@ -50,6 +53,7 @@ public final class ToolRegistry {
         a.put(deletePlan());
         a.put(listPlans());
         a.put(notifyPhone());
+        a.put(remember());
         return a;
     }
 
@@ -238,6 +242,27 @@ public final class ToolRegistry {
                 new String[]{"通知权限已放行"}, new String[]{"INVALID_ARGS", "NOT_ALLOWED"});
     }
 
+    /**
+     * 长期记忆的唯一写入口。<b>是工具，不是自动提取</b>：什么值得记，外部规则永远猜不准
+     * （它会把「今天帮我看第 3 题」也记成偏好），只有模型在听到「以后都……」时才知道。
+     * 写入不弹审批——它只往自己的记忆库追加一行，不改用户任何数据。
+     */
+    private static JSONObject remember() {
+        JSONObject p = emptyProps();
+        put(p, "scope", with(prop("string", "user 跨题库/跨会话都成立；project 只跟这个话题有关"),
+                "enum", arr(new String[]{"user", "project"})));
+        put(p, "text", with(with(prop("string", "一句能独立看懂的事实或约束，最多 200 字"),
+                "minLength", 1), "maxLength", 200));
+        return tool("remember",
+                "把用户说过的、以后仍然成立的偏好或约束记下来（例如「解析别写超过三行」「答案只要字母」）。" +
+                "只记长期有效的话；一次性的任务（「今天帮我看下第 3 题」）不要记，记了只会污染下一次对话。" +
+                "同一句话重复记会自动去重。",
+                schema(p, new String[]{"text"}),
+                false, false, true, "往长期记忆追加一条；只追加，不改用户任何数据",
+                new String[]{"用户表达了长期约束或偏好"},
+                new String[]{"EMPTY", "TOO_LONG", "MEMORY_FULL", "WRITE_FAILED", "NOT_READY"});
+    }
+
     /* ================= 组装助手 ================= */
 
     private static JSONObject tool(String name, String desc, JSONObject schema,
@@ -255,11 +280,37 @@ public final class ToolRegistry {
             a.put("sideEffects", sideEffects);
             a.put("preconditions", arr(preconditions));
             a.put("errors", arr(errors));
+            /* 第六格：用户在我执行到一半时插话，我该听谁的。没有默认正确的答案——
+               截图该取消（旧截图已没意义），写盘该跑完（半截文件比等待更糟）。 */
+            a.put("interrupt", interruptOf(name));
+            /* 结果上限：超了页面就缩，缩完必须让模型看出「这是半页」。 */
+            a.put("resultCap", capOf(name));
             t.put("annotations", a);
         } catch (JSONException e) {
             throw new RuntimeException(e);
         }
         return t;
+    }
+
+    /** 中断语义：只有改数据的工具可以「跑完再说」，其余一律可取消。 */
+    private static String interruptOf(String name) {
+        if (WRITE_LIKE.contains(name)) return "block";
+        return "cancel";
+    }
+
+    /** 单条结果的字符上限；这是页面裁剪的依据，不是硬截断点。 */
+    private static int capOf(String name) {
+        if ("list_questions".equals(name)) return 4000;
+        if ("list_banks".equals(name) || "list_plans".equals(name)) return 2000;
+        if ("import_bank".equals(name) || "import_attachment".equals(name)) return 6000;
+        if ("ask_user".equals(name) || "notify_phone".equals(name) || "remember".equals(name)) return 400;
+        return 2000;
+    }
+
+    private static final java.util.Set<String> WRITE_LIKE = new java.util.HashSet<String>();
+    static {
+        /* 与 AgentLoop.WRITE_TOOLS / MUTATING_TOOLS 同源：改状态的一律跑完，读的可取消 */
+        for (String t : AgentLoop.MUTATING_TOOLS) WRITE_LIKE.add(t);
     }
 
     /** 所有对象层都关 additionalProperties：漏字段就让调用方显式补，别静默吞。 */

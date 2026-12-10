@@ -730,10 +730,12 @@ body.kb .q-body { padding-bottom: 28px; }
 .chat-confirm .cf-ok { background: var(--ink); color: var(--paper); }
 .chat-confirm .cf-no { background: var(--surface); color: var(--ink); }
 .chat-in { display: flex; align-items: flex-end; gap: 10px; padding-top: 6px; }
-.chat-in textarea { flex: 1; min-height: 44px; max-height: 96px; resize: none; padding: 12px 14px;
+/* 输入框字号只跟「我的 → 字号」，不乘「对话字号」：正文放大到 150% 时输入框会跟着胀，
+   一行 21px 的字挤在 42px 的框里、贴着附件钮，看着像没对齐。输入框是控件，字号稳定才协调。 */
+.chat-in textarea { flex: 1; min-height: 44px; max-height: 96px; resize: none; padding: 11px 8px;
                     border-radius: 16px; border: 1.5px solid var(--line); background: var(--raise);
-                    font-family: inherit; font-size: calc(.875rem * var(--chat-fs, 1));
-                    color: var(--ink); line-height: 1.4; }
+                    font-family: inherit; font-size: .9375rem;
+                    color: var(--ink); line-height: 1.45; }
 .chat-in textarea:focus { border-color: var(--ink-2); outline: none; }
 /* 长文本浮窗：字数超过阈值才露出「展开」，点它把同一颗输入框搬进来（不复制，值与光标都在）。
    浮窗压在对话（990）之上、附件拦截层（999）之下；搬进来的 textarea 由这条撑满，
@@ -3737,7 +3739,7 @@ button.stat-cell:active { background: var(--surface); }
 .chat-in { background: var(--card-2); border: 1px solid rgba(255,255,255,.85); border-radius: 26px;
            box-shadow: var(--sh-float); padding: 8px 8px 8px 10px; }
 [data-theme="dark"] .chat-in { border-color: rgba(255,255,255,.08); }
-.chat-in textarea { min-height: 42px; border: 0; background: transparent; padding: 10px 2px;
+.chat-in textarea { min-height: 44px; border: 0; background: transparent; padding: 11px 8px;
                     border-radius: 0; box-shadow: none; }
 .chat-in textarea:focus { border: 0; }
 .chat-att { width: 40px; height: 40px; border-radius: 50%; }

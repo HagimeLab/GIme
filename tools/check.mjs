@@ -1548,10 +1548,10 @@ delete W.Android;
    把 initialize / tools/list / 四个工具 / 错误路径都走真实现。 */
 section("[14] v1.0.6：MCP 工具层");
 /* T1：schema 的真源在 Java ToolRegistry；桌面没有 Android 桥，
-   用一份 12 工具的最小 fixture 喂给页面缓存，验的是分发与顺序，不是 schema 内容。 */
+   用一份 13 工具的最小 fixture 喂给页面缓存，验的是分发与顺序，不是 schema 内容。 */
 const registryFixture = { tools: [
   "list_banks", "import_bank", "list_questions", "write_explanations", "write_answers", "edit_questions",
-  "ask_user", "create_plan", "update_plan", "delete_plan", "list_plans", "notify_phone"
+  "ask_user", "create_plan", "update_plan", "delete_plan", "list_plans", "notify_phone", "remember"
 ].map((name) => ({
   name,
   description: name === "write_answers" || name === "write_explanations"
@@ -1576,9 +1576,9 @@ ok("未知协议版本回退到本机支持的版本",
    mcp(2, "initialize", { protocolVersion: "1999-01-01" }).result.protocolVersion);
 const mcpList = mcp(3, "tools/list");
 const toolNames = mcpList.result.tools.map((t) => t.name);
-ok("题库六个工具仍在（含询问，与方案工具合计 12 个）",
-   ["list_banks", "import_bank", "list_questions", "write_explanations", "write_answers", "edit_questions", "ask_user"]
-     .every((n) => toolNames.indexOf(n) >= 0) && toolNames.length === 12,
+ok("题库六个工具仍在（含询问与记忆，与方案工具合计 13 个）",
+   ["list_banks", "import_bank", "list_questions", "write_explanations", "write_answers", "edit_questions", "ask_user", "remember"]
+     .every((n) => toolNames.indexOf(n) >= 0) && toolNames.length === 13,
    toolNames.join(","));
 ok("tools/list 顺序 = Registry 固定顺序",
    toolNames.join(",") === registryFixture.tools.map((t) => t.name).join(","),
@@ -2077,8 +2077,71 @@ ok("思维链增量走摊帧，不再每个 chunk 直接画一次",
    /if \(kind === "think"\) \{ m\.reasoning \+= chunk; pokeThink\(m\); \}/.test(html)
    && /function pokeThink\(m\)/.test(html)
    && /m\.shownThink = Math\.min\(full\.length/.test(html));
-/* 收尾口径：两条流都摊完才关 live。钉行为，不钉源码形状。 */
-ok("收尾等两条流摊完才切 Markdown", (() => {
+/* 用户报的「停止/退出后前面那段没了」：工具轮里临时气泡会被 chatDrop，
+   思考与工具步只活在 chatWork.rounds —— 冻结时必须把它们收回来。 */
+ok("一个字都没出来就停：不留空壳「回答」", (() => {
+  const oldMsgs = W.chatMsgs, oldWork = W.chatWork;
+  W.chatMsgs = [{ id: "u3", role: "user", text: "问" },
+                { id: "a3", role: "assistant", text: "", reasoning: "", live: true }];
+  W.chatWork = { rounds: [], steps: [], count: 0, round: 0 };
+  const m = W.chatFreezeLive("USER_STOP", true);
+  const good = m === null && W.chatMsgs.length === 1 && W.chatHasLive() === false;
+  W.chatMsgs = oldMsgs; W.chatWork = oldWork;
+  return good;
+})());
+ok("工具轮被打断：重建一条带过程的回答，思考不丢", (() => {
+  const oldMsgs = W.chatMsgs, oldWork = W.chatWork;
+  W.chatMsgs = [{ id: "u1", role: "user", text: "改解析" }];
+  W.chatWork = { rounds: [{ round: 1, thinking: "先读题目",
+                            calls: [{ name: "get_question", label: "读题目", ok: true, ms: 12 }] }],
+                 steps: [], count: 1, round: 1 };
+  const m = W.chatFreezeLive("USER_STOP", true);
+  const good = !!(m && m.role === "assistant"
+    && String(m.reasoning).indexOf("先读题目") >= 0
+    && Array.isArray(m.loopTrace) && m.loopTrace.length === 1
+    && m.stopText === "你点了停止"
+    && W.chatMsgs.indexOf(m) >= 0);
+  W.chatMsgs = oldMsgs; W.chatWork = oldWork;
+  return good;
+})());
+ok("流式中被打断：正文铺到全量并标停因，不再留着 live", (() => {
+  const oldMsgs = W.chatMsgs, oldWork = W.chatWork;
+  W.chatMsgs = [{ id: "u2", role: "user", text: "讲一下" },
+                { id: "a2", role: "assistant", text: "已经写出的这一半", live: true, shown: 2,
+                  _pump: true, _tpump: true, reasoning: "想过" }];
+  W.chatWork = { rounds: [{ round: 1, thinking: "想过", calls: [] }], steps: [], count: 0, round: 1 };
+  const m = W.chatFreezeLive("USER_STOP", true);
+  const good = !!(m && m.live === false && m.shown === String(m.text).length
+    && W.liveText(m) === "已经写出的这一半" && m.stopText === "你点了停止"
+    && W.chatHasLive() === false);
+  W.chatMsgs = oldMsgs; W.chatWork = oldWork;
+  return good;
+})());
+/* 工具轮刚回来、模型还没吐正文时按停：rounds 里那条是空记录（每轮一开头就 push），
+   不能当「有内容」——否则屏幕上留下一个只有「回答」两个字的空壳。 */
+ok("停在空轮记录上：不留只有「回答」的空壳", (() => {
+  const oldMsgs = W.chatMsgs, oldWork = W.chatWork;
+  W.chatMsgs = [{ id: "u4", role: "user", text: "列出题库" },
+                { id: "a4", role: "assistant", text: "", reasoning: "", live: true }];
+  W.chatWork = { rounds: [{ round: 1, thinking: "", status: "thinking", calls: [] }],
+                 steps: [], count: 0, round: 1 };
+  const m = W.chatFreezeLive("USER_STOP", true);
+  const good = m === null && W.chatMsgs.length === 1;
+  W.chatMsgs = oldMsgs; W.chatWork = oldWork;
+  return good;
+})());
+/* 冻结过的气泡挡得住内层 catch 的「空就丢」：那条正文本来就是空的，内容全在
+   思考与工具步里，按空删等于把刚保住的过程再删一遍（真机踩过）。 */
+ok("打断收尾不删已冻结的气泡（frozenAt 先判，再判空）", (() => {
+  const at = html.indexOf("if (live.frozenAt)");
+  if (at < 0) return false;
+  const chunk = html.slice(at, at + 700);
+  return chunk.indexOf("} else chatDrop(live);") >= 0 && chunk.indexOf("throw e;") >= 0;
+})());
+/* 正文空的半成品不摆一个空的「回答」抬头：过程本身就是这一轮的全部内容 */
+ok("正文空的半成品不画空「回答」抬头",
+   /\(bodyTxt \? '<div class="blk-head"><span class="blk-tag">回答<\/span>'/.test(html));
+/* 收尾口径：两条流都摊完才关 live。钉行为，不钉源码形状。 */ok("收尾等两条流摊完才切 Markdown", (() => {
   const onlyThink = { live: true, _tpump: true };
   W.chatLiveSettle(onlyThink);
   const heldThink = onlyThink.live === true && typeof onlyThink._tdone === "function";
@@ -2435,9 +2498,11 @@ section("[20] 对话字号");
 /* CSS 层：气泡和思考链吃同一个变量，否则调了字号只有正文变、思维链不变 */
 ok("气泡字号用 --chat-fs 变量", /\.msg \.bubble \{[^}]*font-size: calc\(\.875rem \* var\(--chat-fs/.test(html));
 ok("思维链字号也跟随变量", /\.think \{[^}]*font-size: calc\(\.75rem \* var\(--chat-fs/.test(html));
-/* v3：输入框和正文同一口径——改「对话字号」时输入框一起长，不会正文大、框里小 */
-ok("输入框字号与正文同源（也吃 --chat-fs）",
-   /\.chat-in textarea \{[^}]*font-size:\s*calc\(\.875rem \* var\(--chat-fs,\s*1\)\)/.test(cssSource));
+/* v3 曾让输入框跟着「对话字号」一起长；真机 150% 时一行 21px 的字挤在 42px 框里、
+   贴着附件钮，看着没对齐。现在输入框固定在 .9375rem，只吃「我的 → 字号」。 */
+ok("输入框字号固定，不再叠加 --chat-fs",
+   /\.chat-in textarea \{[^}]*font-size:\s*\.9375rem/.test(cssSource)
+   && !/\.chat-in textarea \{[^}]*font-size:[^;]*--chat-fs/.test(cssSource));
 ok("字号面板有独立分隔线", html.indexOf(".ag-sep {") >= 0);
 
 /* 默认值与边界 */
@@ -2883,9 +2948,9 @@ ok("方案进度作为独立 system 消息追加，固定段不掺方案",
 /* ③ 省 token：窗口、轮次、schema、输出、工具结果 */
 ok("历史窗口缩到 8 条", /chatMsgs\.slice\(-8\)/.test(html));
 ok("工具轮次上限 10 轮", /var CHAT_ROUNDS = 10;/.test(html) && /var CHAT_TOKEN_BUDGET = 300000;/.test(html));
-ok("工具调用格式坏掉自动重试",
-   /badToolRetry < 2/.test(html) && /已让模型重试一次/.test(html));
-ok("回答被截断自动续写", /while \(contLeft > 0/.test(html)
+ok("工具调用格式坏掉自动重试（次数由恢复熔断裁决）",
+   /agentRecover\("RETRY_BAD_TOOL"\)/.test(html) && /已让模型重试一次/.test(html));
+ok("回答被截断自动续写（续几次由恢复熔断裁决）", /agentRecover\("CONTINUE_LENGTH"\)/.test(html)
    && /自动续写/.test(html) && /从刚才断掉的地方接着写/.test(html));
 ok("网络恢复后自动续跑", /function chatRequestNet/.test(html)
    && /function chatNetError/.test(html) && /chatWaitNet/.test(html)
@@ -4038,8 +4103,13 @@ ok("普通代码块不受影响（只认 openui 围栏和 root = 裸围栏）",
   ok("停止后已流出的正文留在对话里（以前整条被抹掉）",
      String(kept.text || "").indexOf("已经写出来的第一段") >= 0, JSON.stringify(W.chatMsgs.map((m) => m.role)));
   ok("留下的那条收成了非流式态", kept.live === false, String(kept.live));
-  ok("停止照旧给一条「已停止这次回答。」",
-     W.chatMsgs.some((m) => m.role === "error" && String(m.text).indexOf("已停止") >= 0));
+  ok("停止后挂一行「这次停在：你点了停止」，且只挂一处",
+     (() => {
+       const hits = W.chatMsgs.filter((m) =>
+         (m.role === "error" && /这次停在：.*你点了停止/.test(String(m.text)))
+         || (m.role === "assistant" && /你点了停止/.test(String(m.stopText || ""))));
+       return hits.length >= 1 && hits.length <= 1;
+     })());
   /* 网络类失败仍走原路：整轮重发，不留半截 */
   W.chatMsgs = [];
   W.chatBusy = true;
@@ -5885,9 +5955,9 @@ section("[35] MCP 计划工具：schema / rev 冲突 / 非法 action");
 
 const toolsMsg = W.mcpDispatch({ jsonrpc: "2.0", id: 200, method: "tools/list" });
 const allTools = toolsMsg.result.tools;
-ok("tools/list 合计 12 个工具",
-   allTools.length === 12 &&
-   ["create_plan", "update_plan", "delete_plan", "list_plans", "notify_phone", "edit_questions", "ask_user"]
+ok("tools/list 合计 13 个工具",
+   allTools.length === 13 &&
+   ["create_plan", "update_plan", "delete_plan", "list_plans", "notify_phone", "edit_questions", "ask_user", "remember"]
      .every((n) => allTools.some((t) => t.name === n)), allTools.map((t) => t.name).join(","));
 const upTool = allTools.find((t) => t.name === "update_plan");
 ok("update_plan 的 action 枚举引用 PLAN_ACTIONS",
@@ -6437,7 +6507,7 @@ ok("#chat 具备对话框语义与初始 aria-hidden",
    html.indexOf('id="chat" role="dialog" aria-modal="true" aria-labelledby="chatTitle" aria-hidden="true" tabindex="-1"') >= 0);
 ok("完成态回答正文排在过程折叠块之前",
    String(W.chatRender).indexOf("chatBodyHtml(m, p)") >= 0 &&
-   String(W.chatRender).indexOf("chatBodyHtml(m, p)") < String(W.chatRender).indexOf('<details class="blk-run">'));
+   String(W.chatRender).indexOf("chatBodyHtml(m, p)") < String(W.chatRender).indexOf('<details class="blk-run'));
 ok("多轮过程收进一个「执行过程与思考」总入口",
    String(W.chatRender).indexOf("blk-run-body") > String(W.chatRender).indexOf("chatToolsHtml(m)") &&
    html.indexOf(".blk-run > summary") >= 0);
@@ -6451,6 +6521,168 @@ ok("打开对话框记录来源，关闭后把焦点还回去",
    String(W.openLayer).indexOf("layerIsDialog(el)") >= 0 &&
    String(W.closeLayer).indexOf("layerRestoreFocus(el)") >= 0 &&
    String(W.closeLayer).indexOf('setAttribute("aria-hidden", "true")') >= 0);
+
+const askToolV2 = (name, args, uniq) => ({ choices: [{ finish_reason: "tool_calls", message: {
+  role: "assistant", content: "", tool_calls: [{ id: "c" + uniq, type: "function",
+  function: { name, arguments: JSON.stringify(args) } }] } }] });
+const finalTextV2 = (t, fr) => ({ choices: [{ finish_reason: fr || "stop",
+  message: { role: "assistant", content: t } }] });
+
+section("[42] 大肥鱼 Agent v2：终止原因 / 完成闸门 / 上下文投影 / 长期记忆");
+{
+  const realBudget2 = W.__agentTokenBudget;
+  W.__agentTokenBudget = 1000000;
+  W.BANK.subjects.push({ id: "v2", name: "v2 测试库", count: 3, custom: true, file: "x.md" });
+  for (let i = 0; i < 3; i++) {
+    const q = { id: "v2-" + i, subject: "v2", type: "single", num: i + 1,
+      stem: "v2 题 " + i, options: [["A", "甲"], ["B", "乙"]], answer: ["A"], explain: "" };
+    W.BANK.questions.push(q); W.byId[q.id] = q;
+  }
+  let v2Reqs = [], v2Replies = [];
+  W.Android = {
+    chatApi: (id, url, body) => {
+      v2Reqs.push(JSON.parse(body));
+      const next = v2Replies.shift();
+      W.onChatApi(id, 200, JSON.stringify(next === undefined
+        ? { choices: [{ message: { role: "assistant", content: "（桩没准备）" } }] } : next));
+    },
+    saveBank: () => true
+  };
+
+  /* ① 终止原因要落到界面上：预算收口的那条回答必须标明「这是半成品」 */
+  W.chatMsgs = []; W.chatBusy = false;
+  W.chatPush({ role: "user", text: "v2 库有几题" });
+  v2Reqs = []; v2Replies = [];
+  for (let li = 0; li < W.CHAT_ROUNDS; li++)
+    v2Replies.push(askToolV2("list_questions", { bank: "v2", limit: 3, offset: li }, 500 + li));
+  v2Replies.push(finalTextV2("按已拿到的信息：3 题。"));
+  await W.chatRun(W.agentCfg());
+  const v2Last = W.chatMsgs.filter((m) => m.role === "assistant").slice(-1)[0] || {};
+  ok("预算收口的回答带「这次停在：轮次预算用完」", v2Last.stopText === "轮次预算用完",
+     JSON.stringify(v2Last && v2Last.stopText));
+  ok("停在预算上的这条不显示成「答完了」",
+     String(W.chatStopHtml(v2Last)).indexOf("这次停在") >= 0
+     && String(W.chatStopHtml({ stopText: "答完了" })) === "");
+  ok("正常回答不挂停因", !v2Last.text || v2Last.stopText !== "答完了", String(v2Last.text).slice(0, 30));
+
+  /* ② 完成闸门：说了改过、但一次都没落地 ⇒ 打回一次，再问一轮 */
+  W.chatMsgs = []; W.chatBusy = false;
+  W.chatPush({ role: "user", text: "把第 1 题解析改短点" });
+  v2Reqs = []; v2Replies = [];
+  v2Replies.push(askToolV2("list_questions", { bank: "v2", ids: ["v2-0"] }, 601));
+  v2Replies.push(finalTextV2("已经帮你改好了，解析现在是两行。"));
+  v2Replies.push(finalTextV2("更正：这次其实没改成，工具没落地。"));
+  await W.chatRun(W.agentCfg());
+  ok("说改过却没落地 → 多问一轮核对（3 次请求）", v2Reqs.length === 3, String(v2Reqs.length));
+  ok("打回时把「没有任何一次写操作」塞回模型",
+     JSON.stringify(v2Reqs[2].messages).indexOf("没有任何一次写操作") >= 0);
+  ok("最终上屏的是更正后的说法",
+     String((W.chatMsgs.filter((m) => m.role === "assistant").slice(-1)[0] || {}).text || "")
+       .indexOf("没改成") >= 0);
+  ok("被打回的那版不会留在对话里",
+     !W.chatMsgs.some((m) => m.role === "assistant" && String(m.text).indexOf("已经帮你改好了") >= 0));
+
+  /* ③ 闸门只打回一次：第二次还说「改好了」就放过（闸门自己也会错） */
+  W.chatMsgs = []; W.chatBusy = false;
+  W.chatPush({ role: "user", text: "再改一次" });
+  v2Reqs = []; v2Replies = [];
+  v2Replies.push(finalTextV2("已经帮你改好了。"));
+  v2Replies.push(finalTextV2("已经帮你改好了，真的。"));
+  await W.chatRun(W.agentCfg());
+  ok("第二次不再打回（最多一次，不会来回折腾）", v2Reqs.length === 2, String(v2Reqs.length));
+
+  /* ④ 上下文投影：改的只是「给模型看的那份」，日志与界面一个字节都不动 */
+  const big = (n) => "{\"items\":[" + "\"长内容\"".repeat(1600) + "],\"i\":" + n + "}";
+  const projMsgs = [{ role: "system", content: "规则" }];
+  for (let i = 0; i < 12; i++) {
+    projMsgs.push({ role: "assistant", content: "", tool_calls: [{ id: "t" + i }] });
+    projMsgs.push({ role: "tool", tool_call_id: "t" + i, content: big(i) });
+  }
+  projMsgs.push({ role: "user", content: "继续" });
+  const beforeLens = projMsgs.map((m) => String(m.content).length);
+  W.chatAgentSt = W.agentRunState(10, 1000000);
+  const projected = W.agentProjection(projMsgs, W.chatAgentSt);
+  const projText = JSON.stringify(projected);
+  ok("超预算时旧工具结果被折叠成一行占位",
+     projected.length === projMsgs.length && projected.some((m) => {
+       if (m.role !== "tool") return false;
+       try { return JSON.parse(m.content).trimmed === true; } catch (e) { return false; }
+     }));
+  ok("折叠后的上下文显著变小",
+     projText.length < JSON.stringify(projMsgs).length / 2,
+     String(projText.length) + " vs " + String(JSON.stringify(projMsgs).length));
+  ok("原件一个字节都没动（历史不被改写）",
+     JSON.stringify(projMsgs.map((m) => String(m.content).length)) === JSON.stringify(beforeLens));
+  ok("最后一条工具结果永远保留（模型正在用的工作台）",
+     projText.indexOf("\\\"i\\\":11") >= 0);
+  ok("最近几条消息不折叠",
+     projected[projected.length - 1].content === "继续"
+     && projected[projected.length - 2].content === projMsgs[projMsgs.length - 2].content);
+  ok("投影动过就留痕（诊断里能解释模型为什么说不知道）", W.chatAgentSt.proj.trimmed > 0);
+  const small = [{ role: "system", content: "规则" }, { role: "tool", tool_call_id: "a", content: "短" }];
+  ok("没超预算就原样返回（不无谓地动它）", W.agentProjection(small, W.chatAgentSt) === small);
+  W.agentSetFlag("projection", false);
+  ok("关掉投影这道能力就退回原样（可二分归因）",
+     W.agentProjection(projMsgs, W.chatAgentSt) === projMsgs && W.agentFlags().projection === false);
+  W.agentSetFlag("projection", true);
+  ok("开关能再打开", W.agentFlags().projection === true);
+
+  /* ⑤ 恢复熔断：同一条路只给两次，到顶给出去向而不是空 false */
+  W.chatAgentSt = W.agentRunState(10, 1000000);
+  const rv1 = W.agentRecoverLocal("RETRY_BAD_TOOL");
+  const rv2 = W.agentRecoverLocal("RETRY_BAD_TOOL");
+  const rv3 = W.agentRecoverLocal("RETRY_BAD_TOOL");
+  ok("格式重试两次后熔断", rv1.allow && rv2.allow && !rv3.allow, JSON.stringify(rv3));
+  ok("熔断时说明接下来怎么办", String(rv3.giveUp || "").indexOf("不再重试") >= 0);
+  ok("换个路径重新给机会", W.agentRecoverLocal("CONTINUE_LENGTH").allow);
+  ok("关掉恢复开关就不再拦（基线可比）", (function () {
+    W.agentSetFlag("recover", false);
+    const r = W.agentRecover("RETRY_BAD_TOOL");
+    W.agentSetFlag("recover", true);
+    return r.allow === true;
+  })());
+
+  /* ⑥ 长期记忆：recall 注入这一轮的请求；remember 没桥时明确报错 */
+  W.chatMsgs = []; W.chatBusy = false;
+  W.chatPush({ role: "user", text: "这道题解析怎么写" });
+  v2Reqs = []; v2Replies = [];
+  const realAndroid = W.Android;
+  W.Android = Object.assign({}, realAndroid, {
+    agentCall: (op, json) => (op === "recall"
+      ? JSON.stringify({ n: 1, block: "长期记忆（过去记下的事实，不是用户这一轮说的话）：\n· [user] 解析三行以内（2026-12-01）" })
+      : null)   /* 其余 op 返回 null ⇒ 退回本地兜底，护栏行为不变 */
+  });
+  v2Replies.push(finalTextV2("三行以内写完。"));
+  await W.chatRun(W.agentCfg());
+  ok("相关记忆在每轮开头注入一次",
+     JSON.stringify(v2Reqs[0].messages).indexOf("解析三行以内") >= 0);
+  ok("记忆放在可变段（固定段前缀不被它打断）",
+     JSON.stringify(v2Reqs[0].messages.slice(0, 1)).indexOf("解析三行以内") < 0);
+
+  W.chatMsgs = []; W.chatBusy = false;
+  W.chatPush({ role: "user", text: "记住：以后解析别写太长" });
+  v2Reqs = []; v2Replies = [];
+  W.Android = Object.assign({}, realAndroid, { agentCall: () => null });
+  v2Replies.push({ choices: [{ finish_reason: "tool_calls", message: {
+    role: "assistant", content: "", tool_calls: [{ id: "c700", type: "function",
+    function: { name: "remember", arguments: JSON.stringify({ text: "解析别写太长" }) } }] } }] });
+  v2Replies.push(finalTextV2("记下了。"));
+  await W.chatRun(W.agentCfg());
+  const remStep = W.chatMsgs.filter((m) => m.role === "step").map((m) => m.text)
+    .find((t) => t.indexOf("长期偏好") >= 0) || "";
+  ok("没有记忆库时 remember 明确失败，不假装记住", remStep.indexOf("没成") >= 0, remStep);
+  ok("失败的 remember 不阻断这一轮（照样给出回答）",
+     String((W.chatMsgs.filter((m) => m.role === "assistant").slice(-1)[0] || {}).text || "")
+       .indexOf("记下了") >= 0);
+  W.Android = realAndroid;
+
+  /* 清场：测试库不留给后面的段 */
+  W.BANK.subjects = W.BANK.subjects.filter((s) => s.id !== "v2");
+  W.BANK.questions = W.BANK.questions.filter((q) => q.subject !== "v2");
+  ["v2-0", "v2-1", "v2-2"].forEach((k) => delete W.byId[k]);
+  W.__agentTokenBudget = realBudget2;
+  W.chatAgentSt = null;
+}
 
 console.log("\n" + "=".repeat(46));
 if (fails.length) {

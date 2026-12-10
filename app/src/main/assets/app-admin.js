@@ -751,6 +751,9 @@ function closeLayer(el) {
   /* 长文本浮窗关掉时，那颗输入框要回它的原位；连着整个对话一起关也走这条路 */
   if (el.id === "bigIn" && typeof chatBigClosed === "function") chatBigClosed();
   if (el.id === "chat" && typeof chatBigClose === "function") chatBigClose();
+  /* 收起对话＝这一轮到此为止：已经流出来的思考、正文和跑过的工具步要留住，
+     别让用户回来一看前半段整个没了（工具轮的气泡本来会被丢掉，全靠 chatOnExit 兜）。 */
+  if (el.id === "chat" && typeof chatOnExit === "function") chatOnExit();
   syncLayerScrim();
   if (typeof saveView === "function") saveView();   /* 关掉后别再向用户“恢复”一个已经关了的页 */
   if (layerIsDialog(el)) {

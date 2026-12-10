@@ -135,11 +135,18 @@ if errorlevel 1 goto fail
 java "-Dfile.encoding=UTF-8" -cp "%OUT%;%JSON_JAR%" com.fan.shuatiku.agent.PlanStoreTest
 if errorlevel 1 goto fail
 echo.
-echo === tool registry (12 schemas / fixed order / annotations) ===
+echo === tool registry (13 schemas / fixed order / annotations) ===
 rem MCP tools/list 与 AgentLoop 的 tools 参数都读这一份；这里钉一红，两边都不会漂。
-javac -encoding UTF-8 -cp "%JSON_JAR%" -d "%OUT%" "%~dp0..\app\src\main\java\com\fan\shuatiku\agent\PlanStore.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\agent\ToolRegistry.java" "%~dp0ToolRegistryTest.java"
+javac -encoding UTF-8 -cp "%JSON_JAR%" -d "%OUT%" "%~dp0..\app\src\main\java\com\fan\shuatiku\agent\PlanStore.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\agent\AgentStop.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\agent\RunTrace.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\agent\FactStore.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\agent\AgentLoop.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\agent\ToolRegistry.java" "%~dp0ToolRegistryTest.java"
 if errorlevel 1 goto fail
 java "-Dfile.encoding=UTF-8" -cp "%OUT%;%JSON_JAR%" ToolRegistryTest
+if errorlevel 1 goto fail
+echo.
+echo === fact store (append-only / dedupe / recall / time order) ===
+rem 长期事实只追加、从不改写；检索按时间仲裁，冲突交给较新的那条。
+javac -encoding UTF-8 -cp "%JSON_JAR%" -d "%OUT%" "%~dp0..\app\src\main\java\com\fan\shuatiku\agent\FactStore.java" "%~dp0FactStoreTest.java"
+if errorlevel 1 goto fail
+java "-Dfile.encoding=UTF-8" -cp "%OUT%;%JSON_JAR%" FactStoreTest
 if errorlevel 1 goto fail
 echo.
 echo === memory store (profile / session / clear) ===
@@ -150,7 +157,7 @@ if errorlevel 1 goto fail
 echo.
 echo === agent loop (budget / repeat / hitl) ===
 rem 引擎只管闸门，不碰网络与工具；四类剧本都在 AgentLoopTest 里穷举。
-javac -encoding UTF-8 -cp "%JSON_JAR%" -d "%OUT%" "%~dp0..\app\src\main\java\com\fan\shuatiku\agent\RunTrace.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\agent\AgentLoop.java" "%~dp0AgentLoopTest.java"
+javac -encoding UTF-8 -cp "%JSON_JAR%" -d "%OUT%" "%~dp0..\app\src\main\java\com\fan\shuatiku\agent\AgentStop.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\agent\RunTrace.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\agent\FactStore.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\agent\AgentLoop.java" "%~dp0AgentLoopTest.java"
 if errorlevel 1 goto fail
 java "-Dfile.encoding=UTF-8" -cp "%OUT%;%JSON_JAR%" AgentLoopTest
 if errorlevel 1 goto fail
@@ -163,7 +170,7 @@ java "-Dfile.encoding=UTF-8" -cp "%OUT%;%JSON_JAR%" com.fan.shuatiku.McpIdemTest
 if errorlevel 1 goto fail
 echo.
 echo === run trace (spans / metrics / redaction) ===
-javac -encoding UTF-8 -cp "%JSON_JAR%" -d "%OUT%" "%~dp0..\app\src\main\java\com\fan\shuatiku\agent\RunTrace.java" "%~dp0RunTraceTest.java"
+javac -encoding UTF-8 -cp "%JSON_JAR%" -d "%OUT%" "%~dp0..\app\src\main\java\com\fan\shuatiku\agent\AgentStop.java" "%~dp0..\app\src\main\java\com\fan\shuatiku\agent\RunTrace.java" "%~dp0RunTraceTest.java"
 if errorlevel 1 goto fail
 java "-Dfile.encoding=UTF-8" -cp "%OUT%;%JSON_JAR%" RunTraceTest
 if errorlevel 1 goto fail

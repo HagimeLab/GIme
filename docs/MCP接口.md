@@ -40,6 +40,7 @@ adb forward tcp:8765 tcp:8765
 | `delete_plan` | 删除方案及其执行记录（不可恢复） | `planId` |
 | `list_plans` | 列出方案进度与今天要做的项 | 无 |
 | `notify_phone` | 给手机发一条**即时**通知（App 运行时立即弹出，不做定时） | `body`（必填）、`title`（可选，默认「方案提醒」） |
+| `remember` | 把用户说过的、以后仍然成立的偏好或约束记进长期事实库（只追加、同句去重） | `text`（必填，≤200 字）、`scope`=`user\|project`（默认 user） |
 
 题库用 id 或显示名指定；重名时会报错让你改用 id。
 `import_bank` 的文本格式与 App 内导入一致（参见 App 里的「格式说明」举例）；
@@ -48,6 +49,8 @@ adb forward tcp:8765 tcp:8765
 先整体校验再写盘，写盘失败时内存不会改动。
 `list_questions` 的 `wrong:true` 只看错题本；`compact:true` 只回题目 id 列表
 （不带题干/选项，建计划时用，避免重复读正文烧 token）。
+`remember` 只该记**长期成立**的口径（「以后解析别写太长」）；一次性的交代（「今天先看第 3 题」）不要记，
+记了只会污染下一次对话。落到 `filesDir/agent/facts.jsonl`，只追加、同句去重、上限 500 条。
 `write_answers` 只接受客观题，选项字母必须存在；单选/判断只能一个答案，
 主观题请用 `write_explanations` 改参考答案。写操作只在用户明确要求时调用。
 

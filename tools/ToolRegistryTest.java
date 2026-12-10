@@ -9,7 +9,7 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * ToolRegistry 的桌面回归：12 个工具、固定顺序、严格 schema、annotations 完整。
+ * ToolRegistry 的桌面回归：13 个工具、固定顺序、严格 schema、annotations 完整。
  * 它是 MCP tools/list 与 AgentLoop tools 参数的唯一真源，这里一红两边都别想绿。
  */
 public class ToolRegistryTest {
@@ -32,7 +32,7 @@ public class ToolRegistryTest {
         JSONArray tools = ToolRegistry.tools();
         System.out.println();
         System.out.println("-- 工具数量与顺序 --");
-        ok("共 12 个工具", tools.length() == 12, "实际 " + tools.length());
+        ok("共 13 个工具", tools.length() == 13, "实际 " + tools.length());
         List<String> names = new ArrayList<String>();
         for (int i = 0; i < tools.length(); i++) names.add(tools.getJSONObject(i).optString("name"));
         ok("顺序与 ORDER 一字不差", names.equals(Arrays.asList(ToolRegistry.ORDER)), names.toString());
@@ -60,6 +60,13 @@ public class ToolRegistryTest {
                     a == null ? "null" : a.toString());
             ok(name + "：readOnly 与 destructive 不相容",
                     !(a != null && a.optBoolean("readOnlyHint") && a.optBoolean("destructiveHint")));
+            /* 第七、八问：用户中途插话听谁的、结果可能多大。缺这两格，
+               长任务里要么半截文件，要么被一页半页的数据撑爆上下文。 */
+            ok(name + "：中断语义只有 cancel / block",
+                    a != null && ("cancel".equals(a.optString("interrupt"))
+                            || "block".equals(a.optString("interrupt"))),
+                    a == null ? "null" : a.optString("interrupt"));
+            ok(name + "：结果上限是正数", a != null && a.optInt("resultCap", 0) > 0);
 
             /* required 里的键必须真的在 properties 里，拼错一个词模型就会一直补必填 */
             JSONArray req = s == null ? null : s.optJSONArray("required");
@@ -119,6 +126,20 @@ public class ToolRegistryTest {
         ok("edit_questions 是 destructive（能删题）", destructive("edit_questions"));
         ok("notify_phone 不是只读", !readOnly("notify_phone"));
         ok("import_bank 不 destructive（新建题库）", !destructive("import_bank"));
+        ok("remember 不是只读（会写记忆库）、也不 destructive",
+                !readOnly("remember") && !destructive("remember"));
+        ok("remember 的 text 有 1..200 字边界",
+                ToolRegistry.find("remember").getJSONObject("inputSchema")
+                        .getJSONObject("properties").getJSONObject("text").optInt("maxLength", 0) == 200);
+
+        System.out.println();
+        System.out.println("-- 中断语义：改数据的一律跑完，读的可取消 --");
+        ok("写工具一律 block", "block".equals(interruptOf("write_answers"))
+                && "block".equals(interruptOf("write_explanations"))
+                && "block".equals(interruptOf("delete_plan")));
+        ok("读工具一律 cancel", "cancel".equals(interruptOf("list_questions"))
+                && "cancel".equals(interruptOf("ask_user")));
+        ok("一页题目比单个 id 给得多", capOf("list_questions") > capOf("notify_phone"));
 
         System.out.println();
         if (fail > 0) {
@@ -134,5 +155,13 @@ public class ToolRegistryTest {
 
     private static boolean destructive(String name) {
         return ToolRegistry.find(name).getJSONObject("annotations").optBoolean("destructiveHint");
+    }
+
+    private static String interruptOf(String name) {
+        return ToolRegistry.find(name).getJSONObject("annotations").optString("interrupt");
+    }
+
+    private static int capOf(String name) {
+        return ToolRegistry.find(name).getJSONObject("annotations").optInt("resultCap", 0);
     }
 }

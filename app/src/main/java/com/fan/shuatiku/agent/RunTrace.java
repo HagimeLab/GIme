@@ -18,6 +18,10 @@ import java.util.Locale;
  * <p>不碰 Android；日志出口由宿主注一个 {@link Sink}（App 里接 logcat GImeAgent）。
  * 只存脱敏信息：工具签名取 SHA-256 前 12 位，不存参数原文；导出诊断包也只带这些。
  * 内存里保留最近 {@link #MAX_RUNS} 次 run，供「我的 → 导出诊断包」取用。
+ *
+ * <p>除了三级 span，还记四类「事后要能解释自己」的事件：审批来源（谁、以什么范围放的）、
+ * 完成闸门的裁决、每条恢复路径用了几次、以及上下文投影动过什么。它们都不改业务数据，
+ * 只让诊断包能回答「这次为什么停」「这一条是谁放行的」。
  */
 public final class RunTrace {
 
@@ -93,6 +97,66 @@ public final class RunTrace {
         }
     }
 
+    /**
+     * 一条「模型可见的东西被改过 / 某条恢复被触发」的留痕。
+     *
+     * <p>上下文投影裁掉旧工具结果时改的不是日志、而是模型看到的内容——按「模型可见即已记录」，
+     * 这件事必须留痕，否则模型说「我不知道那个文件」时没人能解释。
+     */
+    public static synchronized void note(String kind, String detail) {
+        if (current == null) return;
+        Note n = new Note();
+        n.kind = kind == null ? "note" : kind.trim();
+        String d = detail == null ? "" : detail.replace('\n', ' ').trim();
+        n.detail = d.length() > 120 ? d.substring(0, 120) : d;
+        current.notes.add(n);
+        if (sink != null) sink.log("note " + n.kind + " " + n.detail);
+    }
+
+    /** 完成闸门的裁决：verdict=accept / continue / stop，reason 是判据的一句话。 */
+    public static synchronized void audit(String verdict, String reason) {
+        if (current == null) return;
+        Audit a = new Audit();
+        a.verdict = verdict == null ? "" : verdict;
+        a.reason = reason == null ? "" : reason;
+        current.audits.add(a);
+        if (sink != null) sink.log("audit " + a.verdict + " " + a.reason);
+    }
+
+    /** 一条恢复路径的计数与放行结果：能看到「哪条路在用、用到第几次被熔断」。 */
+    public static synchronized void recover(String path, int used, int cap, boolean allow) {
+        if (current == null) return;
+        Recover r = new Recover();
+        r.path = path == null ? "" : path;
+        r.used = Math.max(0, used);
+        r.cap = Math.max(0, cap);
+        r.allow = allow;
+        current.recovers.add(r);
+        if (sink != null) sink.log("recover " + r.path + " " + r.used + "/" + r.cap
+                + (allow ? " allow" : " BREAK"));
+    }
+
+    /**
+     * 一次审批决策。<b>来源必须记</b>：规则、人工、超时、默认拒绝，处置完全不同。
+     *
+     * <p>note 是用户随「允许」一并给的那句话（「可以改，但别动 package.json」）：
+     * 它进了模型上下文，却不占对话轮次，事后要能查到它当时说了什么。
+     */
+    public static synchronized void approval(String tool, String signature, String decision,
+                                             String source, String scope, String note) {
+        if (current == null) return;
+        Approval a = new Approval();
+        a.tool = tool == null ? "" : tool;
+        a.sig = hash(signature);
+        a.decision = decision == null ? "" : decision;
+        a.source = source == null ? "" : source;
+        a.scope = scope == null ? "" : scope;
+        a.note = note == null ? "" : (note.length() > 60 ? note.substring(0, 60) : note);
+        current.approvals.add(a);
+        if (sink != null) sink.log("approval " + a.tool + " sig=" + a.sig + " " + a.decision
+                + " src=" + a.source + " scope=" + a.scope);
+    }
+
     /** 兼容旧调用：只带状态，停止原因留空。 */
     public static synchronized void finish(String status) {
         finish(status, "", 0);
@@ -126,13 +190,21 @@ public final class RunTrace {
     public static synchronized String exportJson() {
         JSONObject root = new JSONObject();
         JSONArray arr = new JSONArray();
-        int completed = 0, stopped = 0, tools = 0, toolsOk = 0, rounds = 0;
+        int completed = 0, stopped = 0, tools = 0, toolsOk = 0, rounds = 0, calls = 0;
         long tokens = 0, firstMs = 0;
         int firstN = 0;
+        /* 按终止原因分组：这才是能回答「钱花在真干活还是反复抢救上」的那张表。 */
+        JSONObject byReason = new JSONObject();
         for (Run r : runs) {
             if ("ok".equals(r.status)) completed++;
-            if ("stopped".equals(r.status) || "budget".equals(r.status)) stopped++;
+            if ("stopped".equals(r.status) || "budget".equals(r.status)
+                    || AgentStop.budget(r.stopReason)) stopped++;
+            try {
+                String key = r.stopReason.isEmpty() ? r.status : r.stopReason;
+                byReason.put(key, byReason.optInt(key, 0) + 1);
+            } catch (JSONException ignored) { }
             rounds += r.rounds.size();
+            calls += r.tools.size();
             for (Round x : r.rounds) {
                 tokens += x.promptTokens + x.completionTokens;
                 if (x.firstTokenMs > 0) { firstMs += x.firstTokenMs; firstN++; }
@@ -152,15 +224,22 @@ public final class RunTrace {
             m.put("completed", completed);
             m.put("stopped", stopped);
             m.put("avgRounds", runs.isEmpty() ? 0 : Math.round(rounds * 100.0 / runs.size()) / 100.0);
+            m.put("avgToolCalls", runs.isEmpty() ? 0 : Math.round(calls * 100.0 / runs.size()) / 100.0);
             m.put("toolSuccessRate", tools == 0 ? 0 : Math.round(toolsOk * 1000.0 / tools) / 1000.0);
             m.put("avgTokens", runs.isEmpty() ? 0 : Math.round(tokens * 1.0 / runs.size()));
             m.put("avgFirstTokenMs", firstN == 0 ? 0 : Math.round(firstMs * 1.0 / firstN));
+            m.put("byReason", byReason);
             m.put("maxRuns", MAX_RUNS);
             root.put("generatedAt", new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US).format(new Date()));
             root.put("metrics", m);
             root.put("runs", arr);
         } catch (JSONException ignored) { }
         return root.toString();
+    }
+
+    /** 脱敏口径与 span 一致：调用方（审批查询）要展示签名时用同一个 hash，不自己再写一份。 */
+    public static String hashOf(String s) {
+        return hash(s);
     }
 
     private static String hash(String s) {
@@ -186,6 +265,10 @@ public final class RunTrace {
         int uncountedTokens;
         final List<Round> rounds = new ArrayList<Round>();
         final List<Tool> tools = new ArrayList<Tool>();
+        final List<Note> notes = new ArrayList<Note>();
+        final List<Audit> audits = new ArrayList<Audit>();
+        final List<Recover> recovers = new ArrayList<Recover>();
+        final List<Approval> approvals = new ArrayList<Approval>();
 
         Run(String id) { this.id = id; }
 
@@ -197,6 +280,7 @@ public final class RunTrace {
                 o.put("finishedAt", finishedAt);
                 o.put("status", status);
                 o.put("stopReason", stopReason);
+                if (!stopReason.isEmpty()) o.put("stopText", AgentStop.text(stopReason));
                 o.put("maxTokens", maxTokens);
                 if (uncountedTokens > 0) {
                     o.put("uncounted", true);
@@ -208,6 +292,26 @@ public final class RunTrace {
                 JSONArray ts = new JSONArray();
                 for (Tool t : tools) ts.put(t.toJson());
                 o.put("toolCalls", ts);
+                if (!notes.isEmpty()) {
+                    JSONArray ns = new JSONArray();
+                    for (Note n : notes) ns.put(n.toJson());
+                    o.put("notes", ns);
+                }
+                if (!audits.isEmpty()) {
+                    JSONArray as = new JSONArray();
+                    for (Audit a : audits) as.put(a.toJson());
+                    o.put("audits", as);
+                }
+                if (!recovers.isEmpty()) {
+                    JSONArray cs = new JSONArray();
+                    for (Recover r : recovers) cs.put(r.toJson());
+                    o.put("recoveries", cs);
+                }
+                if (!approvals.isEmpty()) {
+                    JSONArray ps = new JSONArray();
+                    for (Approval a : approvals) ps.put(a.toJson());
+                    o.put("approvals", ps);
+                }
             } catch (JSONException ignored) { }
             return o;
         }
@@ -240,6 +344,66 @@ public final class RunTrace {
                 o.put("decision", decision);
                 o.put("ms", ms);
                 o.put("code", code);
+            } catch (JSONException ignored) { }
+            return o;
+        }
+    }
+
+    private static final class Note {
+        String kind, detail;
+
+        JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("kind", kind);
+                o.put("detail", detail);
+            } catch (JSONException ignored) { }
+            return o;
+        }
+    }
+
+    private static final class Audit {
+        String verdict, reason;
+
+        JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("verdict", verdict);
+                o.put("reason", reason);
+            } catch (JSONException ignored) { }
+            return o;
+        }
+    }
+
+    private static final class Recover {
+        String path;
+        int used, cap;
+        boolean allow;
+
+        JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("path", path);
+                o.put("used", used);
+                o.put("cap", cap);
+                o.put("allow", allow);
+            } catch (JSONException ignored) { }
+            return o;
+        }
+    }
+
+    private static final class Approval {
+        String tool, sig, decision, source, scope, note;
+
+        JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("tool", tool);
+                o.put("sig", sig);
+                o.put("decision", decision);
+                o.put("source", source);
+                o.put("scope", scope);
+                if (!note.isEmpty()) o.put("note", note);   /* 用户的附加要求：留着才能复盘 */
             } catch (JSONException ignored) { }
             return o;
         }

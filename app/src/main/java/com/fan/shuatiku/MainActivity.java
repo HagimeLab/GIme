@@ -182,6 +182,9 @@ public class MainActivity extends Activity {
     /** 记忆库：长期画像 + 会话摘要。 */
     private com.fan.shuatiku.agent.MemoryStore memoryStore;
 
+    /** 长期事实：用户亲口说过的偏好与约束，只追加。与上面那份画像分开存。 */
+    private com.fan.shuatiku.agent.FactStore factStore;
+
     private static final class McpWait {
         final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
         volatile String response;
@@ -242,6 +245,12 @@ public class MainActivity extends Activity {
         File memDir = new File(getFilesDir(), "memory");
         if (!memDir.isDirectory()) memDir.mkdirs();
         memoryStore = new com.fan.shuatiku.agent.MemoryStore(memDir);
+        /* 长期事实（remember / recall）是另一条轨：画像由代码算，facts 由模型在用户
+           明确表达长期约束时写。注入给它之后，AgentLoop 的 remember/recall 才有落地处。 */
+        File factDir = new File(getFilesDir(), "agent");
+        if (!factDir.isDirectory()) factDir.mkdirs();
+        factStore = new com.fan.shuatiku.agent.FactStore(factDir);
+        com.fan.shuatiku.agent.AgentLoop.setFactStore(factStore);
         /* T6/A-5：历史明文凭据在启动时就地升级成 AES-GCM 密文，不再等下一次登录。 */
         SecurePrefs.migrate(getSharedPreferences("ds", MODE_PRIVATE),
                 new String[]{"token", "mobile", "cookie", "device_id"});
@@ -3752,10 +3761,25 @@ public class MainActivity extends Activity {
             }
         }
 
-        /** 12 个工具的 schema（Java ToolRegistry 唯一真源）；MCP 与 AgentLoop 共用。 */
+        /** 13 个工具的 schema（Java ToolRegistry 唯一真源）；MCP 与 AgentLoop 共用。 */
         @JavascriptInterface
         public String toolSchemas() {
             return com.fan.shuatiku.agent.ToolRegistry.schemasJson();
+        }
+
+        /**
+         * 长期事实的查看与清空。agentCall 里的 remember/recall 走同一条链，
+         * 这两个口子只给「用户想知道记了什么 / 要忘掉」用。
+         */
+        @JavascriptInterface
+        public String factsCall(String op) {
+            try {
+                if (factStore == null) return "{\"total\":0,\"facts\":[]}";
+                if ("clear".equals(op)) return factStore.clear();
+                return factStore.snapshot();
+            } catch (Throwable t) {
+                return "{\"error\":" + quote(String.valueOf(t.getMessage())) + "}";
+            }
         }
 
         /** 记忆库：snapshot / save / clear。画像与会话摘要都由页面生成，这里只存取。 */

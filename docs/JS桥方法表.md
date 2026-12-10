@@ -4,7 +4,7 @@
 
 这张表是 **P0 的导出面**：把现在暴露出去的东西一次列清楚，标明每个方法的入参形状与信任级别，供 P2 设计 AgentLoop 的工具注册时对照，也供后续安全收口时判断「哪些口子必须先收紧」。
 
-- 生成依据：`app/src/main/java/com/fan/shuatiku/MainActivity.java` 里全部 `@JavascriptInterface` 注解方法（当前 **115 个**；2026-12-04 删掉上游字幕 `biliOfficialSubs` 后是 116 → 115）。
+- 生成依据：`app/src/main/java/com/fan/shuatiku/MainActivity.java` 里全部 `@JavascriptInterface` 注解方法（当前 **116 个**；2026-12-04 删掉上游字幕 `biliOfficialSubs` 后是 116 → 115，2026-12-10 为长期事实加回 `factsCall` → 116）。
 - P0 已加闸的方法在「P0 校验」一列写明；标 `—` 的表示本次未改动（见文末「P0 没做什么」）。
 - 校验规则集中在 `BridgeGuard.java`（纯逻辑、零 Android 依赖），回归用例在 `tools/BridgeTest.java`，由 `tools/check.cmd` 的 `js bridge guard` 段执行。
 
@@ -104,8 +104,8 @@
 | --- | --- | --- | --- | --- | --- | --- |
 | 37 | `planGet(id)` | `id` | `String`(JSON) | L0 | — | 读一份完整方案：`{plan:{days,adjustments,…}}`；详情页逐日渲染用，摘要列表故意不带 `days` |
 | 38 | `notifyPhone(title, body)` | `title`、`body` | `boolean` | L1 | — | 立即弹一条方案通知（渠道 `gime-plan`）；body 为空或系统没放行时返回 false |
-| 39 | `toolSchemas()` | — | `String`(JSON) | L0 | — | 12 个工具的 schema 唯一真源（Java ToolRegistry）；MCP `tools/list` 与 AgentLoop 的 tools 参数都读这一份 |
-| 40 | `agentCall(op, json)` | `op`、`json` | `String`(JSON) | L1 | — | Agent 护栏：begin / tick / check / approve / deny / finish；预算、重复调用与写操作批准的状态在 Java 侧 |
+| 39 | `toolSchemas()` | — | `String`(JSON) | L0 | — | 13 个工具的 schema 唯一真源（Java ToolRegistry）；MCP `tools/list` 与 AgentLoop 的 tools 参数都读这一份 |
+| 40 | `agentCall(op, json)` | `op`、`json` | `String`(JSON) | L1 | — | Agent 护栏：begin / tick / check / toolResult / approve / deny / audit / recover / remember / recall / note / finish / uncounted / trace / reset；预算、重复调用、审批来源与恢复计数都在 Java 侧 |
 | 41 | `exportTrace()` | — | `String` | L1 | — | 把最近 20 次 Agent 运行的三级 trace + 指标（脱敏）写成 JSON 到系统「下载」目录 |
 | 42 | `memoryCall(op, json)` | `op`、`json` | `String`(JSON) | L1 | — | 记忆库：snapshot / save / clear；长期画像与会话摘要落在 filesDir/memory/memory.json |
 | 43 | `pickChatImages()` | — | `void`（回调带缩略图清单） | L2 | — | 拉起相册多选（大肥鱼图片附件）：回每张图的缩略图、序号和 `content://` 原图地址，并申请持久读授权 |
@@ -199,6 +199,7 @@
 | 111 | `dyPrepareAsyncForce(awemeId, token)` | `awemeId`、`token` | `void`（回 `window.dyPrepareCb(token,json)`） | L2 | **`dyId` / `okId`** | 与 `dyPrepareAsync` 同形，但跳过短缓存：只给「直链过期 403 后重试」用，避免一直拿到同一个失效地址 |
 | 112 | `themeWave(cssX, cssY, durCss)` | 三个数（CSS 像素 / 毫秒） | `void`（抓帧失败回调页面走兜底） | L1 | — | 主题切换：PixelCopy 抓一帧**旧**界面盖在 WebView 上，画面不变，再由页面挖洞 |
 | 113 | `themeWaveRun()` | — | `void` | L1 | — | 页面换完色了，可以开始挖洞 |
+| 114 | `factsCall(op)` | `op` | `String`(JSON) | L1 | — | 长期事实（`filesDir/agent/facts.jsonl`）：`snapshot` 看记了什么、`clear` 忘掉全部。写入仍走 `agentCall("remember")`，这两个口子只给「看/清」用 |
 
 ## P0 加的闸门（`BridgeGuard`）
 

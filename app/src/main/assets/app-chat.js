@@ -59,7 +59,7 @@ var HITL_TOOLS = { write_answers: 1, write_explanations: 1, delete_plan: 1, edit
 /* 会改状态的工具（与 Java AgentLoop.MUTATING_TOOLS 对齐）：同一组参数重放按幂等拒。
    读工具（list_* / get_current_question / ask_user）不在此列——写完题库再查一遍是正常收尾。 */
 var MUTATING_TOOLS = { import_bank: 1, import_attachment: 1, write_answers: 1, write_explanations: 1,
-  edit_questions: 1, create_plan: 1, update_plan: 1, delete_plan: 1, notify_phone: 1 };
+  edit_questions: 1, create_plan: 1, update_plan: 1, delete_plan: 1, notify_phone: 1, remember: 1 };
 var chatWait = {};
 var chatLastId = "", chatGuard = 0;
 /* 每次 run 递增；chatStop 也递增。run 内的所有 await 断点比对自身 epoch，
@@ -92,6 +92,7 @@ function chatSaveMsg(m, full) {
   if (full) {
     if (m.reasoning) o.reasoning = m.reasoning;
     if (m.loopTrace) o.loopTrace = m.loopTrace;
+    if (m.stopText) o.stopText = m.stopText;   /* 「这次停在…」要能跨刷新留着 */
     if (m.fileText) o.fileText = m.fileText;
     if (m.ctx !== undefined) o.ctx = m.ctx;
     if (m.imgs !== undefined) o.imgs = m.imgs;
@@ -342,6 +343,10 @@ function convDel(id) {
 function chatSettleRestored(list) {
   for (var i = 0; i < list.length; i++) {
     if (list[i] && list[i].live) { list[i].live = false; list[i]._pump = false; list[i]._tpump = false; }
+    /* 旧存档里的停因行带过「⏹」图标：载入时清掉，历史消息不必跟着换版再露一次 */
+    if (list[i] && typeof list[i].text === "string" && list[i].text.indexOf("⏹") >= 0) {
+      list[i].text = list[i].text.replace(/⏹\s*/g, "");
+    }
   }
   return list;
 }
@@ -374,6 +379,16 @@ function chatSave() {
   chatSyncConv();
   chatConvSave();
   if (typeof memoryRoll === "function") memoryRoll();
+}
+/* 流式期间落盘的节流版：每个 chunk 都写一次会把主线程拖住（200 条消息的 JSON），
+   两秒兜一次底，进程被系统杀掉也最多丢两秒的字。 */
+var _chatSaveT = null;
+function chatSaveThrottled() {
+  if (_chatSaveT) return;
+  _chatSaveT = setTimeout(function () {
+    _chatSaveT = null;
+    try { chatSave(); } catch (e) { }
+  }, 2000);
 }
 /* T3：历史超过 30 条时，把最后 8 条之前的对话压成一段摘要。
    本地抽取式压缩，不额外调模型；摘要进 system 段，35 轮后不再全量重发。 */
@@ -653,6 +668,81 @@ function chatDrop(m) {
   var i = chatMsgs.indexOf(m);
   if (i >= 0) chatMsgs.splice(i, 1);
 }
+/* 打断（点停止 / 收起对话 / 退到后台）时，把「屏幕上已经出现过的」东西落成一条消息。
+   工具轮里临时气泡是会被 chatDrop 掉的，思考与调用只活在 chatWork.rounds 里：
+   以前一按停止，前面看过的思考过程和工具步骤跟着气泡一起没了，只剩一句「这次停在…」。
+   这里两处都收回来——正文用气泡里已流出的那段，过程用 rounds 补成 loopTrace。 */
+function chatFreezeLive(reason, markStop) {
+  var rounds = (chatWork && Array.isArray(chatWork.rounds)) ? chatWork.rounds.slice() : [];
+  var i, m, live = null;
+  for (i = chatMsgs.length - 1; i >= 0; i--) {
+    m = chatMsgs[i];
+    if (!m) continue;
+    if (m.role === "user") break;                        /* 只看本轮 */
+    if (m.role === "assistant" && m.live) { live = m; break; }
+  }
+  if (live) {
+    /* 一个字都没出来（模型还没回第一段就停了）：留着就是个空壳「回答」，
+       让它退场，交给上层补一句停因就行。
+       注意 rounds.length 不能算作「有内容」：每轮一开头就 push 了一条空记录，
+       模型还没吐字时它也是 1，按长度判断会留下一个只有「回答」两个字的空壳。 */
+    var hasRoundContent = false;
+    for (i = 0; i < rounds.length; i++) {
+      var rr = rounds[i] || {};
+      if (String(rr.thinking || "").trim() || (Array.isArray(rr.calls) && rr.calls.length)) {
+        hasRoundContent = true;
+        break;
+      }
+    }
+    var hasAny = String(live.text || "").trim() || String(live.reasoning || "").trim() || hasRoundContent;
+    if (!hasAny) { chatDrop(live); chatSave(); return null; }
+    /* 打字机别再追了：直接把它铺到全量，用户看到的就是停在那一刻的样子 */
+    live._pump = false;
+    live._tpump = false;
+    live.shown = String(live.text || "").length;
+    live.shownThink = String(live.reasoning || "").length;
+    live.live = false;
+    if (rounds.length && !(Array.isArray(live.loopTrace) && live.loopTrace.length)) {
+      live.loopTrace = chatLoopCapTrace(rounds);
+    }
+    /* 正文一个字都还没出来：过程就是全部内容，折起来等于什么都没留下 */
+    if (!String(live.text || "").trim()) { live.traceOpen = true; live.thinkOpen = true; }
+  } else if (rounds.length) {
+    /* 气泡在工具轮里被丢掉了：重建一条只带过程的回答，别让这一轮凭空消失 */
+    var lastThink = "";
+    for (i = rounds.length - 1; i >= 0; i--) {
+      if (rounds[i] && String(rounds[i].thinking || "").trim()) {
+        lastThink = String(rounds[i].thinking);
+        break;
+      }
+    }
+    live = chatPush({ role: "assistant", text: "", reasoning: lastThink, live: false }, true);
+    live.loopTrace = chatLoopCapTrace(rounds);
+    live._frozenStandin = true;
+    /* 这条只有过程没有正文：折起来就等于什么都没留下，默认摊开 */
+    live.traceOpen = true;
+  }
+  if (live) {
+    live.frozenAt = Date.now();
+    if (markStop) live.stopText = agentStopText(reason || "USER_STOP");
+  }
+  chatSave();
+  return live;
+}
+/* 收起对话面板 / App 退到后台：这一轮到此为止，已经出现的内容留着 */
+var chatQuietStop = false;
+function chatOnExit() {
+  if (!chatBusy) { chatSave(); return; }
+  chatQuietStop = true;
+  try { chatStop(); } catch (e) { }
+  chatQuietStop = false;
+}
+/* 退到后台不强行停轮（用户可能只是切出去看一眼），但先落一次盘：
+   系统随后把进程回收，回来时至少能看到切走那一刻的完整内容。 */
+document.addEventListener("visibilitychange", function () {
+  if (document.visibilityState !== "hidden") return;
+  try { chatSave(); } catch (e) { }
+});
 /* 工具循环 / 对话循环的进度与完整轨迹：
    steps / count / title 保持原有字段供页面与测试复用；rounds 记录每一轮思考与工具调用，
    供卡片堆叠与时间线弹窗实时渲染，并在收口时挂到回答消息的 loopTrace 上。 */
@@ -1793,8 +1883,9 @@ function chatLiveLoopSig(m) {
    rounds 元素：{ round, thinking, calls:[{label/name, resultSummary, ok, status, ms}] }。
    skipLastThink：末轮思考通常就是消息正文里的 reasoning 折叠，跳过避免重复；
    但消息自身没带 reasoning 时（如工具确认卡）不跳，过程一个字都不丢。 */
-function chatTraceBlocksHtml(rounds, skipLastThink) {
+function chatTraceBlocksHtml(rounds, skipLastThink, openAll) {
   var list = Array.isArray(rounds) ? rounds : [];
+  var op = openAll ? " open" : "";
   var out = "";
   for (var ri = 0; ri < list.length; ri++) {
     var r = list[ri] || {};
@@ -1802,7 +1893,7 @@ function chatTraceBlocksHtml(rounds, skipLastThink) {
     var calls = Array.isArray(r.calls) ? r.calls : [];
     var think = String(r.thinking || "");
     if (think.trim() && !(skipLastThink && ri === list.length - 1)) {
-      out += '<details class="think rt"><summary>思考过程 · ' + think.length + " 字 · R" + tag + "</summary>" +
+      out += '<details class="think rt"' + op + '><summary>思考过程 · ' + think.length + " 字 · R" + tag + "</summary>" +
              '<div class="rt-body">' + esc(think) + "</div></details>";
     }
     if (calls.length) {
@@ -1819,7 +1910,7 @@ function chatTraceBlocksHtml(rounds, skipLastThink) {
           '<span class="bt-txt">' + esc(c.resultSummary || c.label || c.name || "") + "</span>" +
           '<span class="bt-meta">' + meta + "</span></div>";
       }
-      out += '<details class="blk-tools"><summary><span class="bt-sum-t">执行过程 · ' + calls.length +
+      out += '<details class="blk-tools"' + op + '><summary><span class="bt-sum-t">执行过程 · ' + calls.length +
              " 步 · R" + tag + "</span></summary>" +
              '<div class="blk-tool-list">' + rows + "</div></details>";
     }
@@ -2143,7 +2234,7 @@ function chatToolsHtml(m) {
   var trace = (m && Array.isArray(m.loopTrace)) ? m.loopTrace : [];
   if (trace.length) {
     var skipLast = !!String((m && m.reasoning) || "").trim();
-    return chatTraceBlocksHtml(trace, skipLast);
+    return chatTraceBlocksHtml(trace, skipLast, !!(m && m.traceOpen));
   }
   var list = (m && Array.isArray(m.tools)) ? m.tools : [];
   if (!list.length) return "";
@@ -2167,6 +2258,15 @@ function chatBlkHeadActs(m, hasBody) {
     h += '<button class="blk-copy" onclick="chatCopyMsg(\'' + esc((m && m.id) || "") + '\')">复制</button>';
   }
   return h ? '<span class="blk-acts">' + h + "</span>" : "";
+}
+/* 这一轮为什么停：只有非「答完了」才挂一行。
+   正常回答不该多一句解释；被预算/断网/熔断收口的那些，用户必须知道这是半成品——
+   否则他会以为「答完了」再去核对一个其实没写完的结论。 */
+function chatStopHtml(m) {
+  var t = String((m && m.stopText) || "");
+  if (!t || t === "答完了") return "";
+  return '<div class="blk-stop" style="margin-top:8px;font-size:12px;opacity:.65">' +
+    "这次停在：" + esc(t) + "</div>";
 }
 function chatCopyMsg(id) {
   var m = null;
@@ -2233,16 +2333,20 @@ function chatRender() {
       /* 分块卡片：过程/思考收进回答卡最上面的一道折子里，和正文同一个框。
          组件不再另起卡框：它们在正文原位（mdFor 换出来的槽位），和文字交替排。 */
       var p = chatLiveParts(m);
-      var hasBody = !!String(m.text || "").trim() || !!String(m.reasoning || "").trim();
+      var bodyTxt = String(m.text || "").trim();
+      var hasBody = !!bodyTxt || !!String(m.reasoning || "").trim();
       var content = chatBodyHtml(m, p);
       var proc = chatToolsHtml(m) + chatThinkHtml(m, p);
+      /* 正文一个字都没有的半成品（打断在工具轮/思考阶段）：不留一个空的「回答」抬头，
+         过程本身就是这一轮的全部内容。 */
       inner = '<div class="blocks">' +
                 '<div class="blk">' +
-                  (proc ? '<details class="blk-run"><summary><span class="bt-sum-t">执行过程与思考</span>' +
+                  (proc ? '<details class="blk-run"' + (m.traceOpen ? " open" : "") +
+                    '><summary><span class="bt-sum-t">执行过程与思考</span>' +
                     "</summary><div class=\"blk-run-body\">" + proc + "</div></details>" : "") +
-                  '<div class="blk-head"><span class="blk-tag">回答</span>' +
+                  (bodyTxt ? '<div class="blk-head"><span class="blk-tag">回答</span>' +
                     chatBlkHeadActs(m, hasBody) +
-                  "</div>" + content + "</div>" +
+                  "</div>" : "") + content + chatStopHtml(m) + "</div>" +
               "</div>";
     }
     h += '<div class="msg' + (me ? " me" : " ai") + '" data-mid="' + esc(m.id || "") + '">' +
@@ -3249,7 +3353,23 @@ async function chatSendText(text, silent) {
     var em = e && e.message ? e.message : String(e);
     /* 重试提示是临时灰字，报错时留着只会让对话更乱；一并清掉。 */
     chatMsgs = chatMsgs.filter(function (m) { return m.role !== "note"; });
-    chatPush({ role: "error", text: em === "已停止" ? "已停止这次回答。" : "大肥鱼没答上来：" + em + chatFallbackHint(em) });
+    /* 用户按停也是「非 DONE」，文案跟气泡底部同一句口径（AgentStop.text），
+       否则 trace 里写着「你点了停止」、屏幕上却是另一句话，对不上账。
+       已经流出来的那条正文气泡会自己挂「这次停在：…」，那就别再补一条一模一样的话。 */
+    if (em === "已停止") {
+      var lastA = null;
+      for (var q = chatMsgs.length - 1; q >= 0; q--) {
+        if (!chatMsgs[q]) continue;
+        if (chatMsgs[q].role === "user") break;      /* 只看本轮，别把上一轮的气泡当成本轮的 */
+        if (chatMsgs[q].role === "assistant") { lastA = chatMsgs[q]; break; }
+      }
+      if (!(lastA && lastA.stopText)) {
+        chatPush({ role: "error",
+          text: "这次停在：" + (chatStoppedInTool ? "停在工具执行里（半成品未落盘）" : "你点了停止") });
+      }
+    } else {
+      chatPush({ role: "error", text: "大肥鱼没答上来：" + em + chatFallbackHint(em) });
+    }
     if (chatPending) chatPending.parsing = false;   /* 停了也别把已收到的困在卡里 */
     /* 凭证被上游作废（401/40003）：桥接层已清掉本地 token，这里直接把重新登录
        送到面前，别让用户对着一行报错猜；关掉登录后下次发送也会自动再送。
@@ -3258,7 +3378,16 @@ async function chatSendText(text, silent) {
   }
   chatBusy = false;
   if (chatHitlPaused || chatAskReq) runStatus = "pending";
-  chatLastRun = runStatus === "ok" ? agentCall("finish", {}) : agentCall("finish", { status: runStatus });
+  /* 收口时把「为什么停」一并报给护栏：状态码半句话，终止原因才是统计口径。
+     用户点停、网络断、格式坏、等你拍板都有各自的格子，别都塞进 error。 */
+  var stopCode = runStatus === "ok" ? "DONE"
+    : (runStatus === "pending" ? "PENDING_USER"
+      : (em === "已停止" ? (chatStoppedInTool ? "USER_STOP_TOOL" : "USER_STOP")
+        : (/网络|超时|timeout|network|Failed to fetch|SSL|EOF/i.test(String(em || "")) ? "NET_FAILED" : "ERROR")));
+  /* 用户按停不是故障：status 报 stopped，诊断包里 completed/stopped 才对得上账 */
+  if (stopCode === "USER_STOP" || stopCode === "USER_STOP_TOOL") runStatus = "stopped";
+  chatLastRun = agentCall("finish", { status: runStatus, reason: stopCode });
+  updateStop(stopCode);
   chatRender();
   /* HITL 的预览卡已经把这一轮收口；不要再自动续轮去追模型 */
   if (chatHitlPaused) { chatHitlPaused = false; return; }
@@ -3308,7 +3437,9 @@ async function chatSendText(text, silent) {
     chatUnread = true;
     syncAskDot();
   }
-  /* 工具调用被截断：当前 run 收口后自动开一条隐藏续跑，不让用户补“继续”。 */
+  /* 工具调用被截断：当前 run 收口后自动开一条隐藏续跑，不让用户补“继续”。
+     这条计数是页面自己的、跨 run 累计的：Java 那份恢复计数随 begin 清零，
+     而「连续截断」恰恰发生在两次 run 之间，交给它就等于每次都能续两次。 */
   if (chatToolResume) {
     var rp = chatToolResume;
     chatToolResume = "";
@@ -3327,7 +3458,16 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
   var rounds = fileRun ? CHAT_FILE_ROUNDS : CHAT_ROUNDS;
   var tokenBudget = (typeof window.__agentTokenBudget === "number" && window.__agentTokenBudget > 0)
     ? window.__agentTokenBudget : CHAT_TOKEN_BUDGET;
-  agentCall("begin", { maxRounds: rounds, maxTokens: tokenBudget });
+  /* 跨轮状态整体换新：这一轮的所有计数、终止原因、恢复计数都在 st 里，
+     不再散落在七八个 var 上——那样每条续跑路径都得记得重置，漏一个就是隐患。 */
+  var st = agentRunState(rounds, tokenBudget);
+  st.fileRun = fileRun;
+  chatAgentSt = st;
+  chatAuditNudges = 0;
+  chatStoppedInTool = false;
+  agentCall("begin", { maxRounds: rounds, maxTokens: tokenBudget,
+                       maxToolCalls: fileRun ? CHAT_FILE_TOOL_CALLS : CHAT_TOOL_CALLS,
+                       maxMs: CHAT_RUN_MAX_MS });
   /* 系统提示拆成两段：第一段永远不变，第二段才是题目。
      上游（DeepSeek 等）按前缀命中缓存，题目要是拼在第一段末尾，
      用户一换题整段前缀就分叉，固定那部分永远命不中。 */
@@ -3338,6 +3478,12 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
   if (planMsg) messages.push({ role: "system", content: planMsg });
   var memMsg = typeof chatMemoryMsg === "function" ? chatMemoryMsg() : "";
   if (memMsg) messages.push({ role: "system", content: memMsg });
+  /* 长期事实：用户这句话相关的那几条（新的在前）。只在每轮开头检索一次——
+     提示在一轮内不变，每次迭代都问等于把同一个问题问 N 遍，还白烧钱。 */
+  if (agentFlags().facts) {
+    var rec = agentCall("recall", { query: chatLastUserText(), limit: 5 });
+    if (rec && rec.block) messages.push({ role: "system", content: rec.block });
+  }
   /* 会变的只有这一句：放可变段最后，前面的固定规则仍逐字命中前缀缓存。 */
   var webMsg = typeof chatWebRule === "function" ? chatWebRule() : "";
   if (webMsg) messages.push({ role: "system", content: webMsg });
@@ -3365,10 +3511,7 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
      本地工具不花钱，但轮次是硬预算，第二次不再重复执行、只把话挑明。 */
   var seenCall = {};
   var budgetStop = "";
-  var badToolRetry = 0;
-  var toolIntentNudges = 0;
   chatLastImported = 0;   /* 本轮真的新增了多少题：自动续轮靠它判断 */
-  var dig = [];   /* 这一轮做过的工具动作，收口时挂到回答气泡上 */
   chatWorkEnsure(rounds);
   /* 一条流式气泡 + 它的增量回调。收口那一轮也要用，所以抽出来。 */
   function liveBubble() {
@@ -3385,6 +3528,7 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
           ? chatWork.rounds[chatWork.rounds.length - 1] : null;
         if (curR) curR.thinking = m.reasoning;
       }
+      chatSaveThrottled();   /* 边流边兜底：被杀掉也不至于整段没 */
     };
     return m;
   }
@@ -3405,7 +3549,9 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
       live.onDelta(kind, chunk);
     };
     var data;
-    var body = { model: cfg.model, messages: messages, temperature: 0.3,
+    /* 发出去的是一份投影，不是 messages 本身：投影可能折叠旧工具结果，
+       但日志与界面上的原文必须一个字节都不动（改历史会废掉前缀缓存，也让回放对不上）。 */
+    var body = { model: cfg.model, messages: agentProjection(messages, st), temperature: 0.3,
                  max_tokens: fileRun ? CHAT_FILE_MAX_TOKENS : CHAT_MAX_TOKENS };
     /* 内置通道按「页面对话」复用上游会话：把会话 id 传下去，换会话就是换一条上游链路，
        不会带着上一段历史回答这一问。API Key 模式不加这个字段，别给第三方接口塞它没要的东西。 */
@@ -3427,8 +3573,12 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
     } catch (e) {
       /* 「停止」是用户主动收手：已经流出来的字他读过了，整条抹掉等于把他看到的删了。
          这里把气泡收口成一条正常回答，后面那条「已停止这次回答。」照旧。
-         其它异常仍按原样丢掉：网络重发会整轮重来，留半截只会重复一遍。 */
-      if (String((e && e.message) || e) === "已停止" && String(live.text || "").trim()) {
+         注意：chatStop 已经把这条冻结好了（frozenAt）——那时正文可能一个字都没有、
+         内容全在思考与工具步骤里，按「空就删」处理会把刚保住的过程又删掉。 */
+      if (live.frozenAt) {
+        /* 冻结过的原样留着，什么都不做 */
+      } else if (String((e && e.message) || e) === "已停止" &&
+                 (String(live.text || "").trim() || String(live.reasoning || "").trim())) {
         chatSave();
         chatLiveSettle(live);
       } else chatDrop(live);
@@ -3508,16 +3658,18 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
     }
     if (!calls.length && badToolBlock) {
       /* 模型偶发把调用写成半截 JSON 或别的标记。以前这里直接结束整轮，
-         用户只看到一条报错；现在先在同一轮里让它按合法格式重发一次。 */
-      if (!String(msg.content || "").trim() && badToolRetry < 2) {
-        badToolRetry++;
+         用户只看到一条报错；现在先在同一轮里让它按合法格式重发一次，
+         但重试次数由恢复熔断裁决——格式坏两次还坏，就不再陪着它转。 */
+      var badRv = String(msg.content || "").trim() ? { allow: false } : agentRecover("RETRY_BAD_TOOL");
+      if (badRv.allow) {
         if (live && live.reasoning && !rRec.thinking) rRec.thinking = String(live.reasoning);
         rRec.status = "retry"; rRec.ms = Date.now() - rRec.startedAt;
         chatDrop(live);
         messages.push({ role: "system", content: "刚才那次工具调用不是合法 JSON，已丢弃。" +
           "请重新调用：只输出一个 <tool_call>{\"name\":\"工具名\",\"arguments\":{...}}</tool_call>，" +
           "arguments 必须是 JSON 对象；不要用其它标记格式。" });
-        chatPush({ role: "step", hidden: true, text: "工具调用格式不对，已让模型重试一次" }, true);
+        chatPush({ role: "step", hidden: true, text: "工具调用格式不对，已让模型重试一次（" +
+          badRv.used + "/" + badRv.cap + "）" }, true);
         chatRender();
         continue;
       }
@@ -3526,17 +3678,19 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
         if (live && live.reasoning && !rRec.thinking) rRec.thinking = String(live.reasoning);
         rRec.status = "error"; rRec.ms = Date.now() - rRec.startedAt;
         chatDrop(live);
-        chatPush({ role: "error", text: "这次工具调用格式没解析出来，已忽略；请再发一次，或把任务拆小一点。" });
+        st.stopReason = "PROTOCOL_ERROR";
+        chatPush({ role: "error", text: (badRv && badRv.giveUp)
+          ? badRv.giveUp : "这次工具调用格式没解析出来，已忽略；请再发一次，或把任务拆小一点。" });
         chatSave();
         chatRender();
+        updateStop("PROTOCOL_ERROR");
         return;
       }
     }
     /* 模型只说要调用工具、却没发 tool_calls：把这段“通知”收掉，自动催它执行。
-       最多催 3 次，避免把一句正常说明当成工具计划死循环。 */
-    if (!calls.length && round < rounds - 1 && toolIntentNudges < 3 &&
-        chatToolIntent(msg.content)) {
-      toolIntentNudges++;
+       催几次由恢复熔断裁决，避免把一句正常说明当成工具计划死循环。 */
+    if (!calls.length && round < rounds - 1 && chatToolIntent(msg.content) &&
+        agentRecover("NUDGE_TOOL_INTENT").allow) {
       if (live && live.reasoning && !rRec.thinking) rRec.thinking = String(live.reasoning);
       rRec.status = "nudge"; rRec.ms = Date.now() - rRec.startedAt;
       chatDrop(live);
@@ -3606,13 +3760,14 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
           chatWorkStep(callRec.resultSummary, !askRes.cancelled, true, { round: round + 1, tool: "ask_user" });
           chatWorkAction(askRes.cancelled ? "你跳过了这个问题"
             : "已收到你的回答", "ok");
-          dig.push("问用户：" + String(args.question || "").slice(0, 40) + " → " +
+          st.dig.push("问用户：" + String(args.question || "").slice(0, 40) + " → " +
                    (askRes.cancelled ? "跳过" : String(askRes.answer || "").slice(0, 40)));
           continue;
         }
         var gate = agentGate(fn.name, args, seenCall);
         if (gate && gate.action === "stop") {
           budgetStop = gate.reason || "BUDGET";
+          updateStop(gate.reason || "BUDGET_TOKENS");
           callRec.ok = false; callRec.status = "err"; callRec.resultSummary = "达到预算上限";
           chatWorkTitle("预算到顶，准备收口");
           chatWorkAction("预算到顶，不再发起新请求", "err");
@@ -3630,6 +3785,8 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
             "）。不要重复同一个调用，基于已有信息回答或换一个策略。" });
           chatPush({ role: "step", hidden: true,
                      text: "工具调用被拦下：" + (gate.message || gate.reason) }, true);
+          st.toolError = true;
+          updateStop(gate.reason === "REPEAT_CALL" ? "REPEAT_LOOP" : "TOOL_DENIED");
           blocked = true;
           break;
         }
@@ -3677,13 +3834,20 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
         chatWorkAction("正在执行 " + callRec.label +
           (callRec.argsSummary ? " · " + callRec.argsSummary : ""), "run");
         var out, errText = "";
+        chatStoppedInTool = true;
         try { out = chatTool(fn.name, args); }
         catch (e) { errText = e && e.message ? e.message : String(e); out = { error: errText }; }
+        chatStoppedInTool = false;
         /* 有的工具不抛异常、用 {error} 回报；没识别出来会被当成成功记进幂等集合 */
         if (!errText && out && out.error) errText = String(out.error.message || out.error);
         var toolMs = Date.now() - toolT0;
         agentCall("toolResult", { tool: fn.name, signature: gate.signature,
           ms: toolMs, ok: !errText, code: errText ? "ERROR" : "OK" });
+        /* 完成闸门的证据只认两样：说没说过、真落地了几次。失败也要记，
+           「工具报错却宣布完成」是最该被打回的那种。 */
+        st.toolCalls++;
+        if (errText) st.toolError = true;
+        else if (MUTATING_TOOLS[fn.name]) st.changed++;
         /* 工具结果会随后续每次请求重发。先按「少给几道题」缩，实在还超再硬截——
            直接切字符串会把 JSON 切坏，模型拿到半截括号更容易胡编。 */
         var payload = shrinkToolResult(out);
@@ -3700,7 +3864,7 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
         chatWorkAction(errText ? "执行失败：" + callRec.label + " · " + errText
           : "已完成：" + callRec.label, errText ? "err" : "ok");
         chatWorkStep(stepTxt, !errText, true, { round: round + 1, ms: toolMs, tool: fn.name });
-        dig.push(toolDigestLine(fn.name, args, out, errText));
+        st.dig.push(toolDigestLine(fn.name, args, out, errText));
       }
       rRec.status = blocked ? "error" : "done";
       rRec.ms = Date.now() - rRec.startedAt;
@@ -3720,15 +3884,16 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
        只在真的拿到正文时才覆盖 —— 否则上游「只调工具不回答」时会把已流出的字擦掉。 */
     if (answer) live.text = answer;
     /* 输出被单轮 4096 token 截断、或模型空返回：自动续写，别让用户手点「继续」。
-       续写仍写进同一个气泡，最多两次；续完还是截断才如实提示。 */
-    var contLeft = 2, toolResumeHit = false;
+       续写仍写进同一个气泡；续几次由恢复熔断裁决，续完还是截断才如实提示。 */
+    var toolResumeHit = false;
     /* budgetStop 时不再发起续写请求：预算已用完，这一轮正文就按最终回答收口。 */
-    while (contLeft > 0 && !budgetStop && (fr === "length" || (!answer && !String(live.text || "").trim()))) {
-      contLeft--;
+    while (!budgetStop && (fr === "length" || (!answer && !String(live.text || "").trim()))) {
+      var contRv = agentRecover("CONTINUE_LENGTH");
+      if (!contRv.allow) break;
       var beforeText = String(live.text || "");
       messages.push({ role: "assistant", content: beforeText });
       messages.push({ role: "user", content: "继续。从刚才断掉的地方接着写，不要重复已经给出的内容；只输出续写部分。" });
-      var cbody = { model: cfg.model, messages: messages, temperature: 0.3,
+      var cbody = { model: cfg.model, messages: agentProjection(messages, st), temperature: 0.3,
                     max_tokens: fileRun ? CHAT_FILE_MAX_TOKENS : CHAT_MAX_TOKENS };
       if (isBuiltin && chatCurId) cbody.user = chatCurId;
       if (isBuiltin) cbody.search = webSearchOn();
@@ -3776,15 +3941,45 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
         : "（大肥鱼没有返回文字）";
     }
     if (fr === "length" && !toolResumeHit && !budgetStop) {
-      chatPush({ role: "step", text: "回答过长，已自动续写 2 次仍被截断" }, true);
+      var contGive = agentRecover("CONTINUE_LENGTH");
+      chatPush({ role: "step", text: (contGive && contGive.giveUp)
+        ? contGive.giveUp : "回答过长，已自动续写仍被截断" }, true);
     }
-    if (dig.length) live.tools = capDigest(dig);
+    if (st.dig.length) live.tools = capDigest(st.dig);
     if (!live.reasoning) live.reasoning = String(msg.reasoning_content || "");
     rRec.thinking = String(live.reasoning || rRec.thinking || "");
     rRec.status = "done";
     rRec.ms = Date.now() - rRec.startedAt;
-    if (chatWork.rounds.length > 1 || dig.length || live.reasoning) {
+    if (chatWork.rounds.length > 1 || st.dig.length || live.reasoning) {
       live.loopTrace = chatLoopCapTrace(chatWork.rounds);
+    }
+    /* 收口前过完成闸门：模型说「已改好」这件事是全链路最不可信的信号。
+       判据是确定性的——正文里认「说做过」，写工具的失败/成功次数认「真落地」。
+       只有「被长度截断且一个字都没留下」这种才跳过：那种再问一次也是同样结局。 */
+    var gateRes = null;
+    if (String(answer || "").trim() || fr !== "length") {
+      gateRes = agentCall("audit", {
+        answered: !!String(answer || "").trim(),
+        changed: st.changed,
+        claimed: (agentClaimsChange(answer) && st.changed <= 0) ? ["改动"] : [],
+        toolError: st.toolError,
+        pendingConfirm: false
+      });
+    }
+    if (gateRes && gateRes.verdict === "continue") {
+      /* 打回一次：把这一版收掉、留下它，再要求补做。原气泡留在会话里由下面的
+         新回答取代，用户不会看到两条互相矛盾的结论。 */
+      chatDrop(live);
+      messages.push({ role: "assistant", content: answer });
+      messages.push({ role: "system", content: String(gateRes.nudge || "请核对后再回答") });
+      chatPush({ role: "step", hidden: true, text: "完成闸门：" +
+        String(gateRes.reason || "证据对不上") + "，让它再核对一遍" }, true);
+      chatSave();
+      chatRender();
+      continue;
+    }
+    if (gateRes && gateRes.verdict === "stop" && gateRes.stopReason) {
+      updateStop(gateRes.stopReason);
     }
     chatSave();
     /* live 先别关：等 shown / shownThink 都追上全量再切 Markdown，
@@ -3794,8 +3989,9 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
   }
   /* 步数用完不再抛错：原来这里 throw，用户只看到一条报错，而这几步已经查到的
      东西一起丢了。改成不带工具再要一次「用已有信息作答」，并如实标一句停在哪。 */
-  var stopWhy = budgetStop
-    ? (budgetStop === "BUDGET_TOKENS" ? "token 预算用完" : "轮次预算用完")
+  var stopReasonCode = budgetStop || (st.stopReason && st.stopReason !== "DONE" ? st.stopReason : "BUDGET_ROUNDS");
+  updateStop(stopReasonCode);
+  var stopWhy = budgetStop ? agentStopText(stopReasonCode)
     : ("工具步骤用完（" + rounds + " 步）");
   var stopUncounted = !!budgetStop;   /* 触顶收口的那次全量请求不经过 tick，护栏少算一轮 */
   messages.push({ role: "system", content: "Agent 已停止（" + stopWhy + "）。只用上面已经拿到的信息直接回答用户，" +
@@ -3816,9 +4012,10 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
   try {
     /* 收口这次全量重发不走 tick（二次触发会改变护栏行为），但要把真实花费
        报给 RunTrace.uncounted，诊断包才不会系统性少算一整轮 prompt。 */
-    var uncPt = Math.round(JSON.stringify(messages).length / 2);
+    var finMessages = agentProjection(messages, st);
+    var uncPt = Math.round(JSON.stringify(finMessages).length / 2);
     agentCall("uncounted", { promptTokens: uncPt });
-    d2 = await chatRequestNet(cfg, { model: cfg.model, messages: messages, temperature: 0.3,
+    d2 = await chatRequestNet(cfg, { model: cfg.model, messages: finMessages, temperature: 0.3,
                                      max_tokens: fileRun ? CHAT_FILE_MAX_TOKENS : CHAT_MAX_TOKENS },
                               fin.onDelta, function () {
       fin.text = "";
@@ -3846,20 +4043,59 @@ async function chatRun(cfg, attachMeta, imgMeta, imgIds) {
     chatRender();
     return;
   }
-  if (dig.length) fin.tools = capDigest(dig);
+  if (st.dig.length) fin.tools = capDigest(st.dig);
   if (stopUncounted) fin.uncountedFinal = true;   /* 诊断包可见：护栏统计未含这次收口请求 */
   if (!fin.reasoning) fin.reasoning = String((m2 && m2.reasoning_content) || "");
   finRec.thinking = String(fin.reasoning || finRec.thinking || "");
   finRec.status = "done";
   finRec.ms = Date.now() - finRec.startedAt;
   fin.loopTrace = chatLoopCapTrace(chatWork.rounds);
+  /* 收口原因挂到气泡上：一眼能看出「这次是答完了，还是预算用满先给一半」。
+     只有非 DONE 才留这一行，正常回答不该多出一句解释。 */
+  if (st.stopReason && st.stopReason !== "DONE") fin.stopText = agentStopText(st.stopReason);
+  updateStop(stopReasonCode);
   chatSave();
   chatLiveSettle(fin);
+}
+
+/* 终止原因 → 人话。与 Java AgentStop.text 同一张表：两边都必须能独立解释自己。 */
+var AGENT_STOP_TEXT = {
+  DONE: "答完了", BUDGET_ROUNDS: "轮次预算用完", BUDGET_TOKENS: "token 预算用完",
+  BUDGET_TOOLCALLS: "工具次数用完", BUDGET_TIME: "耗时到上限",
+  USER_STOP: "你点了停止", USER_STOP_TOOL: "停在工具执行里（半成品未落盘）",
+  TOOL_DENIED: "调用被拦下", REPEAT_LOOP: "原地绕圈被熔断",
+  PROTOCOL_ERROR: "工具调用格式坏了", NET_FAILED: "网络一直没恢复",
+  PENDING_USER: "等你在卡片上拍板", ERROR: "出错了"
+};
+function agentStopText(reason) {
+  return AGENT_STOP_TEXT[reason] || String(reason || "未知原因");
+}
+/* 记下这一轮为什么停：一次 run 只有一个终止原因，先写的算数（后面的都是推论）。 */
+function updateStop(reason) {
+  var r = String(reason || "");
+  if (!r) return;
+  var st = chatAgentSt;
+  if (st && !st.stopReason) { st.stopReason = r; st.stopText = agentStopText(r); }
+  chatLastStop = { reason: r, text: agentStopText(r) };
+}
+/* 这一轮用户说的话：长期记忆检索的查询条件。取最后一条 user 消息，不拼历史——
+   拼上历史会让检索偏向很久以前的主题，反而捞回不相干的旧条目。 */
+function chatLastUserText() {
+  for (var i = chatMsgs.length - 1; i >= 0; i--) {
+    if (chatMsgs[i] && chatMsgs[i].role === "user") return String(chatMsgs[i].text || "").slice(0, 400);
+  }
+  return "";
 }
 /* 工具轮次上限：8 轮在多工具长任务里会在收尾前被截停（g15 实测），放到 10 轮；
    token 预算仍是硬闸，不会无限跑。 */
 var CHAT_ROUNDS = 10;
 var CHAT_MAX_TOKENS = 4096;      /* 普通聊天/工具轮的单轮输出上限，工具调用 JSON 别被截断 */
+/* 工具调用次数是与轮次分开的另一条预算：一轮里翻二十页 list_questions，轮次根本拦不住。
+   导入文档那次要分段交题，给得宽一些。 */
+var CHAT_TOOL_CALLS = 24;
+var CHAT_FILE_TOOL_CALLS = 60;
+/* 墙钟上限：手机可能在后台跑很久，超过就先按已有信息作答，别只留一个转圈。 */
+var CHAT_RUN_MAX_MS = 8 * 60 * 1000;
 /* 真机实测：4 次工具调用的计划任务 5 轮就用掉 142k（每轮都重发全部上下文），
    120k 会在写日程前提前收口；放到 300k 仍由 8 轮硬上限兜底。 */
 var CHAT_TOKEN_BUDGET = 300000;   /* 可被 window.__agentTokenBudget 覆盖 */
@@ -3951,6 +4187,10 @@ function chatAgentRules() {
          "delete_plan 会先弹预览卡，未批准不要重复调用。" +
          "拿不准就先问：要动题库（删题、改答案、合并重复）而目标或口径不唯一时，先 ask_user 问一句，" +
          "给 2-3 个具体选项，让用户拍板再动手；一次只问一个问题，别用它寒暄、也别连着追问。" +
+         "用户说出「以后都……」「别再……」「我习惯……」这类长期约束时，用 remember 记一句（默认 scope=user）；" +
+         "只记长期有效的口径，一次性的任务（「今天帮我看第 3 题」）不要记。" +
+         "**说做过之前先确认真的落地了**：写工具的返回里有 updated/added 才算做过；工具报错、或什么都没落地时，" +
+         "如实说「还没改/失败了」，不要把计划说成结果。" +
          "所有组件都只用 ```openui-lang（这条是硬格式）：首行 root = 组件(...)，**参数一律按签名的位置写，不要写 key: value**——" +
          "这个解析器会把一个具名参数多计一个，Text/Row 这类参数少的组件会直接报「takes N arg(s), got M」并把多出来的整条丢掉；" +
          "中间那几位用不上就写空值：Chart(\"bar\", 标签, 数值, [], \"\", \"题\")、Row(子组件, \"start\", \"sm\")；" +
@@ -4195,7 +4435,8 @@ var TOOL_LABELS = { get_current_question: "读了当前题目", list_banks: "看
   write_explanations: "写回解析", write_answers: "改了答案", edit_questions: "增删了题目",
   ask_user: "问了你",
   create_plan: "建了方案", update_plan: "调整了方案", delete_plan: "删了方案",
-  list_plans: "看了方案", notify_phone: "发了通知", import_attachment: "认了附件里的题" };
+  list_plans: "看了方案", notify_phone: "发了通知", import_attachment: "认了附件里的题",
+  remember: "记了一条长期偏好" };
 /* 给用户看的一行「这一步干了什么」。工具轮次以前是把气泡整个丢掉的，
    多步查题期间用户只看到转圈，不知道它在做什么、也没法判断它跑偏了。 */
 function toolStepText(name, out, err) {
@@ -4227,6 +4468,8 @@ function toolStepText(name, out, err) {
     return out.skipped ? label + "，先跳过了" : label + "：" + String(out.answer || "").slice(0, 24);
   if (name === "import_attachment")
     return label + "：认出 " + (out.matched || 0) + " 题，等你在卡片上确认";
+  if (name === "remember")
+    return out.dup ? label + "（已经记过，没重复记）" : label + "：" + String(out.text || "").slice(0, 30);
   return label;
 }
 /* 摘要版工具历史（档 2）：工具结果本身不进历史（太贵），但「上一轮我做过什么」
@@ -4274,6 +4517,8 @@ function toolDigestLine(name, args, out, errText) {
            (out && out.skipped ? "跳过" : String((out && out.answer) || "").slice(0, 40));
   if (name === "import_attachment")
     return "导入附件：待确认 " + ((out && out.matched) || 0) + " 题";
+  if (name === "remember")
+    return "记住：" + String((out && out.text) || (args && args.text) || "").slice(0, 60);
   return TOOL_LABELS[name] || name;
 }
 function capDigest(list) {
@@ -4321,6 +4566,15 @@ function chatTool(name, args) {
   }
   /* 附件导入不需要「当前题库」：它建的是新题库，所以放在下面那道 bank 守卫之前。 */
   if (name === "import_attachment") return chatImportAttachment(args);
+  /* 长期记忆同理：用户说「以后都……」时可能不在任何题库里，不能拿 bank 守卫把它挡掉。 */
+  if (name === "remember") {
+    var txt = String(args.text || "").replace(/\s+/g, " ").trim();
+    if (!txt) throw new Error("要记的内容是空的");
+    if (txt.length > 200) throw new Error("太长了（" + txt.length + " 字），压到 200 字以内：留结论，不要留原话");
+    var rr = agentCall("remember", { scope: args.scope === "project" ? "project" : "user", text: txt });
+    if (!rr || rr.ok === false) throw new Error((rr && (rr.message || rr.error)) || "记忆没写进去");
+    return { ok: true, dup: !!rr.dup, total: rr.total || 0, text: txt };
+  }
   /* ask_user 是异步等用户：只在 chatRun 的工具轮里拦下来弹窗。走到这里说明是
      别的路径（批准卡/直接调用），没有界面可弹，先于 bank 守卫明确报错。 */
   if (name === "ask_user") throw new Error("ask_user 要在对话里弹窗，这条路径不能执行");
@@ -4361,6 +4615,191 @@ function chatTool(name, args) {
    把 preview 画成 OpenUI 卡、批准后执行。没有原生桥时退化为本地兜底：
    至少保住「写操作必须预览」与「同参重复不执行」，其余预算由轮次上限兜底。 */
 var chatAgentLocal = null;
+/* 当前这一轮的状态对象（agentRunState 的实例）；本地兜底与投影都读它。 */
+var chatAgentSt = null;
+/* 上一轮为什么停：给「收口说明」与诊断用，一次 run 只有一个。 */
+var chatLastStop = { reason: "DONE", text: "答完了" };
+/* 「停止」落在工具执行里时置真：那种停法可能留下半截写盘，与停在上游请求不是一回事。 */
+var chatStoppedInTool = false;
+
+/* ---- 跨轮状态：整体替换，不散落赋值 ----
+   v2 把一次 run 的全部跨轮状态收进一个对象：预算计数、终止原因、恢复计数、
+   上下文投影的统计、写操作的落地证据。理由不是代码洁癖——散落赋值意味着每条续跑
+   路径都要记得重置所有相关字段，漏一个就是一个能烧钱的死环（harness 里真踩过：
+   一条续跑路径顺手把「重压缩已试过」的标记清掉，死环立刻重开）。 */
+function agentRunState(rounds, tokens) {
+  return {
+    rounds: rounds || 8, tokens: tokens || 300000,
+    startedAt: Date.now(),
+    /* 终止原因用一张封闭清单（与 Java AgentStop 同名字），不是布尔「完成了/报错了」 */
+    stopReason: "", stopText: "",
+    toolCalls: 0,
+    /* 完成闸门的证据：说了做过什么（claimed 由正文认出来）、真落地了几次（changed） */
+    claimed: [], changed: 0, toolError: false,
+    /* 这一轮做过的动作摘要，收口时挂到回答气泡上 */
+    dig: [],
+    /* 本地的恢复计数（没有原生桥时兜底；有桥以 AgentLoop.recover 为准） */
+    recovery: {}, recoveryTotal: 0,
+    /* 上下文投影动过什么：裁剪/去重/折叠的条数与省下的字数 */
+    proj: { trimmed: 0, deduped: 0, savedChars: 0 },
+    approvals: 0, rejects: 0
+  };
+}
+
+/* ---- 能力开关：默认开，出问题能一键退回最小基线 ----
+   写进 localStorage 后，现场排障可以「关掉它，看问题还在不在」，而不是删代码。 */
+var AGENT_FLAGS_KEY = "gime.agent.flags";
+var AGENT_FLAGS_DEFAULT = { facts: true, audit: true, projection: true, recover: true };
+function agentFlags() {
+  var f = {};
+  for (var k in AGENT_FLAGS_DEFAULT) f[k] = AGENT_FLAGS_DEFAULT[k];
+  try {
+    var raw = localStorage.getItem(AGENT_FLAGS_KEY);
+    if (raw) {
+      var o = JSON.parse(raw) || {};
+      for (var k2 in f) if (o[k2] === false) f[k2] = false;
+    }
+  } catch (e) { }
+  /* 测试与现场都能临时覆盖：window.__agentFlags = {audit:false} */
+  var w = window.__agentFlags;
+  if (w && typeof w === "object") for (var k3 in f) if (w[k3] === false) f[k3] = false;
+  return f;
+}
+function agentSetFlag(name, on) {
+  try {
+    var raw = localStorage.getItem(AGENT_FLAGS_KEY);
+    var o = raw ? (JSON.parse(raw) || {}) : {};
+    o[name] = !!on;
+    localStorage.setItem(AGENT_FLAGS_KEY, JSON.stringify(o));
+  } catch (e) { }
+}
+/* 现场排障口：控制台里 agentSetFlag("audit", false) 就只关掉一道能力，看问题还在不在。
+   （顶层函数声明本身已挂在 window 上；这里写一行注释说明这是有意暴露的。） */
+
+/* ---- 恢复熔断 ----
+   每条自动恢复配一个上限和一句「放弃之后干什么」；没有这两样的恢复，
+   等于没有超时时间的重试。有原生桥时问 Java（唯一实现），没有时用同一张表兜底。 */
+var AGENT_RECOVER_CAP = { RETRY_NET: 6, RETRY_BAD_TOOL: 2, NUDGE_TOOL_INTENT: 3,
+  CONTINUE_LENGTH: 2, RESUME_TOOL_CALL: 2, AUDIT_BLOCKED: 1, SETTLE_STREAM: 1 };
+var AGENT_RECOVER_TOTAL = 12;
+function agentRecoverGiveUp(path) {
+  if (path === "RETRY_NET") return "网络连续没恢复，已经重试到上限。先把已经拿到的内容作答，稍后再问一次。";
+  if (path === "RETRY_BAD_TOOL") return "工具调用格式连续坏掉，不再重试。请把问题拆小一点，或换个说法再问。";
+  if (path === "NUDGE_TOOL_INTENT") return "已经催过几次，模型仍只描述不执行。这次按已有信息作答。";
+  if (path === "CONTINUE_LENGTH") return "输出连续被长度上限截断，不再续写。请让它分段回答，或把问题收窄。";
+  if (path === "RESUME_TOOL_CALL") return "工具调用连续被截断，自动续跑次数已到上限。重新发一次，或把任务拆小。";
+  if (path === "AUDIT_BLOCKED") return "完成闸门已经打回过一次，不再反复要求补做。按现有结果收口，由用户判断。";
+  if (path === "SETTLE_STREAM") return "等待流式落定超时，按已经收到的内容收口。";
+  return "这条恢复已经到上限，按现有结果收口。";
+}
+function agentRecoverLocal(path) {
+  var st = chatAgentSt;
+  if (!st) return { allow: true, path: path, used: 1, cap: 99 };
+  var cap = AGENT_RECOVER_CAP[path] || 2;
+  var used = st.recovery[path] || 0;
+  var allow = used < cap && st.recoveryTotal < AGENT_RECOVER_TOTAL;
+  if (allow) { st.recovery[path] = used + 1; st.recoveryTotal++; }
+  return { allow: allow, path: path, used: used, cap: cap,
+           total: st.recoveryTotal, totalCap: AGENT_RECOVER_TOTAL,
+           giveUp: allow ? "" : agentRecoverGiveUp(path) };
+}
+function agentRecover(path) {
+  if (!agentFlags().recover) return { allow: true, path: path, used: 1, cap: 99 };
+  var r = agentCall("recover", { path: path });
+  if (r && typeof r.allow === "boolean") return r;
+  return agentRecoverLocal(path);
+}
+
+/* ---- 完成闸门：证据对不上就打回一次 ----
+   判据全部确定性：「说做过」从正文里认，「真落地」看写工具的 toolResult(ok)。
+   只打回一次——闸门自己也会误判，而误判的账单由用户付。 */
+function agentClaimsChange(text) {
+  var s = String(text || "");
+  if (!s) return false;
+  /* 只在「同一句里明确否认」时不算：还没改 / 没改成 / 未落地 / 要不要改。
+     别用「没有」这种泛词做否定判据——「已经改好了，没有问题」是完成宣告，
+     把它判成否定就等于放行了一句假话。 */
+  if (/(还没|尚未|暂未|没改|没写|没落|没导|未改|未写|未落|未导|要不要|需不需要|是否要|要不要我)/.test(s)) return false;
+  return /(已|已经)(帮你|给你)?(改|修正|订正|写入|更新|导入|删除|删掉|添加|加进|建好|建立|设置|发送|发好|记下)/.test(s) ||
+         /(改好|写好|导入好|删掉|加好|建好|设好|发好了)/.test(s);
+}
+function agentAuditLocal(payload) {
+  var p = payload || {};
+  var nudges = chatAuditNudges;
+  var out = { verdict: "accept", reason: "证据对得上", auditNudges: nudges };
+  var claimed = Array.isArray(p.claimed) ? p.claimed : [];
+  if (p.pendingConfirm) return { verdict: "stop", reason: "还有一张变更卡在等你拍板", stopReason: "PENDING_USER" };
+  if (!p.answered) {
+    if (nudges < 1) { out.verdict = "continue"; out.reason = "没有给用户任何回答";
+      out.nudge = "你还没有给用户任何文字回答。用已经拿到的信息直接回答，或者明确说清缺什么。"; }
+    else out.reason = "已经没有回答，闸门也放过一次，不再逼";
+  } else if (claimed.length && !(p.changed > 0) && !p.toolError) {
+    if (nudges < 1) { out.verdict = "continue"; out.reason = "说做过，但没有任何写操作落地";
+      out.nudge = "你说已完成，但这一轮没有任何一次写操作真的成功落地。要么现在真的调用工具完成，" +
+        "要么如实告诉用户还没做、卡在哪一步。"; }
+    else out.reason = "说做过但无落地，闸门已放过一次";
+  } else if (claimed.length && p.toolError && !(p.changed > 0)) {
+    if (nudges < 1) { out.verdict = "continue"; out.reason = "工具报错，不能算完成";
+      out.nudge = "刚才有工具执行失败，不能说这件事已经完成。先用已有信息说清失败原因，或者换一个做法再试。"; }
+    else out.reason = "工具报错，闸门已放过一次";
+  }
+  if (out.verdict === "continue") chatAuditNudges++;
+  out.auditNudges = chatAuditNudges;
+  return out;
+}
+var chatAuditNudges = 0;
+
+/* ---- 上下文投影：把「给模型看的」与「给人看的」分开 ----
+   只在发请求时构造一份投影，原 messages 一个字节都不改（改历史会废掉前缀缓存，
+   也会让回放式测试全部对不上）。三层从便宜到贵：
+   ① 剥载荷：旧工具结果换一行占位，保留「调过什么、原来多大」；
+   ② 引用去重：内容完全相同的工具结果只留第一条，其余指向它；
+   ③ 折叠：超预算才动手，最近 6 条与最后一条工具结果永远不动——那是模型正在用的工作台。 */
+var AGENT_CTX_SOFT = 60000;    /* 字符；约 30k token，超过才开始投影 */
+var AGENT_CTX_KEEP = 6;        /* 最近几条消息不动 */
+function agentProjection(messages, st) {
+  if (!agentFlags().projection || !messages || !messages.length) return messages;
+  var total = 0, i;
+  for (i = 0; i < messages.length; i++) total += String(messages[i] && messages[i].content || "").length;
+  if (total <= AGENT_CTX_SOFT) return messages;
+  var out = [], firstByBody = {}, saved = 0, trimmed = 0, deduped = 0;
+  var lastTool = -1;
+  for (i = messages.length - 1; i >= 0; i--) if (messages[i] && messages[i].role === "tool") { lastTool = i; break; }
+  for (i = 0; i < messages.length; i++) {
+    var m = messages[i];
+    if (!m || typeof m !== "object") { out.push(m); continue; }
+    var keep = i >= messages.length - AGENT_CTX_KEEP || i === lastTool || m.role !== "tool";
+    var body = String(m.content || "");
+    if (keep || !body) { out.push(m); continue; }
+    /* ② 引用去重：同一份结果重复出现时，模型不需要读第二遍 */
+    if (firstByBody[body] !== undefined) {
+      deduped++;
+      saved += body.length;
+      out.push({ role: "tool", tool_call_id: m.tool_call_id,
+                 content: JSON.stringify({ deduped: true,
+                   note: "这一条与前面第 " + firstByBody[body] + " 条工具结果完全相同，已省略；需要原文就按同样参数再查一次" }) });
+      continue;
+    }
+    firstByBody[body] = i;
+    /* ① 剥载荷：换一行占位，附开头一点当线索 */
+    trimmed++;
+    saved += body.length;
+    out.push({ role: "tool", tool_call_id: m.tool_call_id,
+               content: JSON.stringify({ trimmed: true, chars: body.length,
+                 head: body.slice(0, 120),
+                 note: "这一条工具结果已折叠（原文 " + body.length + " 字）。要详细内容就按同样参数再查一次，别凭空补。" }) });
+  }
+  if (st && st.proj && (trimmed || deduped)) {
+    st.proj.trimmed += trimmed;
+    st.proj.deduped += deduped;
+    st.proj.savedChars += saved;
+    /* 改了模型可见的内容就必须留痕，否则模型说「我不知道那是什么」时没人能解释 */
+    agentCall("note", { kind: "context.trim",
+      detail: "折叠 " + trimmed + " 条、去重 " + deduped + " 条工具结果，省 " + saved + " 字" });
+  }
+  return out;
+}
+
 function agentSummaryLocal() {
   var s = chatAgentLocal;
   if (!s) return null;
@@ -4450,6 +4889,23 @@ function agentCall(op, payload) {
   }
   if (op === "finish") return agentSummaryLocal();
   if (op === "reset") { chatAgentLocal = null; return { ok: true }; }
+  /* 下面几项即使没有原生桥也要有明确行为：页面不能因为少一格桥就少一道护栏。 */
+  if (op === "audit") {
+    if (!agentFlags().audit) return { verdict: "accept", reason: "闸门已关闭" };
+    return agentAuditLocal(payload);
+  }
+  if (op === "recover") {
+    if (!agentFlags().recover) return { allow: true, path: payload.path, used: 1, cap: 99 };
+    return agentRecoverLocal(payload.path);
+  }
+  if (op === "recall") return { n: 0, block: "" };
+  if (op === "remember") return { ok: false, error: "NOT_READY", message: "当前环境没有记忆库" };
+  if (op === "note") return { ok: true };
+  if (op === "approvals") {
+    var list = [];
+    if (chatAgentLocal) for (var sg in chatAgentLocal.approved) list.push({ sig: sg, scope: "turn" });
+    return { approvals: list, count: list.length, rejects: 0, consecutiveRejects: 0 };
+  }
   return null;
 }
 function stableJson(v) {
@@ -4555,6 +5011,8 @@ function chatHitlAskSheet(pend) {
     header: "执行这次修改吗？",
     question: chatHitlText(pend.name, pend.preview),
     options: ["按预览执行", "先别执行"],
+    customLabel: "换个做法，写一句",
+    customHint: "这次不落盘，把你的要求交给大肥鱼重做",
     hitlId: pend.id
   }).then(function (res) {
     /* 这一问已经被卡片按钮或新的变更处理掉了：弹窗这边不再动手 */
@@ -4568,15 +5026,16 @@ function chatHitlAskSheet(pend) {
   });
 }
 /* 用户不按原方案来、而是写了一句话：不落盘，把这句话当成新的口径发回去，
-   让模型重新准备一次变更（下一轮还会再走一遍预览+确认）。 */
+   让模型重新准备一次变更（下一轮还会再走一遍预览+确认）。
+   驳回理由随 deny 一起留痕——它比「用户点了取消」有用得多，是下一次改对的方向。 */
 function chatHitlRedo(pend, text) {
-  agentCall("deny", { signature: pend.signature });
+  agentCall("deny", { signature: pend.signature, tool: pend.name, reason: String(text || "").slice(0, 60) });
   chatPendingTool = null;
   chatHitlPaused = false;
   chatHitlSettle(pend, "没落盘，按你说的改");
   chatPush({ role: "note", text: "这次没有落盘。按你说的改：" + text });
   chatRender();
-  chatSendText("先不按刚才那个预览执行。请按这个要求重新准备一次变更：" + text);
+  chatSendText("先不按刚才那个预览执行（原因：不是我要的）。请按这个要求重新准备一次变更：" + text);
 }
 /* 弹窗还挂着时又走了卡片按钮那条路：先把弹窗收口（按取消），免得二次触发 */
 function chatHitlClearSheet(pendId) {
@@ -4597,7 +5056,7 @@ function chatHitlAction(arg) {
   /* 点的是卡片上的按钮：把同一次变更的弹窗先收掉，免得它待会儿再触发一遍 */
   chatHitlClearSheet(id);
   if (verb === "no") {
-    agentCall("deny", { signature: p.signature });
+    agentCall("deny", { signature: p.signature, tool: p.name, reason: "用户取消" });
     chatPendingTool = null;
     chatHitlPaused = false;
     chatHitlSettle(p, "已取消，没有落盘");
@@ -4606,7 +5065,9 @@ function chatHitlAction(arg) {
     toast("已取消");
     return;
   }
-  agentCall("approve", { signature: p.signature });
+  /* 批准是一个事件，不是一个调用：带上工具名与范围，诊断里才答得出「这一条是谁放行的」。
+     范围先只给 turn——session 级放行要用户明确要求才开，否则等于替他把后面的风险也担了。 */
+  agentCall("approve", { signature: p.signature, tool: p.name, scope: "turn" });
   localApproved[p.signature] = 1;
   var runArgs = JSON.parse(JSON.stringify(p.args || {}));
   delete runArgs.dryRun;
@@ -4653,6 +5114,10 @@ function chatAskSheet(args) {
       question: nz(args && args.question) || "接下来怎么做？",
       options: opts,
       allowCustom: !(args && args.allowCustom === false),
+      /* 这一格是给「拒绝并说明」留的口子：变更卡上的「写一句」不是答案，
+         是一条驳回理由，措辞必须和普通询问区分开，否则用户以为自己在答题。 */
+      customLabel: nz(args && args.customLabel),
+      customHint: nz(args && args.customHint),
       /* 危险操作确认用的那一张：带上变更 id，卡片按钮和弹窗才不会各说各话 */
       hitlId: nz(args && args.hitlId),
       resolve: resolve
@@ -4674,9 +5139,11 @@ function chatAskRender() {
   }
   if (s.allowCustom) {
     /* 副标题必须塞进 .pick-t 里：.pick-sub 只在 .pick-t 下才换行，摆在外面会和标题挤成一行 */
+    var lead = s.customLabel || "自己写一个答案";
+    var sub = s.customHint || "上面都不合适，就在下面写";
     h += '<button class="pick-opt pick-write" onclick="askWriteOpen()">' +
-           '<span class="pick-t"><span class="pick-lead">自己写一个答案</span>' +
-           '<span class="pick-sub">上面都不合适，就在下面写</span></span></button>';
+           '<span class="pick-t"><span class="pick-lead">' + esc(lead) + '</span>' +
+           '<span class="pick-sub">' + esc(sub) + '</span></span></button>';
   }
   h += "</div>";
   if (s.allowCustom) {
@@ -4848,6 +5315,10 @@ function chatStop() {
   chatLastId = "";
   clearTimeout(chatGuard);
   chatGuard = 0;
+  var why = chatStoppedInTool ? "USER_STOP_TOOL" : "USER_STOP";
+  /* 先冻结再 reject：catch 里看到气泡已经带 stopText，就不会再补一条重复的停因行，
+     用户看到的也是「停在那一刻」的完整半成品（思考 + 已写出的正文 + 已跑完的工具步）。 */
+  chatFreezeLive(why, true);
   if (id) {
     var w = chatWait[id];
     delete chatWait[id];
@@ -4857,7 +5328,10 @@ function chatStop() {
   chatBusy = false;
   chatRunEpoch++;      /* 让还在 await 里的旧 run 全部作废 */
   chatRender();
-  toast("已停止");
+  if (!chatQuietStop) toast("已停止");
+  /* 停止也要进终止原因表：落在「等模型」还是「工具执行中」是两回事——
+     后者可能留下半截写盘，下一次要能看见这个区别。 */
+  updateStop(why);
   var nx = chatInterrupt;
   chatInterrupt = "";
   if (nx) setTimeout(function () { if (!chatBusy) chatSendText(nx); }, 350);
