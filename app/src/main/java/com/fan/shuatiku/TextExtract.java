@@ -56,7 +56,8 @@ public final class TextExtract {
         String ext = extOf(lower);
         /* 有些内容提供方（微信、网盘、部分文件管理器）给的 DISPLAY_NAME 干脆没有后缀，
            只按名字判断会把好好的 PDF 当成「不支持的格式」拒掉。后缀缺失或陌生时，
-           退回按文件头认——PDF 是 %PDF-，docx 是 PK 开头的 zip。 */
+           退回按文件头认——PDF 是 %PDF-，docx 是 PK 开头的 zip；两者都不是但内容像
+           纯文本（没有 NUL 字节、能按 UTF-8/GB18030 解码）时，也按 txt 收下。 */
         if (!KNOWN_EXT.contains(ext)) {
             java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
             byte[] buf = new byte[8192];
@@ -72,6 +73,7 @@ public final class TextExtract {
             String sniffed = sniff(head);
             if (sniffed != null) return fromBytes(ctx, head, sniffed, cb);
             if (".doc".equals(ext)) throw new Reject("不支持 .doc 旧格式，请用 Word 另存为 .docx 后再导入");
+            if (looksLikeText(head)) return plain(head);
             throw new Reject("只支持 PDF、Word（.docx）和 txt / md，其他格式请先另存为 .docx");
         }
         if (".docx".equals(ext)) {
@@ -126,6 +128,33 @@ public final class TextExtract {
         if (b[0] == '%' && b[1] == 'P' && b[2] == 'D' && b[3] == 'F') return ".pdf";
         if (b[0] == 'P' && b[1] == 'K' && b[2] == 3 && b[3] == 4) return ".docx";
         return null;
+    }
+
+    /** 文件头既不是 PDF 也不是 docx 时，判断内容是否像纯文本：无 NUL 字节，且能按 UTF-8 或 GB18030 严格解码。 */
+    static boolean looksLikeText(byte[] b) {
+        if (b == null || b.length == 0) return false;
+        if (b.length >= 2) {
+            int b0 = b[0] & 0xFF;
+            int b1 = b[1] & 0xFF;
+            if ((b0 == 0xFF && b1 == 0xFE) || (b0 == 0xFE && b1 == 0xFF)) return true;
+        }
+        for (byte x : b) {
+            if (x == 0) return false;
+        }
+        if (strictDecodes(b, StandardCharsets.UTF_8)) return true;
+        return strictDecodes(b, Charset.forName("GB18030"));
+    }
+
+    private static boolean strictDecodes(byte[] b, Charset cs) {
+        try {
+            cs.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(b));
+            return true;
+        } catch (CharacterCodingException e) {
+            return false;
+        }
     }
 
     /** 已经整份读进内存时的分派（只在嗅探路径上用）。 */
@@ -224,6 +253,9 @@ public final class TextExtract {
         }
         if (raw.length >= 2 && (raw[0] & 0xFF) == 0xFF && (raw[1] & 0xFF) == 0xFE) {
             return new String(raw, 2, raw.length - 2, StandardCharsets.UTF_16LE);
+        }
+        if (raw.length >= 2 && (raw[0] & 0xFF) == 0xFE && (raw[1] & 0xFF) == 0xFF) {
+            return new String(raw, 2, raw.length - 2, StandardCharsets.UTF_16BE);
         }
         try {
             CharsetDecoder d = StandardCharsets.UTF_8.newDecoder()
