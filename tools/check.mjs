@@ -467,6 +467,23 @@ ok("这份稿子可收录 4 题", lbRep.usable === 4, "实际 " + lbRep.usable);
 ok("题号从中间开始也认（第12题起的截稿）", sandbox.parseBankText(
    "第12题\n题目：下列哪个是集群？\nA、x B、y\n答案：A").length === 1);
 
+/* 4b00. 「解析：」和答案标签一样必须整行出现：题干句子中冒出的「解析：」不能把题干截断 */
+const midExpl = sandbox.parseBankText([
+  "1、关于 解析：在句中出现的字样，下列说法正确的是？",
+  "A、它只是题干的一部分",
+  "B、题干会在这里被截断",
+  "答案：A",
+  "解析：标签在行首才算解析行。",
+  "2、判断题：题干里写着 解析：这也不是解析行。",
+  "答案：正确"
+].join("\n"));
+ok("句中的「解析：」不截断题干（第 1 题）", midExpl[0] && midExpl[0].stem.indexOf("关于 解析：") >= 0,
+   midExpl[0] && midExpl[0].stem);
+ok("行首的「解析：」照常进解析", midExpl[0] && midExpl[0].explain.indexOf("标签在行首") === 0,
+   midExpl[0] && midExpl[0].explain);
+ok("句中的「解析：」也不产生解析（第 2 题）", midExpl[1] && !midExpl[1].explain
+   && midExpl[1].stem.indexOf("解析：这也不是解析行") >= 0, JSON.stringify(midExpl[1]));
+
 /* ---------- 4c. v1.2：题号 / 选项 / 答案三个族的扩展，以及解析报告 ----------
    这一批全部来自「排版不同就整份认不出」的真实痛点：括号题号、①式选项、
    【答案】B、纯数字答案、页码与页眉混在正文里、章节标题被拼进上一题。 */
